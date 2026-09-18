@@ -33,6 +33,28 @@ def sha256_tag(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def hash_record(schema_id: str, value: Any) -> str:
+    """Domain-separated record hash from the version-bound contract (spec §8.2).
+
+    Implements::
+
+        hash_record(schema_id, value) = sha256(
+            u32be(len(utf8(schema_id))) || utf8(schema_id) || RFC8785(value)
+        )
+
+    The length prefix makes concatenation unambiguous. This is the digest
+    primitive for ``subject_version`` (spec §8.2.1), ``EffectId`` (spec §8.5),
+    and ``PublicationId`` (spec §8.3.1); it is deliberately distinct from
+    :func:`sha256_tag` over bare canonical bytes.
+    """
+    schema_bytes = schema_id.encode("utf-8")
+    if len(schema_bytes) >= 2**32:  # pragma: no cover - unreachable for spec ids
+        msg = "schema id must fit a u32 byte length"
+        raise ValueError(msg)
+    body = to_canonical_bytes(value)
+    return sha256_tag(len(schema_bytes).to_bytes(4, "big") + schema_bytes + body)
+
+
 def format_js_number(value: float) -> str:
     """Format a finite float per ECMAScript ``Number::toString``.
 

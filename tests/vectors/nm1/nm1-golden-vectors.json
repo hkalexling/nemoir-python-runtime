@@ -1,0 +1,138 @@
+{
+  "schema": "agent-workflow.nm1-vectors/v1",
+  "canonicalizer_version": "nm1",
+  "hash_record": "sha256(u32be(len(schema)) || schema || RFC8785(manifest))",
+  "vectors": [
+    {
+      "id": "V1",
+      "description": "single file",
+      "include": [
+        "main.py"
+      ],
+      "exclude": [],
+      "modes": "exclude",
+      "files": [
+        {
+          "path": "main.py",
+          "content": "print(\"hi\")\n",
+          "executable": false
+        }
+      ],
+      "selected_paths": [
+        "main.py"
+      ],
+      "canonical_manifest": "{\"canonicalizer_version\":\"nm1\",\"class_id\":\"candidate\",\"entries\":[{\"content_sha256\":\"sha256:0ca9091eb4e31fb1ab24c8c5de92a08e4e5f402919f82ea3ca784f38534f03f3\",\"kind\":\"file\",\"path\":\"main.py\",\"size\":12}],\"exclude\":[],\"include\":[\"main.py\"],\"modes\":\"exclude\",\"provider_kind\":\"source_tree\",\"root_id\":\"workspace\",\"schema\":\"agent-workflow.subject/v1\"}",
+      "expected": {
+        "subject_version": "sha256:8d3d47b5721a46b62fbae4cacaade1dd8cba6819da52f7e49c0a8ae16eb9eede"
+      }
+    },
+    {
+      "id": "V2",
+      "description": "** matches across path segments",
+      "include": [
+        "**/*.py"
+      ],
+      "exclude": [],
+      "modes": "exclude",
+      "files": [
+        {
+          "path": "src/a.py",
+          "content": "a\n",
+          "executable": false
+        },
+        {
+          "path": "src/b.py",
+          "content": "b\n",
+          "executable": false
+        }
+      ],
+      "selected_paths": [
+        "src/a.py",
+        "src/b.py"
+      ],
+      "canonical_manifest": "{\"canonicalizer_version\":\"nm1\",\"class_id\":\"candidate\",\"entries\":[{\"content_sha256\":\"sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7\",\"kind\":\"file\",\"path\":\"src/a.py\",\"size\":2},{\"content_sha256\":\"sha256:0263829989b6fd954f72baaf2fc64bc2e2f01d692d4de72986ea808f6e99813f\",\"kind\":\"file\",\"path\":\"src/b.py\",\"size\":2}],\"exclude\":[],\"include\":[\"**/*.py\"],\"modes\":\"exclude\",\"provider_kind\":\"source_tree\",\"root_id\":\"workspace\",\"schema\":\"agent-workflow.subject/v1\"}",
+      "expected": {
+        "subject_version": "sha256:b536d8cb77c7b4166653d7e4d25b591a354219f90368358f23e6760bdf0810a0"
+      }
+    },
+    {
+      "id": "V3",
+      "description": "exclusion wins",
+      "include": [
+        "src/**"
+      ],
+      "exclude": [
+        "**/*_test.py"
+      ],
+      "modes": "exclude",
+      "files": [
+        {
+          "path": "src/a.py",
+          "content": "a\n",
+          "executable": false
+        },
+        {
+          "path": "src/a_test.py",
+          "content": "t\n",
+          "executable": false
+        }
+      ],
+      "selected_paths": [
+        "src/a.py"
+      ],
+      "canonical_manifest": "{\"canonicalizer_version\":\"nm1\",\"class_id\":\"candidate\",\"entries\":[{\"content_sha256\":\"sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7\",\"kind\":\"file\",\"path\":\"src/a.py\",\"size\":2}],\"exclude\":[\"**/*_test.py\"],\"include\":[\"src/**\"],\"modes\":\"exclude\",\"provider_kind\":\"source_tree\",\"root_id\":\"workspace\",\"schema\":\"agent-workflow.subject/v1\"}",
+      "expected": {
+        "subject_version": "sha256:9e593b50cec4f2be0019fb0c4cdaab63d344b17671af87af702408d10dd2be24"
+      }
+    },
+    {
+      "id": "V4",
+      "description": "modes=include adds mode to every entry",
+      "include": [
+        "*"
+      ],
+      "exclude": [],
+      "modes": "include",
+      "files": [
+        {
+          "path": "data.txt",
+          "content": "x\n",
+          "executable": false
+        },
+        {
+          "path": "run.sh",
+          "content": "#!/bin/sh\n",
+          "executable": true
+        }
+      ],
+      "selected_paths": [
+        "data.txt",
+        "run.sh"
+      ],
+      "canonical_manifest": "{\"canonicalizer_version\":\"nm1\",\"class_id\":\"candidate\",\"entries\":[{\"content_sha256\":\"sha256:73cb3858a687a8494ca3323053016282f3dad39d42cf62ca4e79dda2aac7d9ac\",\"kind\":\"file\",\"mode\":\"data\",\"path\":\"data.txt\",\"size\":2},{\"content_sha256\":\"sha256:a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf\",\"kind\":\"file\",\"mode\":\"exec\",\"path\":\"run.sh\",\"size\":10}],\"exclude\":[],\"include\":[\"*\"],\"modes\":\"include\",\"provider_kind\":\"source_tree\",\"root_id\":\"workspace\",\"schema\":\"agent-workflow.subject/v1\"}",
+      "expected": {
+        "subject_version": "sha256:87910e4bf640aef2b76d71a8276f59e51acf50595e4764e125e10f9bd4e798cb"
+      }
+    },
+    {
+      "id": "V5",
+      "description": "symlink entry fails closed",
+      "include": [
+        "**/*.py"
+      ],
+      "exclude": [],
+      "modes": "exclude",
+      "files": [
+        {
+          "path": "src/a.py",
+          "content": "a\n",
+          "executable": false
+        }
+      ],
+      "expected": {
+        "diagnostic": "NIR-EC013",
+        "reason": "symlink entry rejected by nm1"
+      }
+    }
+  ]
+}

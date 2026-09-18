@@ -1,4 +1,7 @@
 from nemoir_runtime.canonical import (
+    hash_record as hash_record,
+)
+from nemoir_runtime.canonical import (
     parse_json_strict as parse_json_strict,
 )
 from nemoir_runtime.canonical import (
@@ -112,6 +115,17 @@ from nemoir_runtime.runtime import (
     WorkflowState,
     WriteSpec,
 )
+from nemoir_runtime.subjects import (
+    CANONICALIZER_NM1,
+    SUBJECT_SCHEMA_ID,
+    Nm1Entry,
+    Nm1Error,
+    SubjectProvider,
+    canonical_manifest,
+    canonical_manifest_bytes,
+    scan_source_tree,
+    subject_version,
+)
 from nemoir_runtime.tools import (
     Tool,
     ToolContext,
@@ -140,11 +154,13 @@ from nemoir_runtime.trace import (
 )
 
 __all__ = [
+    "CANONICALIZER_NM1",
     "CAPABILITY_CATALOG",
     "PUBLICATION_ATTESTATION_FORMAT",
     "PUBLICATION_MAX_BYTES",
     "PUBLICATION_REDACTION_POLICY",
     "PUBLICATION_REPORT_FORMAT",
+    "SUBJECT_SCHEMA_ID",
     "CapabilityParam",
     "CapabilityParamType",
     "CapabilitySpec",
@@ -170,6 +186,8 @@ __all__ = [
     "ModelStreamingAdapter",
     "ModelToolCall",
     "NemoIRRuntimeError",
+    "Nm1Entry",
+    "Nm1Error",
     "NoOpTraceRecorder",
     "NoTransitionMatchedError",
     "OpenAIResponsesModelAdapter",
@@ -195,6 +213,7 @@ __all__ = [
     "StageExecutor",
     "StageOutputValidationError",
     "StageSpec",
+    "SubjectProvider",
     "TapedModelAdapter",
     "TapedReplayError",
     "TapedToolRegistry",
@@ -220,9 +239,12 @@ __all__ = [
     "WriteSpec",
     "attestation_from_dict",
     "build_attestation",
+    "canonical_manifest",
+    "canonical_manifest_bytes",
     "decrypt_vault_records",
     "encrypt_vault_records",
     "get_capability",
+    "hash_record",
     "load_attestation",
     "load_generated_provenance",
     "parse_gist_ref",
@@ -237,7 +259,9 @@ __all__ = [
     "resolve_trace_recorder",
     "safe_model_descriptor",
     "scan_publication",
+    "scan_source_tree",
     "sha256_tag",
+    "subject_version",
     "supports_streaming",
     "to_canonical_bytes",
     "to_canonical_str",
