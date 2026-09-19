@@ -26,6 +26,13 @@ from nemoir_runtime.capabilities import (
     get_effect_profile,
     required_param_names,
 )
+from nemoir_runtime.contract_trace import (
+    CONTRACT_TRACE_FORMAT,
+    ContractEventSink,
+    ContractTrace,
+    ContractTraceError,
+    is_sha256_digest,
+)
 from nemoir_runtime.effects import (
     CANONICALIZER_EW1,
     CONFIRMATION_BINDING_EXACT_DESCRIPTOR,
@@ -189,6 +196,7 @@ __all__ = [
     "CAPABILITY_CATALOG",
     "COMMIT_BINDING_SNAPSHOT_HANDLE",
     "CONFIRMATION_BINDING_EXACT_DESCRIPTOR",
+    "CONTRACT_TRACE_FORMAT",
     "DIAGNOSTIC_EFFECT_DENIED",
     "EFFECT_PROFILES",
     "EFFECT_SCHEMA_ID",
@@ -205,6 +213,9 @@ __all__ = [
     "CapabilitySpec",
     "CommitAdmission",
     "ContractDeniedError",
+    "ContractEventSink",
+    "ContractTrace",
+    "ContractTraceError",
     "DataUnavailableError",
     "DeterministicStageExecutor",
     "EffectContract",
@@ -300,6 +311,7 @@ __all__ = [
     "get_capability",
     "get_effect_profile",
     "hash_record",
+    "is_sha256_digest",
     "load_attestation",
     "load_generated_provenance",
     "parse_gist_ref",

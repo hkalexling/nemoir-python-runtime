@@ -20,8 +20,12 @@ The module owns four runtime objects and nothing else:
 
 Scope and non-claims (spec §6.3, §8.6): admission is declaration-independent —
 it never reads ``invalidates``. ``commit_binding: live_admission``, atomic
-``fs.publish_snapshot`` publication, generated-workflow threading, and trace
-events are later W1/W2 work and are deliberately absent here.
+``fs.publish_snapshot`` publication, and generated-workflow threading are
+later W1/W2 work and are deliberately absent here. An optional
+:class:`~nemoir_runtime.contract_trace.ContractEventSink` receives the
+store's own decisions (snapshot creation or failure, evidence creation, and
+commit admission/denial) as redacted records for the W1 P6 proof; W2 projects
+those families into the released trace archive per spec §8.7.
 """
 
 from __future__ import annotations
@@ -34,6 +38,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn, Self
 
 from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
+from nemoir_runtime.contract_trace import ContractEventSink, is_sha256_digest
 from nemoir_runtime.errors import ContractDeniedError, StageOutputValidationError
 from nemoir_runtime.subjects import (
     SUBJECT_SCHEMA_ID,
@@ -162,9 +167,24 @@ class SnapshotStore:
     handles are never valid across stores (spec §8.2, §8.3.1). The ``root``
     passed to :meth:`create_snapshot` is resolved by trusted host
     configuration and is deliberately not part of the subject digest.
+
+    An optional ``trace`` sink receives the decisions the store actually
+    enforced: snapshot creation or failure, evidence creation, and every
+    commit admission decision including denials. Records carry digests and
+    decisions only — never subject bytes or an opaque handle. The sink covers
+    the store's own workflow operations; a :meth:`describe` or
+    :meth:`materialize` call with a handle this store never issued is
+    direct-API misuse rather than a workflow decision and is not recorded
+    (commit admission records every denial, including that case).
     """
 
-    def __init__(self, *, run_id: str, ir_sha256: str) -> None:
+    def __init__(
+        self,
+        *,
+        run_id: str,
+        ir_sha256: str,
+        trace: ContractEventSink | None = None,
+    ) -> None:
         if not run_id:
             msg = "run_id must be non-empty"
             raise ValueError(msg)
@@ -173,6 +193,7 @@ class SnapshotStore:
             raise ValueError(msg)
         self._run_id = run_id
         self._ir_sha256 = ir_sha256
+        self._trace = trace
         self._scratch_root = Path(tempfile.mkdtemp(prefix="nemoir-snapshots-"))
         self._records: dict[SnapshotHandle, _SnapshotRecord] = {}
         self._evidence: dict[str, VerifierEvidence] = {}
@@ -209,6 +230,7 @@ class SnapshotStore:
             capture = capture_source_tree(root, provider)
             selected = select_entries(provider, capture.entries)
         except Nm1Error as exc:
+            self._record_snapshot_failure(class_id, exc.diagnostic)
             raise ContractDeniedError(exc.diagnostic, exc.message, class_id=class_id) from exc
         contents = {entry.path: capture.contents[entry.path] for entry in selected}
         record = _SnapshotRecord(
@@ -222,6 +244,7 @@ class SnapshotStore:
         )
         handle = SnapshotHandle()
         self._records[handle] = record
+        self._trace_subject_snapshot(record)
         return handle
 
     def describe(self, snapshot_handle: object) -> SnapshotInfo:
@@ -242,13 +265,17 @@ class SnapshotStore:
         """Write a fresh isolated copy of the snapshot and return its directory.
 
         The copy is made from the stored immutable bytes, never from the live
-        tree, so verifier caches and outputs cannot change the subject.
+        tree, so verifier caches and outputs cannot change the subject. An
+        unknown handle denies with ``NIR-EC014``; that direct-API misuse is not
+        a snapshot decision, so it is not recorded on the trace sink (unlike
+        commit admission, which records every denial).
         """
         self._require_open()
         record = self._require_record(snapshot_handle)
         try:
             return self._materialize(record)
         except OSError as exc:
+            self._record_snapshot_failure(record.class_id, _DIAGNOSTIC_SNAPSHOT_FAILURE)
             msg = f"snapshot materialization for class '{record.class_id}' failed: {exc}"
             raise ContractDeniedError(
                 _DIAGNOSTIC_SNAPSHOT_FAILURE,
@@ -308,8 +335,33 @@ class SnapshotStore:
         headline mode commits the exact snapshot the verifier inspected.
         Generated workflows must call this with the runtime's evidence-named
         handle itself, never a workflow- or model-supplied value.
+
+        Every outcome is recorded on the optional trace sink before it is
+        returned or raised, so the decision and the versions compared are
+        attributable to the same run and IR as the evidence.
         """
         self._require_open()
+        try:
+            admission = self._admit_commit(class_id, snapshot_handle)
+        except ContractDeniedError as exc:
+            self._trace_commit_decision(
+                class_id=class_id,
+                outcome="denied",
+                diagnostic=exc.diagnostic,
+                expected_subject_version=exc.expected_subject_version,
+                observed_subject_version=_digest_or_none(exc.observed),
+            )
+            raise
+        self._trace_commit_decision(
+            class_id=class_id,
+            outcome="admitted",
+            expected_subject_version=admission.subject_version,
+            observed_subject_version=admission.subject_version,
+        )
+        return admission
+
+    def _admit_commit(self, class_id: str, snapshot_handle: object) -> CommitAdmission:
+        """Apply the fixed admission order and return the admission."""
         evidence = self._evidence.get(class_id)
         if evidence is None:
             msg = (
@@ -464,7 +516,56 @@ class SnapshotStore:
             result_field_digests=MappingProxyType(digests),
         )
         self._evidence[record.class_id] = evidence
+        if self._trace is not None:
+            self._trace.verifier_evidence(
+                class_id=record.class_id,
+                verifier_id=verifier_id,
+                schema=EVIDENCE_SCHEMA_ID,
+                subject_version=record.subject_version,
+                result_field_digests=dict(digests),
+            )
         return evidence
+
+    def _trace_subject_snapshot(self, record: _SnapshotRecord) -> None:
+        """Record a created snapshot without exposing any subject content."""
+        if self._trace is None:
+            return
+        total_bytes = sum(entry.size for entry in record.entries)
+        self._trace.subject_snapshot(
+            class_id=record.class_id,
+            provider_id=record.provider_id,
+            schema=SUBJECT_SCHEMA_ID,
+            canonicalizer_version=record.canonicalizer_version,
+            subject_version=record.subject_version,
+            entry_count=len(record.entries),
+            total_bytes=total_bytes,
+        )
+
+    def _record_snapshot_failure(self, class_id: str, diagnostic: str) -> None:
+        """Record a fail-closed snapshot or materialization failure."""
+        if self._trace is not None:
+            self._trace.snapshot_failure(class_id=class_id, diagnostic=diagnostic)
+
+    def _trace_commit_decision(
+        self,
+        *,
+        class_id: str,
+        outcome: str,
+        diagnostic: str | None = None,
+        expected_subject_version: str | None = None,
+        observed_subject_version: str | None = None,
+    ) -> None:
+        """Record one commit admission decision on the optional trace sink."""
+        if self._trace is None:
+            return
+        self._trace.commit_decision(
+            class_id=class_id,
+            binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+            outcome=outcome,
+            diagnostic=diagnostic,
+            expected_subject_version=expected_subject_version,
+            observed_subject_version=observed_subject_version,
+        )
 
 
 class VerifierSession:
@@ -570,3 +671,8 @@ def _describe_candidate(candidate: object) -> str:
     if isinstance(candidate, SnapshotHandle):
         return "SnapshotHandle(unknown to this store)"
     return type(candidate).__name__
+
+
+def _digest_or_none(value: str | None) -> str | None:
+    """Keep a compared subject version only when it is a well-formed digest."""
+    return value if is_sha256_digest(value) else None

@@ -21,7 +21,12 @@ Scope and non-claims (spec §6.3, §8.5): a permit is a one-dispatch equality
 record, not semantic replay resistance; the confirmation UI and the ``ew1``
 canonicalizer are in the TCB; canonicalization is lexical, so symlink-aware
 containment remains a deny-policy and W2-hardening concern; ``os.shell`` has
-no W1 profile.
+no W1 profile. An optional
+:class:`~nemoir_runtime.contract_trace.ContractEventSink` receives the
+mediator's own decisions (descriptor construction, permit issuance, and
+consume/dispatch decisions including denials) as redacted records for the W1
+P6 proof; W2 projects those families into the released trace archive per spec
+§8.7.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from nemoir_runtime.capabilities import (
     EffectProfile,
     effect_profile_for_capability,
 )
+from nemoir_runtime.contract_trace import ContractEventSink, is_sha256_digest
 from nemoir_runtime.errors import ContractDeniedError
 from nemoir_runtime.subjects import Nm1Error, validate_path
 
@@ -156,9 +162,11 @@ class EffectMediator:
         run_id: str,
         ir_sha256: str,
         workspace_root: str | os.PathLike[str],
+        trace: ContractEventSink | None = None,
     ) -> None:
         self._run_id = run_id
         self._ir_sha256 = ir_sha256
+        self._trace = trace
         # The trusted root is host configuration; keep it lexical so a
         # symlinked root does not silently rewrite the descriptor path.
         self._workspace_root = Path(os.path.normpath(os.fspath(workspace_root)))
@@ -184,8 +192,50 @@ class EffectMediator:
         """Canonicalize a concrete mediated call into a prepared effect.
 
         Raises :class:`ContractDeniedError` with ``NIR-EC015`` on any
-        canonicalization failure, before any confirmation is requested.
+        canonicalization failure, before any confirmation is requested. The
+        outcome — prepared or denied — is recorded on the optional trace sink.
         """
+        try:
+            prepared = self._prepare(
+                stage_id=stage_id,
+                capability=capability,
+                args=args,
+                policy_id=policy_id,
+                profile=profile,
+            )
+        except ContractDeniedError as exc:
+            self._trace_descriptor(
+                stage_id=stage_id,
+                capability=capability,
+                policy_id=policy_id,
+                outcome="denied",
+                diagnostic=exc.diagnostic,
+            )
+            raise
+        descriptor = prepared.descriptor
+        self._trace_descriptor(
+            stage_id=descriptor.stage_id,
+            capability=descriptor.capability,
+            policy_id=descriptor.policy_id,
+            outcome="prepared",
+            schema=descriptor.schema,
+            canonicalizer_version=prepared.profile.canonicalizer_version,
+            effect_id=descriptor.effect_id,
+            path=descriptor.normalized_sensitive_args["path"],
+            content_sha256=descriptor.normalized_sensitive_args["content_sha256"],
+        )
+        return prepared
+
+    def _prepare(
+        self,
+        *,
+        stage_id: str,
+        capability: str,
+        args: Mapping[str, Any],
+        policy_id: str,
+        profile: EffectProfile | None = None,
+    ) -> PreparedEffect:
+        """Build the descriptor or deny with ``NIR-EC015``."""
         resolved = profile if profile is not None else effect_profile_for_capability(capability)
         if resolved is None:
             _deny(f"capability '{capability}' has no catalog effect profile")
@@ -300,14 +350,46 @@ class EffectMediator:
             profile_id=prepared.profile.profile_id,
         )
         self._permits[permit_id] = record
+        if self._trace is not None:
+            self._trace.effect_confirmation(
+                policy_id=record.policy_id,
+                permit_id=record.permit_id,
+                effect_id=record.effect_id,
+                schema=EFFECT_SCHEMA_ID,
+                canonicalizer_version=CANONICALIZER_EW1,
+            )
         return ApprovalPermit(permit_id=permit_id, effect_id=record.effect_id)
 
     def consume(self, permit: ApprovalPermit | None, prepared: PreparedEffect) -> None:
         """Bind ``permit`` to the descriptor being dispatched, then consume it.
 
         The check-and-consume is synchronous, so no await can interleave
-        between validation and the dispatch that follows it.
+        between validation and the dispatch that follows it. The mediation
+        decision — consumed or denied — is recorded on the optional trace
+        sink; ``consumed`` does not claim the handler itself succeeded.
         """
+        try:
+            self._consume(permit, prepared)
+        except ContractDeniedError as exc:
+            self._trace_dispatch(
+                policy_id=prepared.descriptor.policy_id,
+                outcome="denied",
+                permit_id=permit.permit_id if permit is not None else None,
+                effect_id=prepared.descriptor.effect_id,
+                expected_effect_id=exc.expected_effect_id,
+                observed_effect_id=_digest_or_none(exc.observed),
+                diagnostic=exc.diagnostic,
+            )
+            raise
+        self._trace_dispatch(
+            policy_id=prepared.descriptor.policy_id,
+            outcome="consumed",
+            permit_id=permit.permit_id if permit is not None else None,
+            effect_id=prepared.descriptor.effect_id,
+        )
+
+    def _consume(self, permit: ApprovalPermit | None, prepared: PreparedEffect) -> None:
+        """Apply the permit checks and mark the permit consumed."""
         if permit is None:
             _deny("dispatch has no approval permit")
         record = self._permits.get(permit.permit_id)
@@ -367,6 +449,64 @@ class EffectMediator:
             resolved["path"] = self._workspace_root / path
         return resolved
 
+    # ------------------------------------------------------------------
+    # Trace recording
+    # ------------------------------------------------------------------
+
+    def _trace_descriptor(
+        self,
+        *,
+        stage_id: str,
+        capability: str,
+        policy_id: str,
+        outcome: str,
+        schema: str | None = None,
+        canonicalizer_version: str | None = None,
+        effect_id: str | None = None,
+        path: str | None = None,
+        content_sha256: str | None = None,
+        diagnostic: str | None = None,
+    ) -> None:
+        if self._trace is None:
+            return
+        self._trace.effect_descriptor(
+            stage_id=stage_id,
+            capability=capability,
+            policy_id=policy_id,
+            outcome=outcome,
+            schema=schema,
+            canonicalizer_version=canonicalizer_version,
+            effect_id=effect_id,
+            path=path,
+            content_sha256=content_sha256,
+            diagnostic=diagnostic,
+        )
+
+    def _trace_dispatch(
+        self,
+        *,
+        policy_id: str,
+        outcome: str,
+        permit_id: str | None = None,
+        effect_id: str | None = None,
+        expected_effect_id: str | None = None,
+        observed_effect_id: str | None = None,
+        diagnostic: str | None = None,
+    ) -> None:
+        if self._trace is None:
+            return
+        self._trace.effect_dispatch(
+            policy_id=policy_id,
+            outcome=outcome,
+            schema=EFFECT_SCHEMA_ID,
+            canonicalizer_version=CANONICALIZER_EW1,
+            permit_id=permit_id,
+            effect_id=effect_id,
+            expected_effect_id=expected_effect_id,
+            observed_effect_id=observed_effect_id,
+            diagnostic=diagnostic,
+        )
+
 
 @dataclass(frozen=True)
 class EffectContract:
@@ -383,12 +523,15 @@ class EffectContract:
     ir_sha256: str
     workspace_root: Path
 
-    def mediator_for(self, run_id: str) -> EffectMediator:
+    def mediator_for(
+        self, run_id: str, *, trace: ContractEventSink | None = None
+    ) -> EffectMediator:
         """Create the run-scoped mediator for one workflow run."""
         return EffectMediator(
             run_id=run_id,
             ir_sha256=self.ir_sha256,
             workspace_root=self.workspace_root,
+            trace=trace,
         )
 
 
@@ -403,3 +546,8 @@ __all__ = [
     "EffectMediator",
     "PreparedEffect",
 ]
+
+
+def _digest_or_none(value: str | None) -> str | None:
+    """Keep a compared effect id only when it is a well-formed digest."""
+    return value if is_sha256_digest(value) else None
