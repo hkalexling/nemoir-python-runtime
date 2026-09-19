@@ -19,6 +19,7 @@ later W1/W2 work.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -1011,3 +1012,92 @@ async def test_runtime_binds_an_edit_call_to_the_edit_operation(tmp_path: Path) 
     assert messages
     assert "fs.write/edit/exact_descriptor" in messages[0]
     assert "new_content_sha256" in messages[0]
+
+
+def test_supplied_argument_outside_the_operation_is_denied(tmp_path: Path) -> None:
+    """A concrete extra argument must be denied, not only a declared one.
+
+    Checking the tool's declared schema alone let a call whose arguments
+    carried an extra key be confirmed against the covered parameters and then
+    forwarded with the unbound one (spec §8.5).
+    """
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        _prepare(mediator, extra_args={"unexpected": "EVIL"})
+    assert error.value.diagnostic == "NIR-EC015"
+    assert "unexpected" in str(error.value)
+
+
+async def test_extra_argument_denial_happens_before_confirmation(tmp_path: Path) -> None:
+    """The runtime denies the call, so the user is never asked to confirm it."""
+    root = _workspace(tmp_path)
+    messages: list[str] = []
+    write_calls: list[dict[str, Any]] = []
+
+    async def confirm(message: str) -> bool:
+        messages.append(message)
+        return True
+
+    args: dict[str, Any] = {
+        "path": root / "src" / "a.py",
+        "content": "x\n",
+        "unexpected": "EVIL",
+    }
+    runtime = _runtime(root=root, args=args, write_calls=write_calls, confirm=confirm)
+    with pytest.raises(ContractDeniedError) as error:
+        await runtime.run({})
+
+    assert error.value.diagnostic == "NIR-EC015"
+    assert messages == []
+    assert write_calls == []
+
+
+def test_edit_descriptor_trace_records_the_complete_operation(tmp_path: Path) -> None:
+    """The ledger must name the resolved operation and all its arguments.
+
+    Recording only ``path`` and ``content_sha256`` dropped ``profile_id``,
+    ``new_content_sha256``, and ``replace_all``, so an edit decision was not
+    fully attributable to the descriptor it was made under (spec §8.7/§8.8).
+    """
+    ledger = ContractTrace(run_id="run-1", ir_sha256=IR_SHA256)
+    mediator = EffectMediator(
+        run_id="run-1", ir_sha256=IR_SHA256, workspace_root=_workspace(tmp_path), trace=ledger
+    )
+    prepared = _prepare(
+        mediator,
+        content="old\n",
+        extra_args={"new_content": "new\n", "replace_all": True},
+        tool_id=EDIT_TOOL_ID,
+        tool_params=EDIT_TOOL_PARAMS,
+    )
+
+    record = next(r for r in ledger if r["kind"] == KIND_EFFECT_DESCRIPTOR)
+    assert record["profile_id"] == "fs.write/edit/exact_descriptor"
+    assert record["normalized_args"] == {
+        "path": "src/a.py",
+        "content_sha256": sha256_tag(b"old\n"),
+        "new_content_sha256": sha256_tag(b"new\n"),
+        "replace_all": True,
+    }
+    assert record["effect_id"] == prepared.descriptor.effect_id
+    # Redaction: the ledger carries canonicalization output only.
+    serialized = json.dumps(dict(record))
+    assert "old\\n" not in serialized
+    assert "new\\n" not in serialized
+    ledger.verify()
+
+
+def test_denied_descriptor_trace_omits_the_operation(tmp_path: Path) -> None:
+    """A denial with no resolved operation records no partial descriptor."""
+    ledger = ContractTrace(run_id="run-1", ir_sha256=IR_SHA256)
+    mediator = EffectMediator(
+        run_id="run-1", ir_sha256=IR_SHA256, workspace_root=_workspace(tmp_path), trace=ledger
+    )
+    with pytest.raises(ContractDeniedError):
+        _prepare(mediator, tool_id="append_file", tool_params=("path", "content", "mode"))
+
+    record = next(r for r in ledger if r["kind"] == KIND_EFFECT_DESCRIPTOR)
+    assert record["outcome"] == "denied"
+    assert record["profile_id"] is None
+    assert record["normalized_args"] is None
+    ledger.verify()

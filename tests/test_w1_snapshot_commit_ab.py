@@ -536,3 +536,48 @@ def test_evidence_values_cannot_diverge_from_their_digests(tmp_path: Path) -> No
         assert evidence.result_fields["score"] == {"detail": ["ok"]}
         for field, value in evidence.result_fields.items():
             assert sha256_tag(to_canonical_bytes(value)) == evidence.result_field_digests[field]
+
+
+def test_evidence_cannot_be_mutated_through_result_fields(tmp_path: Path) -> None:
+    """Mutating a value read out of evidence must not change the evidence.
+
+    ``MappingProxyType`` guards only the top-level mapping, so a nested list
+    returned by ``result_fields`` was still the stored object: appending to it
+    made the reader's value disagree with ``result_field_digests`` while the
+    digest stayed fixed (spec §8.2). Evidence now keeps canonical bytes and
+    hands out a fresh decode per access.
+    """
+    root = tmp_path / "workspace"
+    write_tree(root, TREE_A)
+    with SnapshotStore(run_id="run-1", ir_sha256=IR_SHA256) as store:
+        with store.enter_verifier(
+            "candidate",
+            PROVIDER,
+            root,
+            verifier_id="Evaluate",
+            declared_outputs=("items", "detail"),
+        ) as session:
+            session.complete({"items": [1], "detail": {"notes": ["ok"]}})
+
+        evidence = store.current_evidence("candidate")
+        assert evidence is not None
+        digest_before = dict(evidence.result_field_digests)
+
+        # Mutate through the returned mapping; the proxy still rejects a
+        # top-level rebind, and nested mutation must not reach the record.
+        evidence.result_fields["items"].append(2)
+        evidence.result_fields["detail"]["notes"].append("tampered")
+        with pytest.raises(TypeError):
+            evidence.result_fields["items"] = ["replaced"]  # type: ignore[index]
+
+        assert evidence.result_fields["items"] == [1]
+        assert evidence.result_fields["detail"] == {"notes": ["ok"]}
+        assert dict(evidence.result_field_digests) == digest_before
+        for field, value in evidence.result_fields.items():
+            assert sha256_tag(to_canonical_bytes(value)) == evidence.result_field_digests[field]
+
+        # A fresh read must not share objects with a previous one.
+        first = evidence.result_fields["detail"]
+        second = evidence.result_fields["detail"]
+        assert first is not second
+        assert first["notes"] is not second["notes"]

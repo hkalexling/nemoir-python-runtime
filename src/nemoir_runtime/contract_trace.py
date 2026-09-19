@@ -117,7 +117,9 @@ _OPTIONAL_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType(
         KIND_COMMIT_DECISION: frozenset(
             {"diagnostic", "expected_subject_version", "observed_subject_version"}
         ),
-        KIND_EFFECT_DESCRIPTOR: frozenset({"effect_id", "path", "content_sha256", "diagnostic"}),
+        KIND_EFFECT_DESCRIPTOR: frozenset(
+            {"effect_id", "path", "content_sha256", "diagnostic", "profile_id", "normalized_args"}
+        ),
         KIND_EFFECT_CONFIRMATION: frozenset(
             {"permit_id", "effect_id", "stage_id", "capability", "reason"}
         ),
@@ -227,6 +229,8 @@ class ContractEventSink(Protocol):
         schema: str,
         canonicalizer_version: str,
         effect_id: str | None = None,
+        profile_id: str | None = None,
+        normalized_args: Mapping[str, Any] | None = None,
         path: str | None = None,
         content_sha256: str | None = None,
         diagnostic: str | None = None,
@@ -402,6 +406,8 @@ class ContractTrace:
         schema: str,
         canonicalizer_version: str,
         effect_id: str | None = None,
+        profile_id: str | None = None,
+        normalized_args: Mapping[str, Any] | None = None,
         path: str | None = None,
         content_sha256: str | None = None,
         diagnostic: str | None = None,
@@ -411,6 +417,13 @@ class ContractTrace:
         ``schema`` and ``canonicalizer_version`` are recorded for denials too:
         they name the canonical form the mediator was required to build, which
         is what makes a denial attributable to a contract version.
+
+        ``profile_id`` and ``normalized_args`` record the *complete* resolved
+        operation descriptor, not only its ``path`` and ``content`` fields, so
+        the ledger can attribute a decision to the exact mediated operation
+        (spec §8.5/§8.8). ``normalized_args`` holds canonicalization output —
+        normalized paths, digests, and booleans — never raw subject or content
+        bytes.
         """
         self._append(
             KIND_EFFECT_DESCRIPTOR,
@@ -421,6 +434,8 @@ class ContractTrace:
             schema=schema,
             canonicalizer_version=canonicalizer_version,
             effect_id=effect_id,
+            profile_id=profile_id,
+            normalized_args=None if normalized_args is None else dict(normalized_args),
             path=path,
             content_sha256=content_sha256,
             diagnostic=diagnostic,
@@ -615,6 +630,24 @@ class ContractTrace:
                 found.append(f"{where}: invalid descriptor outcome {outcome!r}")
             if outcome == "denied" and diagnostic is None:
                 found.append(f"{where}: a denied descriptor must name its diagnostic")
+            profile_id = record.get("profile_id")
+            if profile_id is not None and (not isinstance(profile_id, str) or not profile_id):
+                found.append(f"{where}: profile_id must be a non-empty string")
+            normalized = record.get("normalized_args")
+            if normalized is not None:
+                if not isinstance(normalized, dict) or not normalized:
+                    found.append(f"{where}: normalized_args must be a non-empty mapping")
+                else:
+                    normalized_mapping = cast("Mapping[object, object]", normalized)
+                    for name, value in normalized_mapping.items():
+                        if not isinstance(name, str) or not name:
+                            found.append(
+                                f"{where}: normalized_args names must be non-empty strings"
+                            )
+                        elif not isinstance(value, (str, bool, int, float)):
+                            found.append(
+                                f"{where}: normalized_args['{name}'] must be a canonical scalar"
+                            )
         elif kind == KIND_EFFECT_CONFIRMATION:
             outcome = record.get("outcome")
             if outcome not in CONFIRMATION_OUTCOMES:

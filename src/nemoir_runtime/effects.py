@@ -270,6 +270,8 @@ class EffectMediator:
             schema=descriptor.schema,
             canonicalizer_version=prepared.profile.canonicalizer_version,
             effect_id=descriptor.effect_id,
+            profile_id=descriptor.profile_id,
+            normalized_args=dict(descriptor.normalized_sensitive_args),
             # Both W1 operations cover ``path`` and ``content``; use ``get`` so a
             # future catalog operation without them records a partial descriptor
             # instead of raising from the trace path.
@@ -317,6 +319,17 @@ class EffectMediator:
         missing = sorted(param for param in resolved.protected_params if args.get(param) is None)
         if missing:
             _deny(f"'{capability}' call is missing protected parameter(s): {', '.join(missing)}")
+        # ``_require_operation_match`` proves the operation covers the tool's
+        # declared parameters; this proves the concrete call supplies nothing
+        # else. An unbound parameter would otherwise be forwarded to the
+        # handler after confirmation bought only the covered arguments
+        # (spec §8.5).
+        unexpected = sorted(set(args) - set(resolved.protected_params))
+        if unexpected:
+            _deny(
+                f"'{capability}' call passes parameter(s) that operation "
+                f"'{resolved.profile_id}' does not bind: {', '.join(unexpected)}"
+            )
 
         normalized, summary = self._canonicalize(kinds, args)
         descriptor = EffectDescriptor(
@@ -660,6 +673,8 @@ class EffectMediator:
         schema: str = EFFECT_SCHEMA_ID,
         canonicalizer_version: str = CANONICALIZER_EW1,
         effect_id: str | None = None,
+        profile_id: str | None = None,
+        normalized_args: Mapping[str, Any] | None = None,
         path: str | None = None,
         content_sha256: str | None = None,
         diagnostic: str | None = None,
@@ -674,6 +689,8 @@ class EffectMediator:
             schema=schema,
             canonicalizer_version=canonicalizer_version,
             effect_id=effect_id,
+            profile_id=profile_id,
+            normalized_args=normalized_args,
             path=path,
             content_sha256=content_sha256,
             diagnostic=diagnostic,

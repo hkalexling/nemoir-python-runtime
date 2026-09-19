@@ -136,10 +136,12 @@ class SnapshotInfo:
 class VerifierEvidence:
     """Bound evidence created by the store after a successful verifier run.
 
-    ``snapshot_handle`` is runtime-only and never serialized. ``result_fields``
-    holds the declared verifier outputs; ``result_field_digests`` hashes each
-    of them from canonical bytes so the trace can compare results without
-    recording raw values.
+    ``snapshot_handle`` is runtime-only and never serialized. The declared
+    verifier outputs are kept here as their canonical bytes, and both
+    ``result_fields`` and ``result_field_digests`` are derived views over those
+    bytes: every access re-decodes a fresh copy and re-hashes it. A caller
+    therefore cannot mutate evidence into disagreement with its own digests,
+    and cannot reach the stored record through a returned value (spec §8.2).
     """
 
     ir_sha256: str
@@ -148,9 +150,22 @@ class VerifierEvidence:
     verifier_id: str
     subject_version: str
     snapshot_handle: SnapshotHandle
-    result_fields: Mapping[str, Any]
-    result_field_digests: Mapping[str, str]
+    _result_field_bytes: Mapping[str, bytes]
     schema: str = EVIDENCE_SCHEMA_ID
+
+    @property
+    def result_fields(self) -> Mapping[str, Any]:
+        """A fresh decode of the canonical verifier outputs."""
+        return MappingProxyType(
+            {name: json.loads(raw) for name, raw in self._result_field_bytes.items()}
+        )
+
+    @property
+    def result_field_digests(self) -> Mapping[str, str]:
+        """Digests of the same canonical bytes ``result_fields`` decodes."""
+        return MappingProxyType(
+            {name: sha256_tag(raw) for name, raw in self._result_field_bytes.items()}
+        )
 
 
 @dataclass(frozen=True)
@@ -512,7 +527,7 @@ class SnapshotStore:
         declared_outputs: tuple[str, ...],
     ) -> VerifierEvidence:
         record = self._require_record(snapshot_handle)
-        fields: dict[str, Any] = {}
+        field_bytes: dict[str, bytes] = {}
         digests: dict[str, str] = {}
         for name in declared_outputs:
             value = result[name]
@@ -523,21 +538,12 @@ class SnapshotStore:
                     f"verifier '{verifier_id}' output '{name}' is not a canonical JSON value: {exc}"
                 )
                 raise StageOutputValidationError(msg) from exc
-            digest = sha256_tag(canonical)
-            # Store a private canonical copy, not the caller's object: a nested
-            # list or mapping in ``result`` would otherwise stay aliased, and a
-            # later in-place mutation would silently diverge from the digest
-            # the evidence claims (spec §8.2).
-            try:
-                stored = json.loads(canonical)
-            except ValueError as exc:  # pragma: no cover - canonical bytes are valid JSON
-                msg = (
-                    f"verifier '{verifier_id}' output '{name}' could not be "
-                    f"stored canonically: {exc}"
-                )
-                raise StageOutputValidationError(msg) from exc
-            fields[name] = stored
-            digests[name] = digest
+            # Keep the canonical bytes only: ``result_fields`` decodes a fresh
+            # copy from them and ``result_field_digests`` re-hashes them, so the
+            # value a reader sees and the digest it is checked against can never
+            # disagree (spec §8.2).
+            field_bytes[name] = canonical
+            digests[name] = sha256_tag(canonical)
         evidence = VerifierEvidence(
             ir_sha256=self._ir_sha256,
             run_id=self._run_id,
@@ -545,8 +551,7 @@ class SnapshotStore:
             verifier_id=verifier_id,
             subject_version=record.subject_version,
             snapshot_handle=snapshot_handle,
-            result_fields=MappingProxyType(fields),
-            result_field_digests=MappingProxyType(digests),
+            _result_field_bytes=MappingProxyType(field_bytes),
         )
         self._evidence[record.class_id] = evidence
         if self._trace is not None:
