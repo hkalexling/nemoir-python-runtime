@@ -37,7 +37,10 @@ from typing import Any, cast
 import pytest
 
 from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
-from nemoir_runtime.capabilities import FS_WRITE_EXACT_DESCRIPTOR
+from nemoir_runtime.capabilities import (
+    FS_WRITE_EDIT_EXACT_DESCRIPTOR,
+    FS_WRITE_EXACT_DESCRIPTOR,
+)
 from nemoir_runtime.contract_trace import (
     CONTRACT_TRACE_FORMAT,
     KIND_COMMIT_DECISION,
@@ -70,7 +73,7 @@ VECTOR_FIXTURE = CONTRACT_DIR / "w1-proof-vectors.json"
 VECTOR_FORMAT = "nemoir.w1-proof-vectors/0.1"
 UPDATE_ENV = "NEMOIR_UPDATE_W1_VECTORS"
 
-IR_SHA256 = "sha256:91c404a1eb36f683e70052a02a1984ee0786eb58d061b980929a61b06728a901"
+IR_SHA256 = "sha256:7ef690a58ec7136c141f8b40dc6246f4e961dda48368ec576ed71ee9b76d1782"
 RUN_ID = "w1-proof"
 CLASS_ID = "candidate"
 VERIFIER_ID = "Evaluate"
@@ -137,14 +140,27 @@ def _load_contract_fixture() -> tuple[dict[str, Any], SubjectProvider]:
     assert provider.root_id == WORKSPACE_ROOT_ID
     assert provider.canonicalizer_version == CANONICALIZER_NM1
 
-    assert ir["effect_profiles"] == [
-        {
-            "profile_id": FS_WRITE_EXACT_DESCRIPTOR.profile_id,
-            "capability": FS_WRITE_EXACT_DESCRIPTOR.capability,
-            "protected_params": list(FS_WRITE_EXACT_DESCRIPTOR.protected_params),
-            "canonicalizer_version": FS_WRITE_EXACT_DESCRIPTOR.canonicalizer_version,
-            "binding": FS_WRITE_EXACT_DESCRIPTOR.binding,
-        }
+    # The artifact declares every catalog operation of the confirmation-reached
+    # capability, sorted by profile id (spec §8.4/§8.5).
+    assert ir["effect_profiles"] == sorted(
+        (
+            {
+                "profile_id": profile.profile_id,
+                "capability": profile.capability,
+                "tool_id": profile.tool_id,
+                "protected_params": list(profile.protected_params),
+                "canonicalizer_version": profile.canonicalizer_version,
+                "binding": profile.binding,
+            }
+            for profile in (FS_WRITE_EDIT_EXACT_DESCRIPTOR, FS_WRITE_EXACT_DESCRIPTOR)
+        ),
+        key=lambda profile: profile["profile_id"],
+    )
+    confirmation = ir["policies"][0]["confirmation"]
+    assert confirmation["binding"] == "exact_descriptor"
+    assert confirmation["profile_ids"] == [
+        "fs.write/edit/exact_descriptor",
+        "fs.write/exact_descriptor",
     ]
     commit = next(node for node in ir["nodes"] if node.get("commit_requires"))
     assert commit["commit_requires"] == [CLASS_ID]
@@ -192,6 +208,8 @@ def _prepare_fs_write(
         capability="fs.write",
         args={"path": root / path, "content": content},
         policy_id=POLICY_ID,
+        tool_id=FS_WRITE_EXACT_DESCRIPTOR.tool_id,
+        tool_params=FS_WRITE_EXACT_DESCRIPTOR.protected_params,
     )
 
 
@@ -273,6 +291,8 @@ def test_contract_proof_records_admission_and_both_denials(tmp_path: Path) -> No
                 capability="fs.write",
                 args={"path": "../escape.py", "content": "x\n"},
                 policy_id=POLICY_ID,
+                tool_id=FS_WRITE_EXACT_DESCRIPTOR.tool_id,
+                tool_params=FS_WRITE_EXACT_DESCRIPTOR.protected_params,
             )
         assert denied_escape.value.diagnostic == "NIR-EC015"
 

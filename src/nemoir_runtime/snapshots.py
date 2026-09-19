@@ -30,6 +30,7 @@ those families into the released trace archive per spec §8.7.
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -63,8 +64,6 @@ if TYPE_CHECKING:
 EVIDENCE_SCHEMA_ID = "agent-workflow.evidence/v1"
 COMMIT_BINDING_SNAPSHOT_HANDLE = "snapshot_handle"
 
-_DIGEST_PREFIX = "sha256:"
-_DIGEST_LENGTH = len(_DIGEST_PREFIX) + 64
 _DIAGNOSTIC_PROVIDER_LINKAGE = "NIR-EC009"
 _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE = "NIR-EC014"
 _DIAGNOSTIC_SUBJECT_MISMATCH = "NIR-EC012"
@@ -518,13 +517,26 @@ class SnapshotStore:
         for name in declared_outputs:
             value = result[name]
             try:
-                digest = sha256_tag(to_canonical_bytes(value))
+                canonical = to_canonical_bytes(value)
             except TypeError as exc:
                 msg = (
                     f"verifier '{verifier_id}' output '{name}' is not a canonical JSON value: {exc}"
                 )
                 raise StageOutputValidationError(msg) from exc
-            fields[name] = value
+            digest = sha256_tag(canonical)
+            # Store a private canonical copy, not the caller's object: a nested
+            # list or mapping in ``result`` would otherwise stay aliased, and a
+            # later in-place mutation would silently diverge from the digest
+            # the evidence claims (spec §8.2).
+            try:
+                stored = json.loads(canonical)
+            except ValueError as exc:  # pragma: no cover - canonical bytes are valid JSON
+                msg = (
+                    f"verifier '{verifier_id}' output '{name}' could not be "
+                    f"stored canonically: {exc}"
+                )
+                raise StageOutputValidationError(msg) from exc
+            fields[name] = stored
             digests[name] = digest
         evidence = VerifierEvidence(
             ir_sha256=self._ir_sha256,
@@ -697,9 +709,8 @@ class VerifierSession:
 
 
 def _is_sha256_tag(value: str) -> bool:
-    if len(value) != _DIGEST_LENGTH or not value.startswith(_DIGEST_PREFIX):
-        return False
-    return all(character in "0123456789abcdef" for character in value[len(_DIGEST_PREFIX) :])
+    """True for exactly ``"sha256:"`` plus 64 lowercase hexadecimal digits."""
+    return is_sha256_digest(value)
 
 
 def _describe_candidate(candidate: object) -> str:

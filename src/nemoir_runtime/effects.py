@@ -39,9 +39,10 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 from nemoir_runtime.canonical import hash_record, sha256_tag
 from nemoir_runtime.capabilities import (
+    FS_WRITE_EDIT_EXACT_DESCRIPTOR,
     FS_WRITE_EXACT_DESCRIPTOR,
     EffectProfile,
-    effect_profile_for_capability,
+    effect_profiles_for_capability,
 )
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
@@ -52,7 +53,7 @@ from nemoir_runtime.errors import ContractDeniedError
 from nemoir_runtime.subjects import Nm1Error, validate_path
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
 EFFECT_SCHEMA_ID = "agent-workflow.effect/v1"
 CANONICALIZER_EW1 = "ew1"
@@ -61,7 +62,26 @@ DIAGNOSTIC_EFFECT_DENIED = "NIR-EC015"
 DIAGNOSTIC_NO_EFFECT_PROFILE = "NIR-EC018"
 
 _SUMMARY_LINE_LIMIT = 60
-_WRITE_PROTECTED_PARAMS = frozenset(FS_WRITE_EXACT_DESCRIPTOR.protected_params)
+
+# How ``ew1`` canonicalizes each protected parameter of a catalog operation.
+# ``path`` normalizes a root-relative workspace path, ``digest`` represents the
+# value by its ``sha256:`` digest under ``<param>_sha256``, and ``bool``
+# canonicalizes a JSON boolean. A profile without an entry here has no W1
+# canonicalizer and is denied.
+_EW1_PARAM_KINDS: Mapping[str, Mapping[str, str]] = MappingProxyType(
+    {
+        FS_WRITE_EXACT_DESCRIPTOR.profile_id: {
+            "path": "path",
+            "content": "digest",
+        },
+        FS_WRITE_EDIT_EXACT_DESCRIPTOR.profile_id: {
+            "path": "path",
+            "content": "digest",
+            "new_content": "digest",
+            "replace_all": "bool",
+        },
+    }
+)
 
 
 def _deny(
@@ -88,8 +108,10 @@ def _deny(
 class EffectDescriptor:
     """The canonical effect descriptor hashed into an ``EffectId`` (spec §8.5).
 
-    ``normalized_sensitive_args`` holds exactly the profile's protected
-    parameters in canonical form: for ``fs.write`` that is
+    ``profile_id`` names the resolved catalog operation, so a confirmation for
+    one mediated operation can never authorize another. ``normalized_sensitive_args``
+    holds exactly that operation's protected parameters in canonical form; for
+    the whole-file ``fs.write`` operation that is
     ``{"path": <ew1 workspace path>, "content_sha256": <digest>}``.
     ``subject_version`` is present only when the effect consumes a snapshot;
     ordinary mutation effects omit it.
@@ -100,7 +122,8 @@ class EffectDescriptor:
     run_id: str
     stage_id: str
     capability: str
-    normalized_sensitive_args: Mapping[str, str]
+    profile_id: str
+    normalized_sensitive_args: Mapping[str, Any]
     policy_id: str
     subject_version: str | None = None
 
@@ -112,6 +135,7 @@ class EffectDescriptor:
             "run_id": self.run_id,
             "stage_id": self.stage_id,
             "capability": self.capability,
+            "profile_id": self.profile_id,
             "normalized_sensitive_args": dict(self.normalized_sensitive_args),
             "policy_id": self.policy_id,
         }
@@ -170,6 +194,12 @@ class EffectMediator:
         workspace_root: str | os.PathLike[str],
         trace: ContractEventSink | None = None,
     ) -> None:
+        if not run_id:
+            msg = "run_id must be non-empty"
+            raise ValueError(msg)
+        if not is_sha256_digest(ir_sha256):
+            msg = f"ir_sha256 must be 'sha256:' plus 64 lowercase hex digits, got {ir_sha256!r}"
+            raise ValueError(msg)
         self._run_id = run_id
         self._ir_sha256 = ir_sha256
         # A sink stamps its own identity on every record, so a foreign sink
@@ -197,6 +227,8 @@ class EffectMediator:
         capability: str,
         args: Mapping[str, Any],
         policy_id: str,
+        tool_id: str | None,
+        tool_params: Sequence[str] | None,
         profile: EffectProfile | None = None,
     ) -> PreparedEffect:
         """Canonicalize a concrete mediated call into a prepared effect.
@@ -204,6 +236,11 @@ class EffectMediator:
         Raises :class:`ContractDeniedError` with ``NIR-EC015`` on any
         canonicalization failure, before any confirmation is requested. The
         outcome — prepared or denied — is recorded on the optional trace sink.
+
+        ``tool_id`` and ``tool_params`` are the dispatching tool's canonical
+        identity and its complete declared parameter set. They select the one
+        catalog operation this call resolves to and let the mediator refuse a
+        dispatch whose parameters the profile does not bind.
         """
         try:
             prepared = self._prepare(
@@ -211,6 +248,8 @@ class EffectMediator:
                 capability=capability,
                 args=args,
                 policy_id=policy_id,
+                tool_id=tool_id,
+                tool_params=tool_params,
                 profile=profile,
             )
         except ContractDeniedError as exc:
@@ -231,8 +270,13 @@ class EffectMediator:
             schema=descriptor.schema,
             canonicalizer_version=prepared.profile.canonicalizer_version,
             effect_id=descriptor.effect_id,
-            path=descriptor.normalized_sensitive_args["path"],
-            content_sha256=descriptor.normalized_sensitive_args["content_sha256"],
+            # Both W1 operations cover ``path`` and ``content``; use ``get`` so a
+            # future catalog operation without them records a partial descriptor
+            # instead of raising from the trace path.
+            path=_text_or_none(descriptor.normalized_sensitive_args.get("path")),
+            content_sha256=_text_or_none(
+                descriptor.normalized_sensitive_args.get("content_sha256")
+            ),
         )
         return prepared
 
@@ -243,39 +287,46 @@ class EffectMediator:
         capability: str,
         args: Mapping[str, Any],
         policy_id: str,
+        tool_id: str | None,
+        tool_params: Sequence[str] | None,
         profile: EffectProfile | None = None,
     ) -> PreparedEffect:
-        """Build the descriptor or deny with ``NIR-EC015``."""
-        resolved = profile if profile is not None else effect_profile_for_capability(capability)
-        if resolved is None:
-            _deny(f"capability '{capability}' has no catalog effect profile")
-        if resolved.profile_id != FS_WRITE_EXACT_DESCRIPTOR.profile_id:
-            _deny(f"effect profile '{resolved.profile_id}' has no W1 canonicalizer")
-        if resolved.canonicalizer_version != CANONICALIZER_EW1:
-            _deny(
-                f"effect profile '{resolved.profile_id}' requires "
-                f"canonicalizer '{resolved.canonicalizer_version}', not '{CANONICALIZER_EW1}'"
+        """Resolve the catalog operation, then build the descriptor."""
+        resolved = (
+            profile
+            if profile is not None
+            else self._resolve_operation(
+                capability=capability, tool_id=tool_id, tool_params=tool_params
             )
+        )
         if resolved.capability != capability:
             _deny(
                 f"effect profile '{resolved.profile_id}' covers capability "
                 f"'{resolved.capability}', not '{capability}'"
             )
-        missing = sorted(param for param in _WRITE_PROTECTED_PARAMS if args.get(param) is None)
+        if profile is not None:
+            self._require_operation_match(resolved, tool_id=tool_id, tool_params=tool_params)
+        if resolved.canonicalizer_version != CANONICALIZER_EW1:
+            _deny(
+                f"effect profile '{resolved.profile_id}' requires "
+                f"canonicalizer '{resolved.canonicalizer_version}', not '{CANONICALIZER_EW1}'"
+            )
+        kinds = _EW1_PARAM_KINDS.get(resolved.profile_id)
+        if kinds is None:
+            _deny(f"effect profile '{resolved.profile_id}' has no W1 canonicalizer")
+        missing = sorted(param for param in resolved.protected_params if args.get(param) is None)
         if missing:
-            _deny(f"fs.write call is missing protected parameter(s): {', '.join(missing)}")
+            _deny(f"'{capability}' call is missing protected parameter(s): {', '.join(missing)}")
 
-        normalized_path = self._normalize_path(args.get("path"))
-        content_digest, summary = self._content_digest(args.get("content"))
+        normalized, summary = self._canonicalize(kinds, args)
         descriptor = EffectDescriptor(
             schema=EFFECT_SCHEMA_ID,
             ir_sha256=self._ir_sha256,
             run_id=self._run_id,
             stage_id=stage_id,
             capability=capability,
-            normalized_sensitive_args=MappingProxyType(
-                {"path": normalized_path, "content_sha256": content_digest}
-            ),
+            profile_id=resolved.profile_id,
+            normalized_sensitive_args=MappingProxyType(normalized),
             policy_id=policy_id,
         )
         return PreparedEffect(
@@ -283,6 +334,91 @@ class EffectMediator:
             profile=resolved,
             display=self._render_display(descriptor, summary),
         )
+
+    @staticmethod
+    def _resolve_operation(
+        *, capability: str, tool_id: str | None, tool_params: Sequence[str] | None
+    ) -> EffectProfile:
+        """Select the one catalog operation a mediated call resolves to.
+
+        A capability may have several operations, so identity is taken from the
+        dispatching tool and the operation is confirmed to bind that tool's
+        complete parameter set. A call that matches nothing, or matches more
+        than one operation, is denied instead of being confirmed against a
+        partial descriptor (spec §8.5).
+        """
+        catalog = effect_profiles_for_capability(capability)
+        if not catalog:
+            _deny(f"capability '{capability}' has no catalog effect profile")
+        if tool_id is None:
+            _deny(
+                f"capability '{capability}' cannot be descriptor-bound without the "
+                "dispatching tool identity"
+            )
+        candidates = [item for item in catalog if item.tool_id == tool_id]
+        if not candidates:
+            _deny(
+                f"tool '{tool_id}' has no catalog effect operation for capability "
+                f"'{capability}', so its dispatch cannot be descriptor-bound"
+            )
+        if len(candidates) > 1:  # pragma: no cover - catalog invariant
+            _deny(
+                f"tool '{tool_id}' matches more than one catalog effect operation for "
+                f"capability '{capability}'"
+            )
+        resolved = candidates[0]
+        EffectMediator._require_operation_match(resolved, tool_id=tool_id, tool_params=tool_params)
+        return resolved
+
+    @staticmethod
+    def _require_operation_match(
+        resolved: EffectProfile, *, tool_id: str | None, tool_params: Sequence[str] | None
+    ) -> None:
+        """Fail closed unless the dispatch is exactly the resolved operation."""
+        if tool_id is not None and resolved.tool_id != tool_id:
+            _deny(
+                f"effect profile '{resolved.profile_id}' dispatches tool "
+                f"'{resolved.tool_id}', not '{tool_id}'"
+            )
+        if tool_params is None:
+            _deny(
+                f"operation '{resolved.profile_id}' cannot be descriptor-bound without "
+                "the dispatching tool's declared parameter set"
+            )
+        declared = set(tool_params)
+        protected = set(resolved.protected_params)
+        uncovered = sorted(declared - protected)
+        if uncovered:
+            _deny(
+                f"tool '{resolved.tool_id}' declares parameter(s) that operation "
+                f"'{resolved.profile_id}' does not bind: {', '.join(uncovered)}"
+            )
+        unbound = sorted(protected - declared)
+        if unbound:
+            _deny(
+                f"tool '{resolved.tool_id}' does not declare protected parameter(s) of "
+                f"operation '{resolved.profile_id}': {', '.join(unbound)}"
+            )
+
+    def _canonicalize(
+        self, kinds: Mapping[str, str], args: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], str]:
+        """Apply the frozen ``ew1`` rules to every protected parameter."""
+        normalized: dict[str, Any] = {}
+        summaries: list[str] = []
+        for name, kind in kinds.items():
+            if kind == "path":
+                normalized[name] = self._normalize_path(args.get(name))
+            elif kind == "digest":
+                digest, summary = self._content_digest(name, args.get(name))
+                normalized[f"{name}_sha256"] = digest
+                summaries.append(summary)
+            else:
+                value = args.get(name)
+                if not isinstance(value, bool):
+                    _deny(f"fs.write parameter '{name}' must be a boolean")
+                normalized[name] = value
+        return normalized, "; ".join(summaries)
 
     def _normalize_path(self, raw: object) -> str:
         """Normalize an ``fs.write`` path to a root-relative ``ew1`` path.
@@ -313,7 +449,7 @@ class EffectMediator:
         return text
 
     @staticmethod
-    def _content_digest(raw: object) -> tuple[str, str]:
+    def _content_digest(name: str, raw: object) -> tuple[str, str]:
         if isinstance(raw, str):
             data = raw.encode("utf-8")
         elif isinstance(raw, (bytes, bytearray)):
@@ -327,7 +463,7 @@ class EffectMediator:
             if len(first_line) <= _SUMMARY_LINE_LIMIT
             else first_line[: _SUMMARY_LINE_LIMIT - 1] + "…"
         )
-        return digest, f"{len(data)} bytes; first line: {preview!r}"
+        return digest, f"{name}: {len(data)} bytes; first line: {preview!r}"
 
     @staticmethod
     def _render_display(descriptor: EffectDescriptor, summary: str) -> str:
@@ -335,12 +471,16 @@ class EffectMediator:
         lines = [
             "Confirm effect:",
             f"  capability: {descriptor.capability}",
-            f"  path: {args.get('path', '<unknown>')}",
+            f"  operation: {descriptor.profile_id}",
             f"  policy: {descriptor.policy_id}",
-            f"  content: {args.get('content_sha256', '<unknown>')}",
-            f"  summary: {summary}",
-            f"  effect_id: {descriptor.effect_id}",
         ]
+        for name in sorted(args):
+            value = args[name]
+            lines.append(
+                f"  {name}: {value if not isinstance(value, bool) else str(value).lower()}"
+            )
+        lines.append(f"  summary: {summary}")
+        lines.append(f"  effect_id: {descriptor.effect_id}")
         if descriptor.subject_version is not None:
             lines.append(f"  subject_version: {descriptor.subject_version}")
         return "\n".join(lines)
@@ -620,3 +760,8 @@ __all__ = [
 def _digest_or_none(value: str | None) -> str | None:
     """Keep a compared effect id only when it is a well-formed digest."""
     return value if is_sha256_digest(value) else None
+
+
+def _text_or_none(value: object) -> str | None:
+    """Render a normalized descriptor argument for the trace, if present."""
+    return None if value is None else str(value)

@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_origin
 from nemoir_runtime.capabilities import (
     CAPABILITY_CATALOG,
     CapabilityParamType,
-    effect_profile_for_capability,
+    has_effect_profile,
 )
+from nemoir_runtime.contract_trace import is_sha256_digest
 from nemoir_runtime.errors import (
     DataUnavailableError,
     MaxStepsExceededError,
@@ -356,8 +357,15 @@ class WorkflowRuntime:
             if not effect_contract.workspace_root.is_absolute():
                 msg = "EffectContract workspace_root must be an absolute path"
                 raise WorkflowValidationError(msg)
-            if not effect_contract.ir_sha256:
-                msg = "EffectContract ir_sha256 must be non-empty"
+            # The descriptor hashes this identity, so a malformed value would
+            # still produce a well-formed-looking ``EffectId`` that attributes
+            # the effect to no real run or contract. Mirror the shape rule the
+            # snapshot store and contract ledger already enforce.
+            if not is_sha256_digest(effect_contract.ir_sha256):
+                msg = (
+                    "EffectContract ir_sha256 must be 'sha256:' plus 64 lowercase hex "
+                    f"digits, got {effect_contract.ir_sha256!r}"
+                )
                 raise WorkflowValidationError(msg)
         tools.require_capabilities(manifest.capabilities)
 
@@ -939,6 +947,18 @@ class WorkflowRuntime:
         # A descriptor-bound policy collects one permit per confirmation and
         # consumes them immediately before the dispatch below. ``NIR-EC015``
         # denials surface as ``ContractDeniedError`` before the handler runs.
+        #
+        # Resolve the tool that will actually be dispatched so the mediator can
+        # bind the canonical mediated operation (spec §8.5): ``ToolRegistry.call``
+        # uses the named tool when given one and the first registered tool for
+        # the capability otherwise, so resolve it the same way here.
+        dispatch_tool: Tool | None = None
+        if effects is not None:
+            dispatch_tool = (
+                self._tools.get_by_name(tool_name)
+                if tool_name is not None
+                else self._tools.get(capability)
+            )
         pending_permits: list[tuple[ApprovalPermit, PreparedEffect]] = []
         for policy in policies:
             if policy.kind == "before" and allow_before:
@@ -947,12 +967,12 @@ class WorkflowRuntime:
                 )
                 prepared: PreparedEffect | None = None
                 if effects is not None:
-                    profile = effect_profile_for_capability(capability)
+                    has_profile = has_effect_profile(capability)
                     requires_confirmation = any(
                         req.capability == "user.confirm" for req in policy.requires
                     )
                     if requires_confirmation:
-                        if profile is None:
+                        if not has_profile:
                             # ``version_bound_subjects/v1`` requires every
                             # governed confirmation to be descriptor-bound.
                             # Falling back to boolean confirmation for an
@@ -963,12 +983,21 @@ class WorkflowRuntime:
                             )
                         # Build the descriptor from the concrete mediated
                         # arguments before any confirmation is requested.
+                        # Build the descriptor from the concrete mediated
+                        # arguments and the dispatching tool's identity and
+                        # declared parameter set before any confirmation is
+                        # requested.
                         prepared = effects.prepare(
                             stage_id=stage.id,
                             capability=capability,
                             args=args,
                             policy_id=policy.id,
-                            profile=profile,
+                            tool_id=dispatch_tool.name if dispatch_tool is not None else None,
+                            tool_params=(
+                                tuple(dispatch_tool.input_schema)
+                                if dispatch_tool is not None
+                                else None
+                            ),
                         )
                 if emitter.has_sink or emitter.has_observer:
                     required_caps = [req.capability for req in policy.requires]
@@ -1052,6 +1081,10 @@ class WorkflowRuntime:
                     capability=capability,
                     args=args,
                     policy_id=confirmed.descriptor.policy_id,
+                    tool_id=dispatch_tool.name if dispatch_tool is not None else None,
+                    tool_params=(
+                        tuple(dispatch_tool.input_schema) if dispatch_tool is not None else None
+                    ),
                     profile=confirmed.profile,
                 )
                 effects.consume(permit, dispatch_prepared)

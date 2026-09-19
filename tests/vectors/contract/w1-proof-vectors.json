@@ -2,7 +2,7 @@
   "effect": {
     "canonicalizer_version": "ew1",
     "content_sha256": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
-    "effect_id": "sha256:6ef5ee628877af6c9bc614e5406cd08052d325cd5215f2752246ba01c16da574",
+    "effect_id": "sha256:c41523b63748f321bf5841e4f3fb7e3d9748b8878fd04d9776e638c382af8ec6",
     "path": "src/a.py",
     "policy_id": "before fs.write(path, content) requires user.confirm",
     "schema": "agent-workflow.effect/v1"
@@ -18,7 +18,7 @@
     "verifier_id": "Evaluate"
   },
   "format": "nemoir.w1-proof-vectors/0.1",
-  "ir_sha256": "sha256:91c404a1eb36f683e70052a02a1984ee0786eb58d061b980929a61b06728a901",
+  "ir_sha256": "sha256:7ef690a58ec7136c141f8b40dc6246f4e961dda48368ec576ed71ee9b76d1782",
   "subject": {
     "canonicalizer_version": "nm1",
     "class_id": "candidate",

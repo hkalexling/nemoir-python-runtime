@@ -61,9 +61,13 @@ if TYPE_CHECKING:
 
     from nemoir_runtime.events import WorkflowEvent
 
-IR_SHA256 = "sha256:91c404a1eb36f683e70052a02a1984ee0786eb58d061b980929a61b06728a901"
+IR_SHA256 = "sha256:7ef690a58ec7136c141f8b40dc6246f4e961dda48368ec576ed71ee9b76d1782"
 POLICY_ID = "before fs.write(path, content) requires user.confirm"
 OTHER_POLICY_ID = "before fs.write(path, content) requires user.confirm (second)"
+WRITE_TOOL_ID = "write_file"
+WRITE_TOOL_PARAMS = ("path", "content")
+EDIT_TOOL_ID = "edit_file"
+EDIT_TOOL_PARAMS = ("path", "content", "new_content", "replace_all")
 
 
 # ---------------------------------------------------------------------------
@@ -179,12 +183,20 @@ def _prepare(
     path: Any = "src/a.py",
     content: Any = "a\n",
     policy_id: str = POLICY_ID,
+    extra_args: Mapping[str, Any] | None = None,
+    tool_id: str | None = WRITE_TOOL_ID,
+    tool_params: tuple[str, ...] | None = WRITE_TOOL_PARAMS,
 ) -> PreparedEffect:
+    args: dict[str, Any] = {"path": path, "content": content}
+    if extra_args is not None:
+        args.update(extra_args)
     return mediator.prepare(
         stage_id="Apply",
         capability="fs.write",
-        args={"path": path, "content": content},
+        args=args,
         policy_id=policy_id,
+        tool_id=tool_id,
+        tool_params=tool_params,
     )
 
 
@@ -416,6 +428,8 @@ def test_missing_protected_argument_denies_before_confirmation(tmp_path: Path) -
             capability="fs.write",
             args={"path": "src/a.py"},
             policy_id=POLICY_ID,
+            tool_id=WRITE_TOOL_ID,
+            tool_params=WRITE_TOOL_PARAMS,
         )
     assert error.value.diagnostic == "NIR-EC015"
 
@@ -472,6 +486,7 @@ def test_descriptor_canonical_value_is_the_frozen_shape(tmp_path: Path) -> None:
         "run_id": "run-1",
         "stage_id": "Apply",
         "capability": "fs.write",
+        "profile_id": "fs.write/exact_descriptor",
         "normalized_sensitive_args": {
             "path": "src/a.py",
             "content_sha256": sha256_tag(content.encode("utf-8")),
@@ -482,6 +497,27 @@ def test_descriptor_canonical_value_is_the_frozen_shape(tmp_path: Path) -> None:
     assert prepared.descriptor.canonical_value() == expected
     assert prepared.descriptor.effect_id == hash_record(EFFECT_SCHEMA_ID, expected)
     assert prepared.descriptor.subject_version is None
+
+
+def test_edit_descriptor_binds_every_edit_parameter(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    prepared = _prepare(
+        mediator,
+        content="old\n",
+        extra_args={"new_content": "new\n", "replace_all": True},
+        tool_id=EDIT_TOOL_ID,
+        tool_params=EDIT_TOOL_PARAMS,
+    )
+
+    assert prepared.profile.profile_id == "fs.write/edit/exact_descriptor"
+    assert prepared.descriptor.normalized_sensitive_args == {
+        "path": "src/a.py",
+        "content_sha256": sha256_tag(b"old\n"),
+        "new_content_sha256": sha256_tag(b"new\n"),
+        "replace_all": True,
+    }
+    assert "new_content_sha256" in prepared.display
+    assert "replace_all: true" in prepared.display
 
 
 def test_absolute_and_relative_paths_normalize_to_one_descriptor(tmp_path: Path) -> None:
@@ -802,3 +838,176 @@ async def test_confirmation_without_catalog_profile_denies_ec018(tmp_path: Path)
     assert denied_descriptor["schema"] == EFFECT_SCHEMA_ID
     assert denied_descriptor["canonicalizer_version"] == "ew1"
     assert KIND_EFFECT_CONFIRMATION not in [record["kind"] for record in ledger]
+
+
+# ---------------------------------------------------------------------------
+# Operation identity: a confirmed write cannot authorize an edit
+# ---------------------------------------------------------------------------
+
+
+def test_write_permit_cannot_authorize_an_edit_with_a_different_new_content(
+    tmp_path: Path,
+) -> None:
+    """The reviewer's reproduction: an edit's mutation lives in ``new_content``.
+
+    The whole-file profile binds only ``path`` and ``content``, so confirming a
+    write must never dispatch an ``edit_file`` whose ``new_content`` differs
+    from what the user saw (spec §8.5, amendment record §8.8).
+    """
+    mediator = _mediator(_workspace(tmp_path))
+    confirmed = _prepare(mediator, content="old\n")
+    permit = mediator.issue_permit(confirmed)
+
+    # Same protected arguments, materially different mutation.
+    substituted = _prepare(
+        mediator,
+        content="old\n",
+        extra_args={"new_content": "EVIL", "replace_all": False},
+        tool_id=EDIT_TOOL_ID,
+        tool_params=EDIT_TOOL_PARAMS,
+    )
+    assert substituted.descriptor.profile_id == "fs.write/edit/exact_descriptor"
+    assert substituted.descriptor.effect_id != confirmed.descriptor.effect_id
+
+    with pytest.raises(ContractDeniedError) as error:
+        mediator.consume(permit, substituted)
+    assert error.value.diagnostic == "NIR-EC015"
+
+
+def test_write_operation_cannot_be_built_from_the_edit_tool(tmp_path: Path) -> None:
+    """Tool identity selects the operation, so a mismatched pair is denied."""
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        _prepare(mediator, tool_id=EDIT_TOOL_ID, tool_params=WRITE_TOOL_PARAMS)
+    assert error.value.diagnostic == "NIR-EC015"
+    assert "edit_file" in str(error.value)
+
+
+def test_unknown_tool_identity_is_denied(tmp_path: Path) -> None:
+    """A tool with no catalog operation cannot be descriptor-bound."""
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        _prepare(mediator, tool_id="append_file", tool_params=("path", "content", "mode"))
+    assert error.value.diagnostic == "NIR-EC015"
+    assert "append_file" in str(error.value)
+
+
+def test_parameter_outside_the_operation_is_denied_even_when_omitted(
+    tmp_path: Path,
+) -> None:
+    """The declared parameter set is checked, not only the supplied arguments.
+
+    A tool that declares an extra mutation parameter would otherwise pass the
+    mediator whenever the caller happened to omit it.
+    """
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        _prepare(
+            mediator,
+            tool_id=WRITE_TOOL_ID,
+            tool_params=("path", "content", "mode"),
+        )
+    assert error.value.diagnostic == "NIR-EC015"
+    assert "mode" in str(error.value)
+
+
+def test_dispatch_without_tool_identity_is_denied(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        _prepare(mediator, tool_id=None, tool_params=None)
+    assert error.value.diagnostic == "NIR-EC015"
+
+
+# ---------------------------------------------------------------------------
+# Mediator identity validation
+# ---------------------------------------------------------------------------
+
+
+def test_mediator_rejects_an_empty_run_id(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="run_id must be non-empty"):
+        EffectMediator(run_id="", ir_sha256=IR_SHA256, workspace_root=_workspace(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["", "not-a-digest", "sha256:" + "A" * 64, "sha256:" + "a" * 63, "md5:" + "a" * 64],
+)
+def test_mediator_rejects_a_malformed_ir_sha256(tmp_path: Path, bad: str) -> None:
+    with pytest.raises(ValueError, match="ir_sha256 must be"):
+        EffectMediator(run_id="run-1", ir_sha256=bad, workspace_root=_workspace(tmp_path))
+
+
+# ---------------------------------------------------------------------------
+# Runtime mediation resolves the edit operation end to end
+# ---------------------------------------------------------------------------
+
+
+async def test_runtime_binds_an_edit_call_to_the_edit_operation(tmp_path: Path) -> None:
+    """A registered ``edit_file`` dispatches under its own descriptor."""
+    root = _workspace(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text("old\n", encoding="utf-8")
+    edit_calls: list[dict[str, Any]] = []
+    messages: list[str] = []
+
+    async def confirm(message: str) -> bool:
+        messages.append(message)
+        return True
+
+    async def confirm_tool(*, message: str, ctx: ToolContext) -> bool:
+        return await confirm(message)
+
+    async def edit_tool(
+        *, path: Path, content: str, new_content: str, ctx: ToolContext, replace_all: bool = False
+    ) -> None:
+        edit_calls.append(
+            {
+                "path": path,
+                "content": content,
+                "new_content": new_content,
+                "replace_all": replace_all,
+            }
+        )
+
+    registry = ToolRegistry(
+        [
+            Tool(
+                name="confirm",
+                capability="user.confirm",
+                description="confirm",
+                input_schema={"message": str},
+                handler=confirm_tool,
+            ),
+            Tool(
+                name="edit_file",
+                capability="fs.write",
+                description="edit",
+                input_schema={
+                    "path": Path,
+                    "content": str,
+                    "new_content": str,
+                    "replace_all": bool,
+                },
+                handler=edit_tool,
+            ),
+        ]
+    )
+    args: dict[str, Any] = {
+        "path": root / "src" / "a.py",
+        "content": "old\n",
+        "new_content": "new\n",
+        "replace_all": False,
+    }
+    runtime = WorkflowRuntime(
+        manifest=_manifest(),
+        tools=registry,
+        stage_executor=_WriteExecutor(args),
+        effect_contract=EffectContract(ir_sha256=IR_SHA256, workspace_root=root),
+    )
+    await runtime.run({})
+
+    assert len(edit_calls) == 1
+    assert edit_calls[0]["new_content"] == "new\n"
+    assert messages
+    assert "fs.write/edit/exact_descriptor" in messages[0]
+    assert "new_content_sha256" in messages[0]

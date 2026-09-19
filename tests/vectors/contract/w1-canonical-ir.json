@@ -52,8 +52,22 @@
   ],
   "effect_profiles": [
     {
+      "profile_id": "fs.write/edit/exact_descriptor",
+      "capability": "fs.write",
+      "tool_id": "edit_file",
+      "protected_params": [
+        "path",
+        "content",
+        "new_content",
+        "replace_all"
+      ],
+      "canonicalizer_version": "ew1",
+      "binding": "exact_descriptor"
+    },
+    {
       "profile_id": "fs.write/exact_descriptor",
       "capability": "fs.write",
+      "tool_id": "write_file",
       "protected_params": [
         "path",
         "content"
@@ -86,7 +100,10 @@
       ],
       "confirmation": {
         "binding": "exact_descriptor",
-        "profile_id": "fs.write/exact_descriptor"
+        "profile_ids": [
+          "fs.write/edit/exact_descriptor",
+          "fs.write/exact_descriptor"
+        ]
       }
     }
   ],

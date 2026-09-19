@@ -41,7 +41,7 @@ from nemoir_runtime.snapshots import (
 )
 from nemoir_runtime.subjects import CANONICALIZER_NM1, SUBJECT_SCHEMA_ID, SubjectProvider
 
-IR_SHA256 = "sha256:91c404a1eb36f683e70052a02a1984ee0786eb58d061b980929a61b06728a901"
+IR_SHA256 = "sha256:7ef690a58ec7136c141f8b40dc6246f4e961dda48368ec576ed71ee9b76d1782"
 OTHER_IR_SHA256 = "sha256:" + "0" * 64
 CONTRACT_FIXTURE = Path(__file__).resolve().parent / "vectors" / "contract" / "w1-canonical-ir.json"
 
@@ -503,3 +503,36 @@ def test_mid_scan_io_error_is_ec013_and_records_snapshot_failure(
     # The failed capture is still attributed to the canonical form it built.
     assert failures[0]["schema"] == SUBJECT_SCHEMA_ID
     assert failures[0]["canonicalizer_version"] == CANONICALIZER_NM1
+
+
+def test_evidence_values_cannot_diverge_from_their_digests(tmp_path: Path) -> None:
+    """A post-completion mutation of the caller's result must not reach evidence.
+
+    Evidence stores verifier outputs next to their digests. If the stored value
+    stayed aliased to the caller's object, a later in-place mutation would make
+    ``result_fields`` disagree with ``result_field_digests``, and a commit
+    predicate reading the value would be reading something the evidence never
+    hashed (spec §8.2).
+    """
+    root = tmp_path / "workspace"
+    write_tree(root, TREE_A)
+    with SnapshotStore(run_id="run-1", ir_sha256=IR_SHA256) as store:
+        result: dict[str, Any] = {"passed": [1], "score": {"detail": ["ok"]}}
+        with store.enter_verifier(
+            "candidate",
+            PROVIDER,
+            root,
+            verifier_id="Evaluate",
+            declared_outputs=("passed", "score"),
+        ) as session:
+            session.complete(result)
+
+        result["passed"].append(2)
+        result["score"]["detail"].append("tampered")
+
+        evidence = store.current_evidence("candidate")
+        assert evidence is not None
+        assert evidence.result_fields["passed"] == [1]
+        assert evidence.result_fields["score"] == {"detail": ["ok"]}
+        for field, value in evidence.result_fields.items():
+            assert sha256_tag(to_canonical_bytes(value)) == evidence.result_field_digests[field]
