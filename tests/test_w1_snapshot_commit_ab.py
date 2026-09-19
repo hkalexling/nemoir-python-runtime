@@ -31,10 +31,9 @@ from typing import Any
 import pytest
 
 from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
-from nemoir_runtime.errors import StageOutputValidationError
+from nemoir_runtime.errors import ContractDeniedError, StageOutputValidationError
 from nemoir_runtime.snapshots import (
     COMMIT_BINDING_SNAPSHOT_HANDLE,
-    ContractDeniedError,
     SnapshotHandle,
     SnapshotStore,
     VerifierSession,

@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_origin
 
-from nemoir_runtime.capabilities import CAPABILITY_CATALOG, CapabilityParamType
+from nemoir_runtime.capabilities import (
+    CAPABILITY_CATALOG,
+    CapabilityParamType,
+    effect_profile_for_capability,
+)
 from nemoir_runtime.errors import (
     DataUnavailableError,
     MaxStepsExceededError,
@@ -33,6 +37,13 @@ from nemoir_runtime.trace import (
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+
+    from nemoir_runtime.effects import (
+        ApprovalPermit,
+        EffectContract,
+        EffectMediator,
+        PreparedEffect,
+    )
 
 # ---------------------------------------------------------------------------
 # Manifest dataclasses (mirror Rust IR shape)
@@ -335,10 +346,19 @@ class WorkflowRuntime:
         manifest: WorkflowManifest,
         tools: ToolRegistry,
         stage_executor: StageExecutor,
+        effect_contract: EffectContract | None = None,
     ) -> None:
         self._manifest = manifest
         self._tools = tools
         self._stage_executor = stage_executor
+        self._effect_contract = effect_contract
+        if effect_contract is not None:
+            if not effect_contract.workspace_root.is_absolute():
+                msg = "EffectContract workspace_root must be an absolute path"
+                raise WorkflowValidationError(msg)
+            if not effect_contract.ir_sha256:
+                msg = "EffectContract ir_sha256 must be non-empty"
+                raise WorkflowValidationError(msg)
         tools.require_capabilities(manifest.capabilities)
 
         self._stage_map: dict[str, StageSpec] = {}
@@ -456,6 +476,11 @@ class WorkflowRuntime:
         current_id = self._manifest.entry_stage_id
         steps = 0
         run_id = uuid.uuid4().hex
+        effects = (
+            self._effect_contract.mediator_for(run_id)
+            if self._effect_contract is not None
+            else None
+        )
         rec = resolve_recorder(trace_recorder)
         rec.begin_run(self._manifest)
         # Vault-bound run inputs for taped replay (no-op unless replay).
@@ -489,7 +514,9 @@ class WorkflowRuntime:
 
                 stage = self._require_stage(current_id)
                 readable = self._resolve_reads(stage, inputs, stage_outputs)
-                ctx = self._make_stage_context(stage, inputs, readable, opts, emitter, rec)
+                ctx = self._make_stage_context(
+                    stage, inputs, readable, opts, emitter, rec, effects=effects
+                )
                 visit_id = rec.begin_stage_visit(stage.id)
                 await emitter.emit("stage_started", stage_id=stage.id)
                 if stage.execution.kind == "tool":
@@ -703,6 +730,8 @@ class WorkflowRuntime:
         options: RunOptions,
         emitter: WorkflowEventEmitter,
         recorder: TraceRecorder | NoOpTraceRecorder | None = None,
+        *,
+        effects: EffectMediator | None = None,
     ) -> StageContext:
         return StageContext(
             workflow_id=self._manifest.workflow_id,
@@ -711,7 +740,9 @@ class WorkflowRuntime:
             readable_context=readable,
             allowed_capabilities=stage.requires,
             options=options,
-            call_tool=self._make_tool_caller(stage, inputs, options, emitter, recorder),
+            call_tool=self._make_tool_caller(
+                stage, inputs, options, emitter, recorder, effects=effects
+            ),
             event_emitter=emitter,
             trace_recorder=recorder,
         )
@@ -723,6 +754,8 @@ class WorkflowRuntime:
         run_opts: RunOptions,
         emitter: WorkflowEventEmitter,
         recorder: TraceRecorder | NoOpTraceRecorder | None = None,
+        *,
+        effects: EffectMediator | None = None,
     ) -> Callable[..., Awaitable[Any]]:
         async def call_tool(
             capability: str,
@@ -731,7 +764,15 @@ class WorkflowRuntime:
             tool_name: str | None = None,
         ) -> Any:
             return await self._enforce_and_call(
-                stage, capability, args, inputs, run_opts, emitter, recorder, tool_name=tool_name
+                stage,
+                capability,
+                args,
+                inputs,
+                run_opts,
+                emitter,
+                recorder,
+                tool_name=tool_name,
+                effects=effects,
             )
 
         return call_tool
@@ -751,6 +792,7 @@ class WorkflowRuntime:
         recorder: TraceRecorder | NoOpTraceRecorder | None = None,
         *,
         tool_name: str | None = None,
+        effects: EffectMediator | None = None,
     ) -> Any:
         if capability not in stage.requires:
             msg = f"capability '{capability}' is not available in stage '{stage.id}'"
@@ -765,6 +807,7 @@ class WorkflowRuntime:
             emitter=emitter,
             recorder=recorder,
             tool_name=tool_name,
+            effects=effects,
         )
 
     async def _enforce_policy_call(
@@ -800,6 +843,7 @@ class WorkflowRuntime:
         emitter: WorkflowEventEmitter,
         recorder: TraceRecorder | NoOpTraceRecorder | None = None,
         tool_name: str | None = None,
+        effects: EffectMediator | None = None,
     ) -> Any:
         rec = resolve_recorder(recorder)
         policies = self._policies_by_trigger.get(capability, [])
@@ -892,11 +936,30 @@ class WorkflowRuntime:
                     msg = f"Policy '{policy.id}' denied capability '{capability}'"
                     raise PolicyDeniedError(msg)
 
+        # A descriptor-bound policy collects one permit per confirmation and
+        # consumes them immediately before the dispatch below. ``NIR-EC015``
+        # denials surface as ``ContractDeniedError`` before the handler runs.
+        pending_permits: list[tuple[ApprovalPermit, PreparedEffect]] = []
         for policy in policies:
             if policy.kind == "before" and allow_before:
                 bound_args = self._bind_trigger_args(
                     policy.trigger, args, policy_id=policy.id, capability=capability
                 )
+                prepared: PreparedEffect | None = None
+                if effects is not None:
+                    profile = effect_profile_for_capability(capability)
+                    if profile is not None and any(
+                        req.capability == "user.confirm" for req in policy.requires
+                    ):
+                        # Build the descriptor from the concrete mediated
+                        # arguments before any confirmation is requested.
+                        prepared = effects.prepare(
+                            stage_id=stage.id,
+                            capability=capability,
+                            args=args,
+                            policy_id=policy.id,
+                            profile=profile,
+                        )
                 if emitter.has_sink or emitter.has_observer:
                     required_caps = [req.capability for req in policy.requires]
                     await emitter.emit(
@@ -913,7 +976,9 @@ class WorkflowRuntime:
                     req_args = self._resolve_required_args(
                         req, inputs, bound_args, policy_id=policy.id, capability=capability
                     )
-                    if not req_args and req.capability == "user.confirm":
+                    if req.capability == "user.confirm" and prepared is not None:
+                        req_args = {"message": prepared.display}
+                    elif not req_args and req.capability == "user.confirm":
                         req_args = {"message": f"Allow policy-required call before {capability}?"}
                     self._check_required_args_present(
                         req.capability, req_args, policy_id=policy.id, capability=capability
@@ -935,7 +1000,47 @@ class WorkflowRuntime:
                             f"blocking capability '{capability}'"
                         )
                         raise PolicyDeniedError(msg)
+                    if (
+                        req.capability == "user.confirm"
+                        and prepared is not None
+                        and effects is not None
+                    ):
+                        if result is not True:
+                            await emitter.emit(
+                                "policy_denied",
+                                stage_id=stage.id,
+                                capability=capability,
+                                error=f"user.confirm did not approve policy '{policy.id}'",
+                                metadata={"policy_id": policy.id},
+                            )
+                            rec.record_policy_evaluation(None, policy.id, bound_args, "denied")
+                            msg = (
+                                f"Policy '{policy.id}': user.confirm did not approve, "
+                                f"blocking capability '{capability}'"
+                            )
+                            raise PolicyDeniedError(msg)
+                        pending_permits.append((effects.issue_permit(prepared), prepared))
                 rec.record_policy_evaluation(None, policy.id, bound_args, "allowed")
+
+        # Consume the confirmed descriptors before any tool-call event is
+        # emitted: an ``NIR-EC015`` denial must not look like a started call.
+        # Consumption also fixes the dispatch arguments in canonical form, so
+        # nothing after this point can change the mediated effect (spec §8.5).
+        tool_args = dict(args)
+        if pending_permits:
+            if effects is None:  # pragma: no cover - permits imply a mediator
+                msg = "descriptor-bound confirmation requires an effect mediator"
+                raise WorkflowValidationError(msg)
+            for permit, confirmed in pending_permits:
+                dispatch_prepared = effects.prepare(
+                    stage_id=stage.id,
+                    capability=capability,
+                    args=args,
+                    policy_id=confirmed.descriptor.policy_id,
+                    profile=confirmed.profile,
+                )
+                effects.consume(permit, dispatch_prepared)
+                tool_args = effects.dispatch_args(dispatch_prepared, tool_args)
 
         # Emit tool_call_started before the handler runs.
         # Prefer the caller-provided tool_name; fall back to the first
@@ -953,7 +1058,7 @@ class WorkflowRuntime:
             stage_id=stage.id,
             capability=capability,
             tool_name=resolved_name,
-            args=dict(args),
+            args=dict(tool_args),
         )
 
         ctx = ToolContext(
@@ -963,7 +1068,7 @@ class WorkflowRuntime:
             metadata=run_opts.metadata,
         )
         try:
-            result = await self._tools.call(capability, args, ctx, tool_name=tool_name)
+            result = await self._tools.call(capability, tool_args, ctx, tool_name=tool_name)
         except Exception as exc:
             rec.record_tool_error(tool_call_id, exc)
             await emitter.emit(
@@ -974,7 +1079,7 @@ class WorkflowRuntime:
                 error=str(_active_exception()),
             )
             raise
-        rec.record_tool_result(tool_call_id, result, args=dict(args))
+        rec.record_tool_result(tool_call_id, result, args=dict(tool_args))
         await emitter.emit(
             "tool_call_completed",
             stage_id=stage.id,

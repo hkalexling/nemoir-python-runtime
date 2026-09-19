@@ -34,7 +34,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn, Self
 
 from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
-from nemoir_runtime.errors import NemoIRRuntimeError, StageOutputValidationError
+from nemoir_runtime.errors import ContractDeniedError, StageOutputValidationError
 from nemoir_runtime.subjects import (
     SUBJECT_SCHEMA_ID,
     Nm1Entry,
@@ -60,39 +60,6 @@ _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE = "NIR-EC014"
 _DIAGNOSTIC_SUBJECT_MISMATCH = "NIR-EC012"
 _DIAGNOSTIC_SNAPSHOT_FAILURE = "NIR-EC013"
 _DIAGNOSTIC_BAD_HANDLE = "NIR-EC014"
-
-
-class ContractDeniedError(NemoIRRuntimeError):
-    """Runtime denial from snapshot, evidence, or commit binding enforcement.
-
-    ``diagnostic`` is one of the frozen runtime identifiers (spec §6):
-    ``NIR-EC012`` when the presented subject version differs from the accepted
-    evidence version, ``NIR-EC013`` when snapshot creation or materialization
-    fails, and ``NIR-EC014`` when the commit consumes no handle named by
-    current accepted evidence — a live path, a forged handle, a handle from
-    another run or IR, or a commit entered with no evidence at all. The
-    remaining fields carry the comparison the denial is about so the runtime
-    can report it without leaking snapshot bytes (spec §8.4; provider and
-    commit-edge attribution arrive with the generated runtime ABI in W2).
-    """
-
-    def __init__(
-        self,
-        diagnostic: str,
-        message: str,
-        *,
-        class_id: str | None = None,
-        expected_subject_version: str | None = None,
-        observed: str | None = None,
-        binding: str | None = None,
-    ) -> None:
-        super().__init__(f"{diagnostic} {message}")
-        self.diagnostic = diagnostic
-        self.message = message
-        self.class_id = class_id
-        self.expected_subject_version = expected_subject_version
-        self.observed = observed
-        self.binding = binding
 
 
 def _refuse_serialization() -> NoReturn:

@@ -104,3 +104,52 @@ def required_param_names(name: str) -> frozenset[str]:
     if spec is None:
         return frozenset()
     return frozenset(param.name for param in spec.required_params if param.required)
+
+
+# ---------------------------------------------------------------------------
+# Effect profiles (execution-contract extension, spec §8.5)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class EffectProfile:
+    """The frozen canonicalization contract for a confirmation-protected capability.
+
+    ``profile_id`` is the catalog identifier copied into an artifact for every
+    capability reached by a confirmation policy; ``protected_params`` names the
+    concrete mediated arguments the mediator canonicalizes into the effect
+    descriptor; ``canonicalizer_version`` fixes the normalization rules.
+    """
+
+    profile_id: str
+    capability: str
+    protected_params: tuple[str, ...]
+    canonicalizer_version: str
+    binding: str
+
+
+# The W1 catalog is fixed to exactly one entry (spec §8.5).
+FS_WRITE_EXACT_DESCRIPTOR = EffectProfile(
+    profile_id="fs.write/exact_descriptor",
+    capability="fs.write",
+    protected_params=("path", "content"),
+    canonicalizer_version="ew1",
+    binding="exact_descriptor",
+)
+
+EFFECT_PROFILES: Mapping[str, EffectProfile] = MappingProxyType(
+    {FS_WRITE_EXACT_DESCRIPTOR.profile_id: FS_WRITE_EXACT_DESCRIPTOR}
+)
+
+
+def get_effect_profile(profile_id: str) -> EffectProfile | None:
+    """Return the catalog profile named by ``profile_id``, if any."""
+    return EFFECT_PROFILES.get(profile_id)
+
+
+def effect_profile_for_capability(capability: str) -> EffectProfile | None:
+    """Return the catalog profile covering ``capability``, if any."""
+    for profile in EFFECT_PROFILES.values():
+        if profile.capability == capability:
+            return profile
+    return None

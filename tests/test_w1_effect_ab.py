@@ -1,0 +1,605 @@
+"""W1 P5: exact ``fs.write`` effect descriptors and one-dispatch permits (spec §8.5).
+
+Controls from ``docs/submission/w1/execution-plan.md`` §P5:
+
+1. confirm descriptor A -> dispatch A: succeeds;
+2. confirm A -> dispatch B by changed path: ``NIR-EC015``;
+3. confirm A -> dispatch B by changed content: ``NIR-EC015``;
+4. reuse the same permit: ``NIR-EC015``;
+5. separately confirm two identical effects: both may dispatch;
+6. path canonicalization failure denies before confirmation;
+7. the confirmation display contains capability, normalized path, policy id,
+   content digest, and a human-readable summary; and
+8. a permit created for another policy/profile cannot dispatch the call.
+
+Scope: one-dispatch equality only. Semantic or cross-run replay resistance,
+``os.shell`` descriptors, and atomic ``fs.publish_snapshot`` publication are
+later W1/W2 work.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+
+from nemoir_runtime.canonical import hash_record, sha256_tag
+from nemoir_runtime.effects import (
+    CONFIRMATION_BINDING_EXACT_DESCRIPTOR,
+    EFFECT_SCHEMA_ID,
+    ApprovalPermit,
+    EffectContract,
+    EffectMediator,
+    PreparedEffect,
+)
+from nemoir_runtime.errors import ContractDeniedError, PolicyDeniedError
+from nemoir_runtime.official_tools import write_file
+from nemoir_runtime.runtime import (
+    ExprSpec,
+    InputSpec,
+    PolicySpec,
+    RefSpec,
+    RequiredCapabilitySpec,
+    StageContext,
+    StageSpec,
+    TriggerSpec,
+    WorkflowManifest,
+    WorkflowRuntime,
+    WriteSpec,
+)
+from nemoir_runtime.tools import Tool, ToolContext, ToolRegistry
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable, Mapping
+
+    from nemoir_runtime.events import WorkflowEvent
+
+IR_SHA256 = "sha256:91c404a1eb36f683e70052a02a1984ee0786eb58d061b980929a61b06728a901"
+POLICY_ID = "before fs.write(path, content) requires user.confirm"
+OTHER_POLICY_ID = "before fs.write(path, content) requires user.confirm (second)"
+
+
+# ---------------------------------------------------------------------------
+# Fixtures and helpers
+# ---------------------------------------------------------------------------
+
+
+def _workspace(tmp_path: Path) -> Path:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    return root
+
+
+def _mediator(root: Path) -> EffectMediator:
+    return EffectMediator(run_id="run-1", ir_sha256=IR_SHA256, workspace_root=root)
+
+
+def _policy(policy_id: str = POLICY_ID) -> PolicySpec:
+    return PolicySpec(
+        id=policy_id,
+        kind="before",
+        trigger=TriggerSpec(capability="fs.write", bind={"path": "path", "content": "content"}),
+        requires=(RequiredCapabilitySpec(capability="user.confirm", args={}),),
+    )
+
+
+def _manifest(*policies: PolicySpec, inputs: tuple[InputSpec, ...] = ()) -> WorkflowManifest:
+    return WorkflowManifest(
+        workflow_id="EffectAB",
+        entry_stage_id="Apply",
+        exit_stage_ids=frozenset({"Apply"}),
+        inputs=inputs,
+        capabilities=frozenset({"fs.write", "user.confirm"}),
+        policies=policies or (_policy(),),
+        stages=(
+            StageSpec(
+                id="Apply",
+                prompt="Apply",
+                reads=(),
+                writes=(WriteSpec(name="out", type="string", optional=False),),
+                requires=frozenset({"fs.write"}),
+                transitions=(),
+            ),
+        ),
+    )
+
+
+def _registry(
+    *,
+    write_calls: list[dict[str, Any]],
+    confirm: Callable[[str], Awaitable[bool]],
+) -> ToolRegistry:
+    async def confirm_tool(*, message: str, ctx: ToolContext) -> bool:
+        return await confirm(message)
+
+    async def write_tool(*, path: Path, content: str, ctx: ToolContext) -> None:
+        write_calls.append({"path": path, "content": content})
+
+    return ToolRegistry(
+        [
+            Tool(
+                name="confirm",
+                capability="user.confirm",
+                description="confirm",
+                input_schema={"message": str},
+                handler=confirm_tool,
+            ),
+            Tool(
+                name="write_file",
+                capability="fs.write",
+                description="write",
+                input_schema={"path": Path, "content": str},
+                handler=write_tool,
+            ),
+        ]
+    )
+
+
+class _WriteExecutor:
+    """Deterministic stage stand-in that calls one ``fs.write`` per repeat."""
+
+    def __init__(self, args: dict[str, Any], *, repeat: int = 1) -> None:
+        self._args = args
+        self._repeat = repeat
+
+    async def execute(self, ctx: StageContext) -> Mapping[str, object]:
+        for _ in range(self._repeat):
+            await ctx.call_tool("fs.write", self._args)
+        return {"out": "done"}
+
+
+def _runtime(
+    *,
+    root: Path,
+    args: dict[str, Any],
+    write_calls: list[dict[str, Any]],
+    confirm: Callable[[str], Awaitable[bool]],
+    manifest: WorkflowManifest | None = None,
+    repeat: int = 1,
+    effect_contract: EffectContract | None = None,
+) -> WorkflowRuntime:
+    return WorkflowRuntime(
+        manifest=manifest or _manifest(),
+        tools=_registry(write_calls=write_calls, confirm=confirm),
+        stage_executor=_WriteExecutor(args, repeat=repeat),
+        effect_contract=effect_contract or EffectContract(ir_sha256=IR_SHA256, workspace_root=root),
+    )
+
+
+def _prepare(
+    mediator: EffectMediator,
+    *,
+    path: Any = "src/a.py",
+    content: Any = "a\n",
+    policy_id: str = POLICY_ID,
+) -> PreparedEffect:
+    return mediator.prepare(
+        stage_id="Apply",
+        capability="fs.write",
+        args={"path": path, "content": content},
+        policy_id=policy_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Confirm A -> dispatch A succeeds
+# ---------------------------------------------------------------------------
+
+
+async def test_confirmed_effect_a_dispatches_a(tmp_path: Path) -> None:
+    root = _workspace(tmp_path)
+    args: dict[str, Any] = {"path": root / "src" / "a.py", "content": "print('hi')\n"}
+    messages: list[str] = []
+    write_calls: list[dict[str, Any]] = []
+
+    async def confirm(message: str) -> bool:
+        messages.append(message)
+        return True
+
+    runtime = _runtime(root=root, args=args, write_calls=write_calls, confirm=confirm)
+    await runtime.run({})
+
+    assert len(write_calls) == 1
+    assert write_calls[0]["path"] == root / "src" / "a.py"
+    assert write_calls[0]["content"] == "print('hi')\n"
+    assert messages
+    assert "Confirm effect" in messages[0]
+
+
+# ---------------------------------------------------------------------------
+# 2-3. Confirm A -> dispatch B is denied
+# ---------------------------------------------------------------------------
+
+
+async def test_changed_path_between_confirmation_and_dispatch_is_denied_ec015(
+    tmp_path: Path,
+) -> None:
+    root = _workspace(tmp_path)
+    args: dict[str, Any] = {"path": root / "src" / "a.py", "content": "a\n"}
+    write_calls: list[dict[str, Any]] = []
+    events: list[WorkflowEvent] = []
+
+    async def sink(event: WorkflowEvent) -> None:
+        events.append(event)
+
+    async def confirm(message: str) -> bool:
+        # The concrete argument is replaced after the descriptor was shown.
+        args["path"] = root / "src" / "b.py"
+        return True
+
+    runtime = _runtime(root=root, args=args, write_calls=write_calls, confirm=confirm)
+    with pytest.raises(ContractDeniedError) as error:
+        await runtime.run({}, event_sink=sink)
+
+    assert error.value.diagnostic == "NIR-EC015"
+    assert error.value.binding == CONFIRMATION_BINDING_EXACT_DESCRIPTOR
+    assert error.value.policy_id == POLICY_ID
+    assert write_calls == []
+    # A denial must not look like a started call (P6 trace ordering).
+    started = [
+        event
+        for event in events
+        if event.kind == "tool_call_started" and event.capability == "fs.write"
+    ]
+    assert started == []
+
+
+async def test_changed_content_between_confirmation_and_dispatch_is_denied_ec015(
+    tmp_path: Path,
+) -> None:
+    root = _workspace(tmp_path)
+    args: dict[str, Any] = {"path": root / "src" / "a.py", "content": "a\n"}
+    write_calls: list[dict[str, Any]] = []
+
+    async def confirm(message: str) -> bool:
+        args["content"] = "b\n"
+        return True
+
+    runtime = _runtime(root=root, args=args, write_calls=write_calls, confirm=confirm)
+    with pytest.raises(ContractDeniedError) as error:
+        await runtime.run({})
+
+    assert error.value.diagnostic == "NIR-EC015"
+    assert write_calls == []
+
+
+def test_confirmed_descriptor_does_not_match_a_changed_descriptor(tmp_path: Path) -> None:
+    """Mediator-level A/B substitution check, independent of the runtime."""
+    mediator = _mediator(_workspace(tmp_path))
+    confirmed = _prepare(mediator, path="src/a.py")
+    dispatched = _prepare(mediator, path="src/b.py")
+    permit = mediator.issue_permit(confirmed)
+
+    with pytest.raises(ContractDeniedError) as error:
+        mediator.consume(permit, dispatched)
+
+    assert error.value.diagnostic == "NIR-EC015"
+    assert error.value.expected_effect_id == confirmed.descriptor.effect_id
+    assert error.value.observed == dispatched.descriptor.effect_id
+
+
+# ---------------------------------------------------------------------------
+# 4. Permit reuse is denied
+# ---------------------------------------------------------------------------
+
+
+def test_reusing_a_consumed_permit_is_denied_ec015(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    prepared = _prepare(mediator)
+    permit = mediator.issue_permit(prepared)
+
+    mediator.consume(permit, prepared)
+    assert permit.consumed is True
+
+    with pytest.raises(ContractDeniedError) as error:
+        mediator.consume(permit, prepared)
+
+    assert error.value.diagnostic == "NIR-EC015"
+    assert error.value.permit_id == permit.permit_id
+
+
+def test_missing_or_forged_permits_are_denied_ec015(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    prepared = _prepare(mediator)
+
+    with pytest.raises(ContractDeniedError) as error:
+        mediator.consume(None, prepared)
+    assert error.value.diagnostic == "NIR-EC015"
+
+    forged = ApprovalPermit(permit_id="forged", effect_id=prepared.descriptor.effect_id)
+    with pytest.raises(ContractDeniedError) as error:
+        mediator.consume(forged, prepared)
+    assert error.value.diagnostic == "NIR-EC015"
+    assert error.value.permit_id == "forged"
+
+
+# ---------------------------------------------------------------------------
+# 5. Identical effects confirmed separately both dispatch
+# ---------------------------------------------------------------------------
+
+
+async def test_two_identical_effects_confirmed_separately_both_dispatch(
+    tmp_path: Path,
+) -> None:
+    root = _workspace(tmp_path)
+    args: dict[str, Any] = {"path": root / "src" / "a.py", "content": "a\n"}
+    write_calls: list[dict[str, Any]] = []
+    confirmations = 0
+
+    async def confirm(message: str) -> bool:
+        nonlocal confirmations
+        confirmations += 1
+        return True
+
+    runtime = _runtime(root=root, args=args, write_calls=write_calls, confirm=confirm, repeat=2)
+    await runtime.run({})
+
+    assert confirmations == 2
+    assert len(write_calls) == 2
+
+    # Two confirmations of one effect yield distinct permits for one effect id.
+    mediator = _mediator(root)
+    prepared = _prepare(mediator)
+    first = mediator.issue_permit(prepared)
+    second = mediator.issue_permit(prepared)
+    assert first.permit_id != second.permit_id
+    assert first.effect_id == second.effect_id
+    mediator.consume(first, prepared)
+    mediator.consume(second, prepared)
+
+
+# ---------------------------------------------------------------------------
+# 6. Canonicalization failure denies before confirmation
+# ---------------------------------------------------------------------------
+
+
+async def test_path_canonicalization_failure_denies_before_confirmation(
+    tmp_path: Path,
+) -> None:
+    root = _workspace(tmp_path)
+    outside = tmp_path / "outside" / "a.py"
+    args: dict[str, Any] = {"path": outside, "content": "a\n"}
+    confirmations: list[str] = []
+    write_calls: list[dict[str, Any]] = []
+
+    async def confirm(message: str) -> bool:
+        confirmations.append(message)
+        return True
+
+    runtime = _runtime(root=root, args=args, write_calls=write_calls, confirm=confirm)
+    with pytest.raises(ContractDeniedError) as error:
+        await runtime.run({})
+
+    assert error.value.diagnostic == "NIR-EC015"
+    assert confirmations == []
+    assert write_calls == []
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        "../escape.py",
+        "a/../b.py",
+        "src/a_test.py/../../../etc/passwd",
+        "C:\\Windows\\system32\\cmd.exe",
+        "src\\a.py",
+        "",
+    ],
+    ids=["parent", "dotdot-segment", "traversal", "drive", "backslash", "empty"],
+)
+def test_mediator_rejects_non_canonical_paths(tmp_path: Path, raw_path: str) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        _prepare(mediator, path=raw_path)
+    assert error.value.diagnostic == "NIR-EC015"
+
+
+def test_mediator_rejects_absolute_path_outside_root(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        _prepare(mediator, path=Path("/etc/passwd"))
+    assert error.value.diagnostic == "NIR-EC015"
+
+
+def test_missing_protected_argument_denies_before_confirmation(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        mediator.prepare(
+            stage_id="Apply",
+            capability="fs.write",
+            args={"path": "src/a.py"},
+            policy_id=POLICY_ID,
+        )
+    assert error.value.diagnostic == "NIR-EC015"
+
+
+# ---------------------------------------------------------------------------
+# 7. Confirmation display
+# ---------------------------------------------------------------------------
+
+
+def test_confirmation_display_contains_required_fields(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    content = "print('hi')\n"
+    prepared = _prepare(mediator, path="src/a.py", content=content)
+    display = prepared.display
+
+    assert "fs.write" in display
+    assert "src/a.py" in display
+    assert POLICY_ID in display
+    assert sha256_tag(content.encode("utf-8")) in display
+    assert "first line" in display
+    assert prepared.descriptor.effect_id in display
+
+
+# ---------------------------------------------------------------------------
+# 8. A permit for another policy/profile cannot dispatch the call
+# ---------------------------------------------------------------------------
+
+
+def test_permit_issued_for_another_policy_cannot_dispatch_the_call(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    confirmed = _prepare(mediator, policy_id=POLICY_ID)
+    other = _prepare(mediator, policy_id=OTHER_POLICY_ID)
+    permit = mediator.issue_permit(confirmed)
+
+    with pytest.raises(ContractDeniedError) as error:
+        mediator.consume(permit, other)
+
+    assert error.value.diagnostic == "NIR-EC015"
+    assert error.value.policy_id == OTHER_POLICY_ID
+
+
+# ---------------------------------------------------------------------------
+# Canonical shape and containment ordering
+# ---------------------------------------------------------------------------
+
+
+def test_descriptor_canonical_value_is_the_frozen_shape(tmp_path: Path) -> None:
+    mediator = _mediator(_workspace(tmp_path))
+    content = "a\n"
+    prepared = _prepare(mediator, path="src/a.py", content=content)
+    expected = {
+        "schema": EFFECT_SCHEMA_ID,
+        "ir_sha256": IR_SHA256,
+        "run_id": "run-1",
+        "stage_id": "Apply",
+        "capability": "fs.write",
+        "normalized_sensitive_args": {
+            "path": "src/a.py",
+            "content_sha256": sha256_tag(content.encode("utf-8")),
+        },
+        "policy_id": POLICY_ID,
+    }
+
+    assert prepared.descriptor.canonical_value() == expected
+    assert prepared.descriptor.effect_id == hash_record(EFFECT_SCHEMA_ID, expected)
+    assert prepared.descriptor.subject_version is None
+
+
+def test_absolute_and_relative_paths_normalize_to_one_descriptor(tmp_path: Path) -> None:
+    root = _workspace(tmp_path)
+    mediator = _mediator(root)
+    absolute = _prepare(mediator, path=root / "src" / "a.py")
+    relative = _prepare(mediator, path=Path("src/a.py"))
+
+    assert absolute.descriptor.effect_id == relative.descriptor.effect_id
+    assert absolute.descriptor.canonical_value() == relative.descriptor.canonical_value()
+    # The descriptor is spelling-independent by design; dispatch fixes the
+    # concrete path so the two spellings cannot reach different files.
+    assert mediator.dispatch_args(absolute, {})["path"] == root / "src" / "a.py"
+    assert mediator.dispatch_args(relative, {})["path"] == root / "src" / "a.py"
+
+
+async def test_dispatch_uses_the_confirmed_workspace_path(tmp_path: Path) -> None:
+    """A same-``EffectId`` respelling cannot redirect the dispatched write.
+
+    ``ew1`` intentionally normalizes absolute-under-root and root-relative
+    spellings to one descriptor. Dispatch therefore uses the canonical
+    absolute path under the trusted workspace root, so swapping the argument
+    spelling after confirmation cannot make the handler resolve the write
+    against a different directory (here, the ``cwd`` input).
+    """
+    root = _workspace(tmp_path)
+    cwd = tmp_path / "elsewhere"
+    cwd.mkdir()
+    args: dict[str, Any] = {"path": root / "src" / "a.py", "content": "a\n"}
+
+    async def confirm(message: str) -> bool:
+        # Same effect id, different resolution base for the tool.
+        args["path"] = Path("src/a.py")
+        return True
+
+    async def confirm_tool(*, message: str, ctx: ToolContext) -> bool:
+        return await confirm(message)
+
+    registry = ToolRegistry(
+        [
+            Tool(
+                name="confirm",
+                capability="user.confirm",
+                description="confirm",
+                input_schema={"message": str},
+                handler=confirm_tool,
+            ),
+            write_file,
+        ]
+    )
+    manifest = _manifest(inputs=(InputSpec(name="cwd", type="path"),))
+    runtime = WorkflowRuntime(
+        manifest=manifest,
+        tools=registry,
+        stage_executor=_WriteExecutor(args),
+        effect_contract=EffectContract(ir_sha256=IR_SHA256, workspace_root=root),
+    )
+    await runtime.run({"cwd": cwd})
+
+    assert (root / "src" / "a.py").read_text(encoding="utf-8") == "a\n"
+    assert not (cwd / "src" / "a.py").exists()
+
+
+async def test_deny_policy_blocks_before_confirmation(tmp_path: Path) -> None:
+    """Ordinary deny-policy containment runs before descriptor confirmation."""
+    root = _workspace(tmp_path)
+    outside = tmp_path / "outside" / "a.py"
+    args: dict[str, Any] = {"path": outside, "content": "a\n"}
+    confirmations: list[str] = []
+    write_calls: list[dict[str, Any]] = []
+
+    async def confirm(message: str) -> bool:
+        confirmations.append(message)
+        return True
+
+    deny = PolicySpec(
+        id="deny fs.write(path) if not cwd.contains(path)",
+        kind="deny",
+        trigger=TriggerSpec(capability="fs.write", bind={"path": "path"}),
+        condition=ExprSpec(
+            kind="not",
+            expr=ExprSpec(
+                kind="method_call",
+                receiver=ExprSpec(kind="ref", ref=RefSpec(kind="input", name="cwd")),
+                method="contains",
+                args=(ExprSpec(kind="ref", ref=RefSpec(kind="bound", name="path")),),
+            ),
+        ),
+    )
+    manifest = _manifest(deny, _policy(), inputs=(InputSpec(name="cwd", type="path"),))
+    runtime = _runtime(
+        root=root,
+        args=args,
+        write_calls=write_calls,
+        confirm=confirm,
+        manifest=manifest,
+    )
+    with pytest.raises(PolicyDeniedError):
+        await runtime.run({"cwd": root})
+
+    assert confirmations == []
+    assert write_calls == []
+
+
+async def test_runtime_without_effect_contract_keeps_boolean_confirmation(
+    tmp_path: Path,
+) -> None:
+    """Legacy behavior is unchanged when descriptor binding is not enabled."""
+    root = _workspace(tmp_path)
+    args: dict[str, Any] = {"path": root / "src" / "a.py", "content": "a\n"}
+    messages: list[str] = []
+    write_calls: list[dict[str, Any]] = []
+
+    async def confirm(message: str) -> bool:
+        messages.append(message)
+        return True
+
+    runtime = WorkflowRuntime(
+        manifest=_manifest(),
+        tools=_registry(write_calls=write_calls, confirm=confirm),
+        stage_executor=_WriteExecutor(args),
+    )
+    await runtime.run({})
+
+    assert len(write_calls) == 1
+    assert messages == ["Allow policy-required call before fs.write?"]
+    assert CONFIRMATION_BINDING_EXACT_DESCRIPTOR not in messages[0]
