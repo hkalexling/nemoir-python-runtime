@@ -15,7 +15,7 @@ from typing import Any
 
 import pytest
 
-from nemoir_runtime.canonical import hash_record
+from nemoir_runtime.canonical import hash_record, sha256_tag
 from nemoir_runtime.subjects import (
     CANONICALIZER_NM1,
     SUBJECT_SCHEMA_ID,
@@ -24,15 +24,19 @@ from nemoir_runtime.subjects import (
     SubjectProvider,
     canonical_manifest,
     canonical_manifest_bytes,
+    capture_source_tree,
     is_selected,
     pattern_matches,
+    read_regular_file_nofollow,
     scan_source_tree,
+    select_entries,
     subject_version,
     validate_path,
     validate_pattern,
 )
 
 VECTORS = Path(__file__).resolve().parent / "vectors" / "nm1" / "nm1-golden-vectors.json"
+CONTRACT_VECTORS = Path(__file__).resolve().parent / "vectors" / "contract" / "w1-canonical-ir.json"
 
 
 def load_vectors() -> dict[str, Any]:
@@ -349,3 +353,135 @@ def test_directories_are_not_entries(tmp_path: Path) -> None:
     provider = SubjectProvider(provider_id="candidate", root_id="workspace", include=("**",))
     entries = scan_source_tree(tmp_path, provider)
     assert sorted(entry.path for entry in entries) == ["src/a.py", "src/nested/b.py"]
+
+
+def test_capture_reads_bytes_once_and_stays_immutable(tmp_path: Path) -> None:
+    """Snapshots keep the bytes they hashed, not a reference to the live tree."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.py").write_bytes(b"a\n")
+    (tmp_path / "src" / "a_test.py").write_bytes(b"t\n")
+    provider = SubjectProvider(
+        provider_id="candidate",
+        root_id="workspace",
+        include=("src/**",),
+        exclude=("**/*_test.py",),
+    )
+    capture = capture_source_tree(tmp_path, provider)
+    assert capture.contents["src/a.py"] == b"a\n"
+    assert capture.contents["src/a_test.py"] == b"t\n"
+    version = subject_version(provider, capture.entries)
+
+    # A live-tree mutation after the capture cannot change the captured bytes
+    # or the selected subject version, and selection stays exclusion-wins.
+    (tmp_path / "src" / "a.py").write_bytes(b"changed\n")
+    assert capture.contents["src/a.py"] == b"a\n"
+    assert subject_version(provider, capture.entries) == version
+    selected = select_entries(provider, capture.entries)
+    assert [entry.path for entry in selected] == ["src/a.py"]
+    manifest = canonical_manifest(provider, selected)
+    assert manifest["entries"][0]["content_sha256"] == sha256_tag(b"a\n")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink semantics")
+def test_read_regular_file_nofollow_refuses_replacement_symlink(tmp_path: Path) -> None:
+    """The TCB read refuses a final-component symlink even though read_bytes follows it."""
+    target = tmp_path / "real.py"
+    target.write_bytes(b"x")
+    link = tmp_path / "link.py"
+    link.symlink_to("real.py")
+    assert link.read_bytes() == b"x"
+    with pytest.raises(Nm1Error) as error:
+        read_regular_file_nofollow(link, "link.py")
+    assert error.value.diagnostic == "NIR-EC013"
+
+
+def test_provider_from_ir_json_matches_the_canonical_fixture() -> None:
+    fixture = json.loads(CONTRACT_VECTORS.read_text(encoding="utf-8"))
+    provider_json = fixture["subject_providers"][0]
+    provider = SubjectProvider.from_ir_json(provider_json)
+    assert provider.provider_id == "candidate"
+    assert provider.kind == "source_tree"
+    assert provider.root_id == "workspace"
+    assert provider.path is None
+    assert provider.include == ("src/**",)
+    assert provider.exclude == ("**/*_test.py",)
+    assert provider.symlinks == "reject"
+    assert provider.modes == "exclude"
+    assert provider.canonicalizer_version == CANONICALIZER_NM1
+
+    manifest = canonical_manifest(provider, [Nm1Entry.from_bytes("src/a.py", b"a\n")])
+    assert manifest["class_id"] == "candidate"
+    assert manifest["include"] == ["src/**"]
+    assert manifest["exclude"] == ["**/*_test.py"]
+
+    # serde emits `path: null`; an omitted `path` is the same provider.
+    without_path = {key: value for key, value in provider_json.items() if key != "path"}
+    assert SubjectProvider.from_ir_json(without_path) == provider
+
+
+def test_provider_from_ir_json_rejects_malformed_wire_shapes() -> None:
+    fixture = json.loads(CONTRACT_VECTORS.read_text(encoding="utf-8"))
+    base = dict(fixture["subject_providers"][0])
+    cases: list[dict[str, Any]] = []
+
+    missing = dict(base)
+    del missing["include"]
+    cases.append(missing)
+
+    unknown = dict(base)
+    unknown["extra"] = True
+    cases.append(unknown)
+
+    wrong_type = dict(base)
+    wrong_type["provider_id"] = 7
+    cases.append(wrong_type)
+
+    bad_list = dict(base)
+    bad_list["include"] = [1]
+    cases.append(bad_list)
+
+    not_list = dict(base)
+    not_list["exclude"] = "**/*_test.py"
+    cases.append(not_list)
+
+    unsupported_kind = dict(base)
+    unsupported_kind["kind"] = "file"
+    cases.append(unsupported_kind)
+
+    unexpected_path = dict(base)
+    unexpected_path["path"] = "src/a.py"
+    cases.append(unexpected_path)
+
+    follow_internal = dict(base)
+    follow_internal["symlinks"] = "follow_internal"
+    cases.append(follow_internal)
+
+    unsupported_canonicalizer = dict(base)
+    unsupported_canonicalizer["canonicalizer_version"] = "nm2"
+    cases.append(unsupported_canonicalizer)
+
+    malformed_pattern = dict(base)
+    malformed_pattern["include"] = ["src/?*.py"]
+    cases.append(malformed_pattern)
+
+    absolute_pattern = dict(base)
+    absolute_pattern["exclude"] = ["/tmp/**"]
+    cases.append(absolute_pattern)
+
+    for case in cases:
+        with pytest.raises(Nm1Error) as error:
+            SubjectProvider.from_ir_json(case)
+        assert error.value.diagnostic == "NIR-EC009"
+
+
+def test_nofollow_read_fails_closed_without_platform_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A platform without O_NOFOLLOW cannot provide the TCB read; deny EC013."""
+    target = tmp_path / "a.py"
+    target.write_bytes(b"a\n")
+    monkeypatch.delattr(os, "O_NOFOLLOW")
+    with pytest.raises(Nm1Error) as error:
+        read_regular_file_nofollow(target, "a.py")
+    assert error.value.diagnostic == "NIR-EC013"
+    assert "O_NOFOLLOW" in error.value.message

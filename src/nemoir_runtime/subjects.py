@@ -12,6 +12,14 @@ counterpart lives in ``compiler/crates/nemoir-ir/src/nm1.rs``); both must
 reproduce the frozen vectors in
 ``docs/submission/fixtures/nm1-golden-vectors.json`` byte-for-byte.
 
+Snapshot capture (:func:`capture_source_tree`) reads each file once with
+``O_NOFOLLOW`` and keeps the exact bytes it hashed, so the subject version and
+the materialized verifier sandbox cannot diverge through a replacement-symlink
+file read or a later live-tree mutation. A parent-directory swap between the
+``scandir`` walk and the open remains a trusted-host assumption for W2
+``openat`` hardening, not a W1 claim, and platforms without ``O_NOFOLLOW`` fail
+closed.
+
 Deliberate W1 limits (spec §8.1): only the ``source_tree`` provider kind is
 implemented (``file`` is optional W1 work), ``symlinks`` must be ``reject``
 because ``nm1`` has no ``follow_internal``, and any filesystem object that is
@@ -23,10 +31,13 @@ so an unsupported entry is never silently skipped.
 from __future__ import annotations
 
 import os
+import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from nemoir_runtime.canonical import hash_record, sha256_tag, to_canonical_bytes
 
@@ -45,6 +56,24 @@ _DIGEST_PREFIX = "sha256:"
 _DIGEST_PREFIX_LENGTH = len(_DIGEST_PREFIX)
 _DIGEST_HEX_LENGTH = 64
 _CONTENT_DIGEST_LENGTH = _DIGEST_PREFIX_LENGTH + _DIGEST_HEX_LENGTH
+_READ_CHUNK = 1 << 20
+
+# Serialized IR `subject_providers[]` fields (spec §1.2). `path` may be null
+# (or omitted by serde) for `source_tree`; every other field is required.
+_IR_PROVIDER_FIELDS = frozenset(
+    {
+        "provider_id",
+        "kind",
+        "root_id",
+        "path",
+        "include",
+        "exclude",
+        "symlinks",
+        "modes",
+        "canonicalizer_version",
+    }
+)
+_IR_PROVIDER_REQUIRED_FIELDS = _IR_PROVIDER_FIELDS - {"path"}
 
 
 class Nm1Error(Exception):
@@ -71,7 +100,12 @@ def _scan(message: str) -> NoReturn:
 
 @dataclass(frozen=True)
 class SubjectProvider:
-    """A declared subject provider restricted to the W1 ``nm1`` surface."""
+    """A declared subject provider restricted to the W1 ``nm1`` surface.
+
+    This is the runtime view of one serialized IR ``subject_providers[]``
+    entry (spec §1.2); :meth:`from_ir_json` is the only mapping from the wire
+    shape, so the runtime never grows a second schema.
+    """
 
     provider_id: str
     root_id: str
@@ -82,6 +116,83 @@ class SubjectProvider:
     symlinks: str = "reject"
     modes: str = "exclude"
     canonicalizer_version: str = "nm1"
+
+    @classmethod
+    def from_ir_json(cls, data: Mapping[str, Any]) -> SubjectProvider:
+        """Build the provider from a serialized IR ``subject_providers[]`` entry.
+
+        The IR is the wire schema; this maps it onto the runtime dataclass
+        without inventing a second representation. The lowering already
+        applies provider defaults, so every field except ``path`` is required
+        and the full field set is validated. Unlike the Rust IR struct, which
+        ignores unknown fields, this mapping rejects them: consuming untrusted
+        serialized IR fails closed. Shape violations raise :class:`Nm1Error`
+        with ``NIR-EC009``.
+        """
+        if not isinstance(data, Mapping):  # type: ignore[reportUnnecessaryIsInstance] - guards untrusted JSON
+            _invalid(f"subject provider must be an object, got {type(data).__name__}")
+        supplied = {str(key) for key in data}
+        unknown = sorted(supplied - _IR_PROVIDER_FIELDS)
+        if unknown:
+            _invalid(f"subject provider has unknown field(s): {', '.join(unknown)}")
+        missing = sorted(_IR_PROVIDER_REQUIRED_FIELDS - supplied)
+        if missing:
+            _invalid(f"subject provider is missing field(s): {', '.join(missing)}")
+
+        provider_id = _require_string(data, "provider_id")
+        root_id = _require_string(data, "root_id")
+        kind = _require_string(data, "kind")
+        symlinks = _require_string(data, "symlinks")
+        modes = _require_string(data, "modes")
+        canonicalizer_version = _require_string(data, "canonicalizer_version")
+        include = _require_string_list(data, "include")
+        exclude = _require_string_list(data, "exclude")
+        path_value = data.get("path")
+        path: str | None
+        if path_value is None:
+            path = None
+        elif isinstance(path_value, str):
+            path = path_value
+        else:
+            msg = (
+                f"subject provider 'path' must be a string or null, got {type(path_value).__name__}"
+            )
+            _invalid(msg)
+
+        provider = cls(
+            provider_id=provider_id,
+            root_id=root_id,
+            include=include,
+            kind=kind,
+            path=path,
+            exclude=exclude,
+            symlinks=symlinks,
+            modes=modes,
+            canonicalizer_version=canonicalizer_version,
+        )
+        _validate_provider(provider)
+        for pattern in (*include, *exclude):
+            validate_pattern(pattern)
+        return provider
+
+
+def _require_string(data: Mapping[str, Any], field: str) -> str:
+    value = data.get(field)
+    if not isinstance(value, str):
+        _invalid(f"subject provider '{field}' must be a string, got {type(value).__name__}")
+    return value
+
+
+def _require_string_list(data: Mapping[str, Any], field: str) -> tuple[str, ...]:
+    value = data.get(field)
+    if not isinstance(value, (list, tuple)):
+        _invalid(f"subject provider '{field}' must be a list of strings")
+    items: list[str] = []
+    for item in cast("list[object] | tuple[object, ...]", value):
+        if not isinstance(item, str):
+            _invalid(f"subject provider '{field}' must contain only strings")
+        items.append(item)
+    return tuple(items)
 
 
 @dataclass(frozen=True)
@@ -269,16 +380,15 @@ def _validate_content_digest(entry: Nm1Entry) -> None:
         _scan(f"entry '{entry.path}' content digest must be 'sha256:' plus 64 lowercase hex digits")
 
 
-def canonical_manifest(
+def select_entries(
     provider: SubjectProvider,
     entries: Iterable[Nm1Entry],
-) -> dict[str, Any]:
-    """Build the canonical manifest for a provider from the tree's files.
+) -> tuple[Nm1Entry, ...]:
+    """Validate, filter, sort, and de-duplicate entries for a provider.
 
-    Entries are validated, filtered by include/exclude precedence, sorted by
-    path bytes, and classified with ``mode`` exactly when ``modes: include``.
-    Malformed input is reported as ``NIR-EC009``; an empty selection and
-    duplicate paths are ``NIR-EC013``.
+    Applies exclusion-wins selection (spec §8.2.1 rule 1) and the canonical
+    path order (rule 4). Malformed input raises ``NIR-EC009``; an empty
+    selection or duplicate selected path raises ``NIR-EC013``.
     """
     _validate_provider(provider)
     include = list(provider.include)
@@ -298,6 +408,22 @@ def canonical_manifest(
     for left, right in pairwise(selected):
         if left.path == right.path:
             _scan(f"duplicate selected path '{left.path}'")
+    return tuple(selected)
+
+
+def canonical_manifest(
+    provider: SubjectProvider,
+    entries: Iterable[Nm1Entry],
+) -> dict[str, Any]:
+    """Build the canonical manifest for a provider from the tree's files.
+
+    Entries are validated, filtered by include/exclude precedence, sorted by
+    path bytes, and classified with ``mode`` exactly when ``modes: include``.
+    Malformed input is reported as ``NIR-EC009``; an empty selection and
+    duplicate paths are ``NIR-EC013``.
+    """
+    _validate_provider(provider)
+    selected = select_entries(provider, entries)
 
     manifest_entries: list[dict[str, Any]] = []
     for entry in selected:
@@ -317,8 +443,8 @@ def canonical_manifest(
         "provider_kind": provider.kind,
         "root_id": provider.root_id,
         "canonicalizer_version": provider.canonicalizer_version,
-        "include": include,
-        "exclude": exclude,
+        "include": list(provider.include),
+        "exclude": list(provider.exclude),
         "modes": provider.modes,
         "entries": manifest_entries,
     }
@@ -334,29 +460,122 @@ def subject_version(provider: SubjectProvider, entries: Iterable[Nm1Entry]) -> s
     return hash_record(SUBJECT_SCHEMA_ID, canonical_manifest(provider, entries))
 
 
-def scan_source_tree(root: str | os.PathLike[str], provider: SubjectProvider) -> list[Nm1Entry]:
-    """Scan a resolved root and collect every regular file.
+@dataclass(frozen=True)
+class SourceTreeCapture:
+    """One immutable read of a resolved root.
+
+    ``entries`` describes every regular file found (the fail-closed scan
+    result); ``contents`` holds the exact bytes that were read and hashed,
+    keyed by relative path. Snapshot creation selects from these bytes, so a
+    live-tree mutation after the capture cannot change the subject version or
+    the materialized sandbox.
+    """
+
+    provider: SubjectProvider
+    entries: tuple[Nm1Entry, ...]
+    contents: Mapping[str, bytes]
+
+
+def read_regular_file_nofollow(
+    path: str | os.PathLike[str],
+    relative: str,
+) -> tuple[bytes, int]:
+    """Read a regular file without following a final-component symlink.
+
+    The scan inspects each entry with ``scandir`` before opening it, but that
+    check alone leaves a replacement window in which the entry can become a
+    symlink. Snapshot creation is in the TCB, so the read itself refuses to
+    follow a symlink (``O_NOFOLLOW``) and re-checks the opened descriptor's
+    type with ``fstat``. Only the final path component is covered; a swap of an
+    ancestor directory before the open is a trusted-host assumption (W2
+    ``openat`` hardening). Returns the bytes and the descriptor's ``st_mode``.
+
+    Raises :class:`Nm1Error` with ``NIR-EC013`` when the platform cannot
+    provide a no-follow read, the entry cannot be opened, or the opened
+    descriptor is not a regular file.
+    """
+    if not hasattr(os, "O_NOFOLLOW"):
+        _scan(f"platform does not provide O_NOFOLLOW; cannot read '{relative}' fail-closed")
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        _scan(f"cannot open file '{relative}': {exc}")
+    try:
+        mode = os.fstat(descriptor).st_mode
+        if not stat.S_ISREG(mode):
+            _scan(f"unsupported filesystem entry rejected by nm1: '{relative}'")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, _READ_CHUNK)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError as exc:
+        _scan(f"cannot read file '{relative}': {exc}")
+    finally:
+        os.close(descriptor)
+    return b"".join(chunks), mode
+
+
+def capture_source_tree(
+    root: str | os.PathLike[str],
+    provider: SubjectProvider,
+) -> SourceTreeCapture:
+    """Scan a resolved root once and capture the bytes of every regular file.
 
     Fails closed on any symlink, special file, encoding failure, or unreadable
     directory. The scan does not follow symlinks and does not prune
     directories by pattern: everything under the root is inspected so that an
     unsupported entry is reported instead of silently skipped. The caller
-    selects paths with :func:`canonical_manifest`.
+    selects paths with :func:`select_entries`; the captured bytes are the same
+    bytes that were hashed, with no second read.
 
     The root path itself is resolved by trusted host configuration; ``nm1``
     rejects symlinks among the scanned entries, not a root that the host
     deliberately resolves to a directory.
     """
+    entries, contents = _scan_tree(root, provider, capture=True)
+    return SourceTreeCapture(
+        provider=provider,
+        entries=tuple(entries),
+        contents=MappingProxyType(contents or {}),
+    )
+
+
+def scan_source_tree(root: str | os.PathLike[str], provider: SubjectProvider) -> list[Nm1Entry]:
+    """Scan a resolved root and collect every regular file.
+
+    Content is read once (see :func:`read_regular_file_nofollow`) and only the
+    entries are returned; use :func:`capture_source_tree` when the bytes are
+    needed for an immutable snapshot.
+    """
+    entries, _ = _scan_tree(root, provider, capture=False)
+    return entries
+
+
+def _scan_tree(
+    root: str | os.PathLike[str],
+    provider: SubjectProvider,
+    *,
+    capture: bool,
+) -> tuple[list[Nm1Entry], dict[str, bytes] | None]:
     _validate_provider(provider)
     root_path = Path(root)
     if not root_path.is_dir():
         _scan(f"root '{root_path}' cannot be resolved as a directory")
     entries: list[Nm1Entry] = []
-    _walk(root_path, "", entries)
-    return entries
+    contents: dict[str, bytes] | None = {} if capture else None
+    _walk(root_path, "", entries, contents)
+    return entries, contents
 
 
-def _walk(directory: Path, prefix: str, entries: list[Nm1Entry]) -> None:
+def _walk(
+    directory: Path,
+    prefix: str,
+    entries: list[Nm1Entry],
+    capture: dict[str, bytes] | None = None,
+) -> None:
     try:
         iterator = os.scandir(directory)
     except OSError as exc:
@@ -375,21 +594,19 @@ def _walk(directory: Path, prefix: str, entries: list[Nm1Entry]) -> None:
             if is_symlink:
                 _scan(f"symlink entry rejected by nm1: '{relative}'")
             if is_directory:
-                _walk(Path(item.path), relative, entries)
+                _walk(Path(item.path), relative, entries, capture)
                 continue
             if not is_file:
                 _scan(f"unsupported filesystem entry rejected by nm1: '{relative}'")
             _scan_path(relative)
-            try:
-                content = Path(item.path).read_bytes()
-                st_mode = item.stat(follow_symlinks=False).st_mode
-            except OSError as exc:
-                _scan(f"cannot read file '{relative}': {exc}")
+            content, mode = read_regular_file_nofollow(item.path, relative)
+            if capture is not None:
+                capture[relative] = content
             entries.append(
                 Nm1Entry.from_bytes(
                     relative,
                     content,
-                    executable=bool(st_mode & _EXECUTABLE_BITS),
+                    executable=bool(mode & _EXECUTABLE_BITS),
                 )
             )
 
