@@ -948,9 +948,19 @@ class WorkflowRuntime:
                 prepared: PreparedEffect | None = None
                 if effects is not None:
                     profile = effect_profile_for_capability(capability)
-                    if profile is not None and any(
+                    requires_confirmation = any(
                         req.capability == "user.confirm" for req in policy.requires
-                    ):
+                    )
+                    if requires_confirmation:
+                        if profile is None:
+                            # ``version_bound_subjects/v1`` requires every
+                            # governed confirmation to be descriptor-bound.
+                            # Falling back to boolean confirmation for an
+                            # uncovered capability would be a silent downgrade
+                            # (spec §8.5, ``NIR-EC018``).
+                            effects.deny_missing_profile(
+                                stage_id=stage.id, capability=capability, policy_id=policy.id
+                            )
                         # Build the descriptor from the concrete mediated
                         # arguments before any confirmation is requested.
                         prepared = effects.prepare(
@@ -995,6 +1005,10 @@ class WorkflowRuntime:
                             metadata={"policy_id": policy.id},
                         )
                         rec.record_policy_evaluation(None, policy.id, bound_args, "denied")
+                        if prepared is not None and effects is not None:
+                            # The ledger must show the confirmation decision, not
+                            # just the prepared descriptor (spec §8.7).
+                            effects.confirmation_denied(prepared, reason="user_declined")
                         msg = (
                             f"Policy '{policy.id}': user.confirm returned False, "
                             f"blocking capability '{capability}'"
@@ -1014,6 +1028,7 @@ class WorkflowRuntime:
                                 metadata={"policy_id": policy.id},
                             )
                             rec.record_policy_evaluation(None, policy.id, bound_args, "denied")
+                            effects.confirmation_denied(prepared, reason="invalid_result")
                             msg = (
                                 f"Policy '{policy.id}': user.confirm did not approve, "
                                 f"blocking capability '{capability}'"

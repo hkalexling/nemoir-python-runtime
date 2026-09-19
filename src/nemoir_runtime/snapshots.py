@@ -38,9 +38,14 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn, Self
 
 from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
-from nemoir_runtime.contract_trace import ContractEventSink, is_sha256_digest
+from nemoir_runtime.contract_trace import (
+    ContractEventSink,
+    is_sha256_digest,
+    require_trace_identity,
+)
 from nemoir_runtime.errors import ContractDeniedError, StageOutputValidationError
 from nemoir_runtime.subjects import (
+    CANONICALIZER_NM1,
     SUBJECT_SCHEMA_ID,
     Nm1Entry,
     Nm1Error,
@@ -193,7 +198,16 @@ class SnapshotStore:
             raise ValueError(msg)
         self._run_id = run_id
         self._ir_sha256 = ir_sha256
+        # A sink stamps its own identity on every record, so a foreign sink
+        # would silently attribute this store's decisions to another run and
+        # another contract IR while the ledger still verified.
+        require_trace_identity(trace, run_id=run_id, ir_sha256=ir_sha256)
         self._trace = trace
+        # Per-class canonicalizer version, learned when the snapshot is taken.
+        # Commit decisions need it for attribution even when the class has no
+        # current evidence; the fallback is the only canonicalizer the frozen
+        # profile admits (the IR validator pins `canonicalizer_version` to it).
+        self._canonicalizers: dict[str, str] = {}
         self._scratch_root = Path(tempfile.mkdtemp(prefix="nemoir-snapshots-"))
         self._records: dict[SnapshotHandle, _SnapshotRecord] = {}
         self._evidence: dict[str, VerifierEvidence] = {}
@@ -230,7 +244,9 @@ class SnapshotStore:
             capture = capture_source_tree(root, provider)
             selected = select_entries(provider, capture.entries)
         except Nm1Error as exc:
-            self._record_snapshot_failure(class_id, exc.diagnostic)
+            self._record_snapshot_failure(
+                class_id, exc.diagnostic, canonicalizer_version=provider.canonicalizer_version
+            )
             raise ContractDeniedError(exc.diagnostic, exc.message, class_id=class_id) from exc
         contents = {entry.path: capture.contents[entry.path] for entry in selected}
         record = _SnapshotRecord(
@@ -244,6 +260,7 @@ class SnapshotStore:
         )
         handle = SnapshotHandle()
         self._records[handle] = record
+        self._canonicalizers[record.class_id] = record.canonicalizer_version
         self._trace_subject_snapshot(record)
         return handle
 
@@ -275,7 +292,11 @@ class SnapshotStore:
         try:
             return self._materialize(record)
         except OSError as exc:
-            self._record_snapshot_failure(record.class_id, _DIAGNOSTIC_SNAPSHOT_FAILURE)
+            self._record_snapshot_failure(
+                record.class_id,
+                _DIAGNOSTIC_SNAPSHOT_FAILURE,
+                canonicalizer_version=record.canonicalizer_version,
+            )
             msg = f"snapshot materialization for class '{record.class_id}' failed: {exc}"
             raise ContractDeniedError(
                 _DIAGNOSTIC_SNAPSHOT_FAILURE,
@@ -521,6 +542,7 @@ class SnapshotStore:
                 class_id=record.class_id,
                 verifier_id=verifier_id,
                 schema=EVIDENCE_SCHEMA_ID,
+                canonicalizer_version=record.canonicalizer_version,
                 subject_version=record.subject_version,
                 result_field_digests=dict(digests),
             )
@@ -541,10 +563,22 @@ class SnapshotStore:
             total_bytes=total_bytes,
         )
 
-    def _record_snapshot_failure(self, class_id: str, diagnostic: str) -> None:
-        """Record a fail-closed snapshot or materialization failure."""
+    def _record_snapshot_failure(
+        self, class_id: str, diagnostic: str, *, canonicalizer_version: str
+    ) -> None:
+        """Record a fail-closed snapshot or materialization failure.
+
+        The canonicalizer version is recorded even though the capture failed:
+        the failure is only attributable to a contract version when the ledger
+        names the canonical form that was being built.
+        """
         if self._trace is not None:
-            self._trace.snapshot_failure(class_id=class_id, diagnostic=diagnostic)
+            self._trace.snapshot_failure(
+                class_id=class_id,
+                diagnostic=diagnostic,
+                schema=SUBJECT_SCHEMA_ID,
+                canonicalizer_version=canonicalizer_version,
+            )
 
     def _trace_commit_decision(
         self,
@@ -562,6 +596,8 @@ class SnapshotStore:
             class_id=class_id,
             binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
             outcome=outcome,
+            schema=SUBJECT_SCHEMA_ID,
+            canonicalizer_version=self._canonicalizers.get(class_id, CANONICALIZER_NM1),
             diagnostic=diagnostic,
             expected_subject_version=expected_subject_version,
             observed_subject_version=observed_subject_version,

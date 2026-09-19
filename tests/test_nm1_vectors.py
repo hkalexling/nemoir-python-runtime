@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
@@ -485,3 +485,59 @@ def test_nofollow_read_fails_closed_without_platform_support(
         read_regular_file_nofollow(target, "a.py")
     assert error.value.diagnostic == "NIR-EC013"
     assert "O_NOFOLLOW" in error.value.message
+
+
+def test_mid_scan_directory_error_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A lazy-iterator I/O error must become ``NIR-EC013``, not a raw ``OSError``.
+
+    ``os.scandir`` builds entries lazily, so an I/O error or a concurrent
+    deletion raises from the iterator during the walk rather than from the
+    ``os.scandir`` call. The scanner has to convert it like every other scan
+    error; otherwise it escapes as an unclassified ``OSError`` with no
+    diagnostic.
+    """
+    root = tmp_path / "workspace"
+    (root / "src").mkdir(parents=True)
+    (root / "src" / "a.py").write_bytes(b"a\n")
+    (root / "src" / "b.py").write_bytes(b"b\n")
+    provider = SubjectProvider(provider_id="candidate", root_id="workspace", include=("src/**",))
+
+    real_scandir = os.scandir
+
+    class FailingIterator:
+        """Yields one real entry, then fails the way a lazy scan can."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self._yielded = 0
+
+        def __iter__(self) -> Self:
+            return self
+
+        def __next__(self) -> Any:
+            if self._yielded >= 1:
+                msg = "simulated directory read failure"
+                raise OSError(msg)
+            self._yielded += 1
+            return next(self._inner)
+
+        def __enter__(self) -> Self:
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc: object) -> Any:
+            return self._inner.__exit__(*exc)
+
+        def close(self) -> None:
+            self._inner.close()
+
+    def failing_scandir(path: Any) -> Any:
+        return FailingIterator(real_scandir(path))
+
+    monkeypatch.setattr("nemoir_runtime.subjects.os.scandir", failing_scandir)
+    with pytest.raises(Nm1Error) as error:
+        scan_source_tree(root, provider)
+    assert error.value.diagnostic == "NIR-EC013"
+    assert "directory" in error.value.message

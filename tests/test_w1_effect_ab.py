@@ -25,6 +25,12 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from nemoir_runtime.canonical import hash_record, sha256_tag
+from nemoir_runtime.contract_trace import (
+    KIND_EFFECT_CONFIRMATION,
+    KIND_EFFECT_DESCRIPTOR,
+    KIND_EFFECT_DISPATCH,
+    ContractTrace,
+)
 from nemoir_runtime.effects import (
     CONFIRMATION_BINDING_EXACT_DESCRIPTOR,
     EFFECT_SCHEMA_ID,
@@ -603,3 +609,177 @@ async def test_runtime_without_effect_contract_keeps_boolean_confirmation(
     assert len(write_calls) == 1
     assert messages == ["Allow policy-required call before fs.write?"]
     assert CONFIRMATION_BINDING_EXACT_DESCRIPTOR not in messages[0]
+
+
+# ---------------------------------------------------------------------------
+# 9. The confirmation decision itself is ledger-attributable (spec §8.7)
+# ---------------------------------------------------------------------------
+
+
+async def test_declined_confirmation_is_recorded_in_the_contract_ledger(
+    tmp_path: Path,
+) -> None:
+    """A declined confirmation must not leave only a prepared descriptor.
+
+    Spec §8.7 requires the confirmation decision to be traceable: the ledger
+    has to record that the user refused the effect, not simply stop after the
+    descriptor was prepared.
+    """
+    root = _workspace(tmp_path)
+    args: dict[str, Any] = {"path": root / "src" / "a.py", "content": "a\n"}
+    write_calls: list[dict[str, Any]] = []
+    ledgers: list[ContractTrace] = []
+
+    async def confirm(_message: str) -> bool:
+        return False
+
+    def trace_factory(run_id: str) -> ContractTrace:
+        ledger = ContractTrace(run_id=run_id, ir_sha256=IR_SHA256)
+        ledgers.append(ledger)
+        return ledger
+
+    runtime = _runtime(
+        root=root,
+        args=args,
+        write_calls=write_calls,
+        confirm=confirm,
+        effect_contract=EffectContract(
+            ir_sha256=IR_SHA256, workspace_root=root, trace_factory=trace_factory
+        ),
+    )
+    with pytest.raises(PolicyDeniedError):
+        await runtime.run({})
+
+    assert write_calls == []
+    assert len(ledgers) == 1
+    ledger = ledgers[0]
+    ledger.verify()
+    kinds = [record["kind"] for record in ledger]
+    assert kinds == [KIND_EFFECT_DESCRIPTOR, KIND_EFFECT_CONFIRMATION]
+    confirmation = ledger.records[1]
+    assert confirmation["outcome"] == "denied"
+    assert confirmation["reason"] == "user_declined"
+    assert confirmation["permit_id"] is None
+    assert confirmation["policy_id"] == POLICY_ID
+    assert confirmation["schema"] == EFFECT_SCHEMA_ID
+    assert confirmation["canonicalizer_version"] == "ew1"
+    assert KIND_EFFECT_DISPATCH not in kinds
+
+
+# ---------------------------------------------------------------------------
+# 10. No catalog profile means no descriptor, so the confirmation must deny
+# ---------------------------------------------------------------------------
+
+
+class _ShellExecutor:
+    """Deterministic stage stand-in that calls one ``os.shell``."""
+
+    def __init__(self, command: str) -> None:
+        self._command = command
+
+    async def execute(self, ctx: StageContext) -> Mapping[str, object]:
+        await ctx.call_tool("os.shell", {"command": self._command})
+        return {"out": "done"}
+
+
+async def test_confirmation_without_catalog_profile_denies_ec018(tmp_path: Path) -> None:
+    """``NIR-EC018`` must not degrade into a runtime boolean confirmation.
+
+    Under ``version_bound_subjects/v1`` every governed confirmation is
+    descriptor-bound (spec §8.5), so a capability with no catalog effect
+    profile has no canonical descriptor to display. A compiled artifact is
+    rejected statically; a host that configures an effect contract directly
+    must fail closed rather than silently returning to boolean confirmation.
+    """
+    root = _workspace(tmp_path)
+    confirmations: list[str] = []
+    shell_calls: list[str] = []
+    ledgers: list[ContractTrace] = []
+
+    async def confirm(message: str) -> bool:
+        confirmations.append(message)
+        return True
+
+    async def confirm_tool(*, message: str, ctx: ToolContext) -> bool:
+        return await confirm(message)
+
+    async def shell_tool(*, command: str, ctx: ToolContext) -> None:
+        shell_calls.append(command)
+
+    registry = ToolRegistry(
+        [
+            Tool(
+                name="confirm",
+                capability="user.confirm",
+                description="confirm",
+                input_schema={"message": str},
+                handler=confirm_tool,
+            ),
+            Tool(
+                name="shell",
+                capability="os.shell",
+                description="shell",
+                input_schema={"command": str},
+                handler=shell_tool,
+            ),
+        ]
+    )
+    manifest = WorkflowManifest(
+        workflow_id="NoProfile",
+        entry_stage_id="Run",
+        exit_stage_ids=frozenset({"Run"}),
+        inputs=(),
+        capabilities=frozenset({"os.shell", "user.confirm"}),
+        policies=(
+            PolicySpec(
+                id="before os.shell(command) requires user.confirm",
+                kind="before",
+                trigger=TriggerSpec(capability="os.shell", bind={"command": "command"}),
+                requires=(RequiredCapabilitySpec(capability="user.confirm", args={}),),
+            ),
+        ),
+        stages=(
+            StageSpec(
+                id="Run",
+                prompt="Run",
+                reads=(),
+                writes=(WriteSpec(name="out", type="string", optional=False),),
+                requires=frozenset({"os.shell"}),
+                transitions=(),
+            ),
+        ),
+    )
+
+    def trace_factory(run_id: str) -> ContractTrace:
+        ledger = ContractTrace(run_id=run_id, ir_sha256=IR_SHA256)
+        ledgers.append(ledger)
+        return ledger
+
+    runtime = WorkflowRuntime(
+        manifest=manifest,
+        tools=registry,
+        stage_executor=_ShellExecutor("echo hi"),
+        effect_contract=EffectContract(
+            ir_sha256=IR_SHA256, workspace_root=root, trace_factory=trace_factory
+        ),
+    )
+    with pytest.raises(ContractDeniedError) as denied:
+        await runtime.run({})
+
+    assert denied.value.diagnostic == "NIR-EC018"
+    assert confirmations == []
+    assert shell_calls == []
+    assert len(ledgers) == 1
+    ledger = ledgers[0]
+    ledger.verify()
+    # No descriptor can be prepared at all, so the refusal is the whole story:
+    # the ledger must not look like a prepared effect that was then abandoned.
+    assert [record["kind"] for record in ledger] == [KIND_EFFECT_DESCRIPTOR]
+    denied_descriptor = ledger.records[0]
+    assert denied_descriptor["outcome"] == "denied"
+    assert denied_descriptor["diagnostic"] == "NIR-EC018"
+    assert denied_descriptor["stage_id"] == "Run"
+    assert denied_descriptor["capability"] == "os.shell"
+    assert denied_descriptor["schema"] == EFFECT_SCHEMA_ID
+    assert denied_descriptor["canonicalizer_version"] == "ew1"
+    assert KIND_EFFECT_CONFIRMATION not in [record["kind"] for record in ledger]

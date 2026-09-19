@@ -62,6 +62,11 @@ class ContractDeniedError(NemoIRRuntimeError):
       evidence: a live path, a forged handle, or one from another run or IR.
     * ``NIR-EC015`` — an effect descriptor mismatch, canonicalization error,
       or approval-permit reuse.
+    * ``NIR-EC018`` — a confirmation policy whose capability has no catalog
+      effect profile. This is a static rejection for a compiled artifact
+      (spec §8.5); the runtime raises it only when a host configures an
+      ``EffectContract`` directly, where a boolean fallback would be a silent
+      fail-open.
 
     The remaining fields carry the comparison the denial is about so the
     runtime can report it without leaking subject bytes or effect arguments

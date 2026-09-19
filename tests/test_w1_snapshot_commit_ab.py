@@ -26,11 +26,12 @@ import pickle
 from copy import copy, deepcopy
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
 from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
+from nemoir_runtime.contract_trace import KIND_SNAPSHOT_FAILURE, ContractTrace
 from nemoir_runtime.errors import ContractDeniedError, StageOutputValidationError
 from nemoir_runtime.snapshots import (
     COMMIT_BINDING_SNAPSHOT_HANDLE,
@@ -38,7 +39,7 @@ from nemoir_runtime.snapshots import (
     SnapshotStore,
     VerifierSession,
 )
-from nemoir_runtime.subjects import SubjectProvider
+from nemoir_runtime.subjects import CANONICALIZER_NM1, SUBJECT_SCHEMA_ID, SubjectProvider
 
 IR_SHA256 = "sha256:91c404a1eb36f683e70052a02a1984ee0786eb58d061b980929a61b06728a901"
 OTHER_IR_SHA256 = "sha256:" + "0" * 64
@@ -451,3 +452,54 @@ def test_handle_is_not_serializable_and_does_not_leak(tmp_path: Path) -> None:
     assert repr(handle) == "<OpaqueSnapshotHandle>"
     assert version not in repr(handle)
     assert not hasattr(handle, "__dict__")
+
+
+class _ExplodingScanIterator:
+    """A directory iterator that fails while the walk is consuming it."""
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> bool:
+        return False
+
+    def __iter__(self) -> _ExplodingScanIterator:
+        return self
+
+    def __next__(self) -> Any:
+        msg = "simulated mid-scan directory failure"
+        raise OSError(msg)
+
+
+def test_mid_scan_io_error_is_ec013_and_records_snapshot_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error raised *during* the lazy walk is a fail-closed EC013 decision.
+
+    A concurrent deletion or an I/O error surfaces from the directory iterator,
+    not from the ``os.scandir`` call, so it must be classified like every other
+    scan failure. Before the scanner converted it, the raw ``OSError`` escaped
+    the store: no ``ContractDeniedError`` and no ``snapshot_failure`` record.
+    """
+    root = tmp_path / "workspace"
+    write_tree(root, TREE_A)
+    ledger = ContractTrace(run_id="run-1", ir_sha256=IR_SHA256)
+
+    def exploding_scandir(_path: Any) -> _ExplodingScanIterator:
+        return _ExplodingScanIterator()
+
+    monkeypatch.setattr("nemoir_runtime.subjects.os.scandir", exploding_scandir)
+    with SnapshotStore(run_id="run-1", ir_sha256=IR_SHA256, trace=ledger) as store:
+        with pytest.raises(ContractDeniedError) as error:
+            store.create_snapshot("candidate", PROVIDER, root)
+        assert error.value.diagnostic == "NIR-EC013"
+        assert store.current_evidence("candidate") is None
+
+    ledger.verify()
+    failures = [record for record in ledger if record["kind"] == KIND_SNAPSHOT_FAILURE]
+    assert len(failures) == 1
+    assert failures[0]["diagnostic"] == "NIR-EC013"
+    assert failures[0]["class_id"] == "candidate"
+    # The failed capture is still attributed to the canonical form it built.
+    assert failures[0]["schema"] == SUBJECT_SCHEMA_ID
+    assert failures[0]["canonicalizer_version"] == CANONICALIZER_NM1

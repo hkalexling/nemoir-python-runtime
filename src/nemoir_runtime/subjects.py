@@ -581,7 +581,18 @@ def _walk(
     except OSError as exc:
         _scan(f"cannot read directory '{prefix or '.'}': {exc}")
     with iterator:
-        for item in iterator:
+        while True:
+            try:
+                item = next(iterator)
+            except StopIteration:
+                break
+            except OSError as exc:
+                # ``os.scandir`` builds entries lazily, so a concurrent
+                # deletion or an I/O error surfaces here rather than from the
+                # ``os.scandir`` call above. It must fail closed as
+                # ``NIR-EC013`` like every other scan error instead of
+                # escaping the scanner as a raw ``OSError``.
+                _scan(f"cannot read directory '{prefix or '.'}': {exc}")
             relative = f"{prefix}/{item.name}" if prefix else item.name
             try:
                 is_symlink = item.is_symlink()

@@ -56,6 +56,11 @@ COMMIT_OUTCOMES = frozenset({"admitted", "denied"})
 DESCRIPTOR_OUTCOMES = frozenset({"prepared", "denied"})
 DISPATCH_OUTCOMES = frozenset({"consumed", "denied"})
 COMMIT_BINDINGS = frozenset({"snapshot_handle", "live_admission"})
+# A confirmation outcome is a decision, not a diagnostic: a user declining is
+# not a contract violation, so the denied form carries a `reason` instead of a
+# NIR-EC code.
+CONFIRMATION_OUTCOMES = frozenset({"approved", "denied"})
+CONFIRMATION_DENIAL_REASONS = frozenset({"user_declined", "invalid_result"})
 
 _DIGEST_PREFIX = "sha256:"
 _DIGEST_LENGTH = len(_DIGEST_PREFIX) + 64
@@ -76,14 +81,27 @@ _REQUIRED_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType(
                 "total_bytes",
             }
         ),
-        KIND_SNAPSHOT_FAILURE: frozenset({"class_id", "diagnostic"}),
-        KIND_VERIFIER_EVIDENCE: frozenset(
-            {"class_id", "verifier_id", "schema", "subject_version", "result_field_digests"}
+        KIND_SNAPSHOT_FAILURE: frozenset(
+            {"class_id", "diagnostic", "schema", "canonicalizer_version"}
         ),
-        KIND_COMMIT_DECISION: frozenset({"class_id", "binding", "outcome"}),
-        KIND_EFFECT_DESCRIPTOR: frozenset({"stage_id", "capability", "policy_id", "outcome"}),
+        KIND_VERIFIER_EVIDENCE: frozenset(
+            {
+                "class_id",
+                "verifier_id",
+                "schema",
+                "canonicalizer_version",
+                "subject_version",
+                "result_field_digests",
+            }
+        ),
+        KIND_COMMIT_DECISION: frozenset(
+            {"class_id", "binding", "outcome", "schema", "canonicalizer_version"}
+        ),
+        KIND_EFFECT_DESCRIPTOR: frozenset(
+            {"stage_id", "capability", "policy_id", "outcome", "schema", "canonicalizer_version"}
+        ),
         KIND_EFFECT_CONFIRMATION: frozenset(
-            {"policy_id", "permit_id", "effect_id", "schema", "canonicalizer_version"}
+            {"policy_id", "outcome", "schema", "canonicalizer_version"}
         ),
         KIND_EFFECT_DISPATCH: frozenset(
             {"policy_id", "outcome", "schema", "canonicalizer_version"}
@@ -99,10 +117,10 @@ _OPTIONAL_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType(
         KIND_COMMIT_DECISION: frozenset(
             {"diagnostic", "expected_subject_version", "observed_subject_version"}
         ),
-        KIND_EFFECT_DESCRIPTOR: frozenset(
-            {"schema", "canonicalizer_version", "effect_id", "path", "content_sha256", "diagnostic"}
+        KIND_EFFECT_DESCRIPTOR: frozenset({"effect_id", "path", "content_sha256", "diagnostic"}),
+        KIND_EFFECT_CONFIRMATION: frozenset(
+            {"permit_id", "effect_id", "stage_id", "capability", "reason"}
         ),
-        KIND_EFFECT_CONFIRMATION: frozenset(),
         KIND_EFFECT_DISPATCH: frozenset(
             {
                 "permit_id",
@@ -120,6 +138,26 @@ class ContractTraceError(NemoIRRuntimeError):
     """A contract-trace record or ledger failed its own integrity rules."""
 
 
+def require_trace_identity(trace: ContractEventSink | None, *, run_id: str, ir_sha256: str) -> None:
+    """Reject a sink that observes a different run or contract IR.
+
+    A ledger stamps its own identity on every record, so an enforcing
+    component wired to a foreign ledger would attribute its decisions to the
+    wrong run and the wrong contract-bearing IR while the ledger's own
+    integrity check still passed. Construction is the last moment where that
+    mismatch is cheap to catch, so the store and the mediator refuse to build.
+    """
+    if trace is None:
+        return
+    if trace.run_id != run_id or trace.ir_sha256 != ir_sha256:
+        msg = (
+            "contract trace sink identity does not match the enforcing component: "
+            f"sink run_id={trace.run_id!r} ir_sha256={trace.ir_sha256!r}, "
+            f"component run_id={run_id!r} ir_sha256={ir_sha256!r}"
+        )
+        raise ContractTraceError(msg)
+
+
 class ContractEventSink(Protocol):
     """The decision-notification surface :class:`ContractTrace` implements.
 
@@ -127,7 +165,17 @@ class ContractEventSink(Protocol):
     :class:`~nemoir_runtime.effects.EffectMediator` accept an optional sink and
     call only the methods for the decisions they own. Every mechanism passes
     the values it enforced with, never a caller-supplied summary.
+
+    ``run_id`` and ``ir_sha256`` are part of the protocol because a sink is
+    only usable by a component enforcing the same run and contract IR;
+    :func:`require_trace_identity` enforces that at construction.
     """
+
+    @property
+    def run_id(self) -> str: ...
+
+    @property
+    def ir_sha256(self) -> str: ...
 
     def subject_snapshot(
         self,
@@ -141,7 +189,9 @@ class ContractEventSink(Protocol):
         total_bytes: int,
     ) -> None: ...
 
-    def snapshot_failure(self, *, class_id: str, diagnostic: str) -> None: ...
+    def snapshot_failure(
+        self, *, class_id: str, diagnostic: str, schema: str, canonicalizer_version: str
+    ) -> None: ...
 
     def verifier_evidence(
         self,
@@ -149,6 +199,7 @@ class ContractEventSink(Protocol):
         class_id: str,
         verifier_id: str,
         schema: str,
+        canonicalizer_version: str,
         subject_version: str,
         result_field_digests: Mapping[str, str],
     ) -> None: ...
@@ -159,6 +210,8 @@ class ContractEventSink(Protocol):
         class_id: str,
         binding: str,
         outcome: str,
+        schema: str,
+        canonicalizer_version: str,
         diagnostic: str | None = None,
         expected_subject_version: str | None = None,
         observed_subject_version: str | None = None,
@@ -171,8 +224,8 @@ class ContractEventSink(Protocol):
         capability: str,
         policy_id: str,
         outcome: str,
-        schema: str | None = None,
-        canonicalizer_version: str | None = None,
+        schema: str,
+        canonicalizer_version: str,
         effect_id: str | None = None,
         path: str | None = None,
         content_sha256: str | None = None,
@@ -183,10 +236,14 @@ class ContractEventSink(Protocol):
         self,
         *,
         policy_id: str,
-        permit_id: str,
-        effect_id: str,
+        outcome: str,
         schema: str,
         canonicalizer_version: str,
+        permit_id: str | None = None,
+        effect_id: str | None = None,
+        stage_id: str | None = None,
+        capability: str | None = None,
+        reason: str | None = None,
     ) -> None: ...
 
     def effect_dispatch(
@@ -277,9 +334,17 @@ class ContractTrace:
             total_bytes=total_bytes,
         )
 
-    def snapshot_failure(self, *, class_id: str, diagnostic: str) -> None:
+    def snapshot_failure(
+        self, *, class_id: str, diagnostic: str, schema: str, canonicalizer_version: str
+    ) -> None:
         """Record a failed snapshot capture, materialization, or isolation."""
-        self._append(KIND_SNAPSHOT_FAILURE, class_id=class_id, diagnostic=diagnostic)
+        self._append(
+            KIND_SNAPSHOT_FAILURE,
+            class_id=class_id,
+            diagnostic=diagnostic,
+            schema=schema,
+            canonicalizer_version=canonicalizer_version,
+        )
 
     def verifier_evidence(
         self,
@@ -287,6 +352,7 @@ class ContractTrace:
         class_id: str,
         verifier_id: str,
         schema: str,
+        canonicalizer_version: str,
         subject_version: str,
         result_field_digests: Mapping[str, str],
     ) -> None:
@@ -296,6 +362,7 @@ class ContractTrace:
             class_id=class_id,
             verifier_id=verifier_id,
             schema=schema,
+            canonicalizer_version=canonicalizer_version,
             subject_version=subject_version,
             result_field_digests=dict(result_field_digests),
         )
@@ -306,6 +373,8 @@ class ContractTrace:
         class_id: str,
         binding: str,
         outcome: str,
+        schema: str,
+        canonicalizer_version: str,
         diagnostic: str | None = None,
         expected_subject_version: str | None = None,
         observed_subject_version: str | None = None,
@@ -316,6 +385,8 @@ class ContractTrace:
             class_id=class_id,
             binding=binding,
             outcome=outcome,
+            schema=schema,
+            canonicalizer_version=canonicalizer_version,
             diagnostic=diagnostic,
             expected_subject_version=expected_subject_version,
             observed_subject_version=observed_subject_version,
@@ -328,14 +399,19 @@ class ContractTrace:
         capability: str,
         policy_id: str,
         outcome: str,
-        schema: str | None = None,
-        canonicalizer_version: str | None = None,
+        schema: str,
+        canonicalizer_version: str,
         effect_id: str | None = None,
         path: str | None = None,
         content_sha256: str | None = None,
         diagnostic: str | None = None,
     ) -> None:
-        """Record one descriptor construction outcome (prepared or denied)."""
+        """Record one descriptor construction outcome (prepared or denied).
+
+        ``schema`` and ``canonicalizer_version`` are recorded for denials too:
+        they name the canonical form the mediator was required to build, which
+        is what makes a denial attributable to a contract version.
+        """
         self._append(
             KIND_EFFECT_DESCRIPTOR,
             stage_id=stage_id,
@@ -354,19 +430,34 @@ class ContractTrace:
         self,
         *,
         policy_id: str,
-        permit_id: str,
-        effect_id: str,
+        outcome: str,
         schema: str,
         canonicalizer_version: str,
+        permit_id: str | None = None,
+        effect_id: str | None = None,
+        stage_id: str | None = None,
+        capability: str | None = None,
+        reason: str | None = None,
     ) -> None:
-        """Record a fresh permit issued after the user approved one effect."""
+        """Record one confirmation decision: an issued permit or a denial.
+
+        Spec §8.7 requires the *confirmation decision* to be traceable, so a
+        declined confirmation must appear in the ledger rather than leaving
+        only a prepared descriptor behind. ``permit_id`` and ``effect_id`` are
+        present exactly when the user approved and a permit was issued;
+        ``reason`` is present exactly when the confirmation was denied.
+        """
         self._append(
             KIND_EFFECT_CONFIRMATION,
             policy_id=policy_id,
-            permit_id=permit_id,
-            effect_id=effect_id,
+            outcome=outcome,
             schema=schema,
             canonicalizer_version=canonicalizer_version,
+            permit_id=permit_id,
+            effect_id=effect_id,
+            stage_id=stage_id,
+            capability=capability,
+            reason=reason,
         )
 
     def effect_dispatch(
@@ -524,6 +615,23 @@ class ContractTrace:
                 found.append(f"{where}: invalid descriptor outcome {outcome!r}")
             if outcome == "denied" and diagnostic is None:
                 found.append(f"{where}: a denied descriptor must name its diagnostic")
+        elif kind == KIND_EFFECT_CONFIRMATION:
+            outcome = record.get("outcome")
+            if outcome not in CONFIRMATION_OUTCOMES:
+                found.append(f"{where}: invalid confirmation outcome {outcome!r}")
+            elif outcome == "approved":
+                if record.get("permit_id") is None:
+                    found.append(f"{where}: an approved confirmation must name its permit")
+                if record.get("effect_id") is None:
+                    found.append(f"{where}: an approved confirmation must name its effect id")
+                if record.get("reason") is not None:
+                    found.append(f"{where}: an approved confirmation must not carry a reason")
+            else:
+                reason = record.get("reason")
+                if reason not in CONFIRMATION_DENIAL_REASONS:
+                    found.append(f"{where}: invalid confirmation denial reason {reason!r}")
+                if record.get("permit_id") is not None:
+                    found.append(f"{where}: a denied confirmation must not carry a permit")
         elif kind == KIND_EFFECT_DISPATCH:
             outcome = record.get("outcome")
             if outcome not in DISPATCH_OUTCOMES:
@@ -571,6 +679,8 @@ def is_sha256_digest(value: object) -> bool:
 __all__ = [
     "COMMIT_BINDINGS",
     "COMMIT_OUTCOMES",
+    "CONFIRMATION_DENIAL_REASONS",
+    "CONFIRMATION_OUTCOMES",
     "CONTRACT_TRACE_FORMAT",
     "DESCRIPTOR_OUTCOMES",
     "DISPATCH_OUTCOMES",
@@ -585,4 +695,5 @@ __all__ = [
     "ContractTrace",
     "ContractTraceError",
     "is_sha256_digest",
+    "require_trace_identity",
 ]

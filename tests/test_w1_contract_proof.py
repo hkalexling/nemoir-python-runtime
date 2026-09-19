@@ -292,23 +292,26 @@ def test_contract_proof_records_admission_and_both_denials(tmp_path: Path) -> No
         if record["kind"] == KIND_SUBJECT_SNAPSHOT
     )
     assert all(
-        record["schema"] == EVIDENCE_SCHEMA_ID and record["subject_version"] == version_a
+        record["schema"] == EVIDENCE_SCHEMA_ID
+        and record["canonicalizer_version"] == CANONICALIZER_NM1
+        and record["subject_version"] == version_a
         for record in records
         if record["kind"] == KIND_VERIFIER_EVIDENCE
     )
     commits = [record for record in records if record["kind"] == KIND_COMMIT_DECISION]
     assert [record["outcome"] for record in commits] == ["admitted", "denied", "denied"]
+    # A commit decision compares subject versions, so it is attributed to the
+    # subject schema and the canonicalizer that produced them.
+    assert all(
+        record["schema"] == SUBJECT_SCHEMA_ID
+        and record["canonicalizer_version"] == CANONICALIZER_NM1
+        for record in commits
+    )
     assert commits[0]["expected_subject_version"] == version_a
     assert commits[1]["diagnostic"] == "NIR-EC012"
     assert commits[1]["expected_subject_version"] == version_a
     assert commits[2]["diagnostic"] == "NIR-EC014"
     descriptors = [record for record in records if record["kind"] == KIND_EFFECT_DESCRIPTOR]
-    assert all(
-        record["schema"] == EFFECT_SCHEMA_ID
-        and record["canonicalizer_version"] == CANONICALIZER_EW1
-        for record in descriptors
-        if record["outcome"] == "prepared"
-    )
     assert [record["outcome"] for record in descriptors] == [
         "prepared",
         "prepared",
@@ -324,19 +327,22 @@ def test_contract_proof_records_admission_and_both_denials(tmp_path: Path) -> No
     assert dispatched[1]["permit_id"] == "permit-1"
     assert dispatched[2]["permit_id"] == "permit-2"
     confirmations = [record for record in records if record["kind"] == KIND_EFFECT_CONFIRMATION]
+    assert [record["outcome"] for record in confirmations] == ["approved", "approved"]
     assert [record["permit_id"] for record in confirmations] == ["permit-1", "permit-2"]
     # Every effect-family record names the effect schema and canonicalizer it
-    # was evaluated under, except a descriptor that never canonicalized.
+    # was evaluated under, including a descriptor that never canonicalized:
+    # the versions name the canonical form that was required.
     for record in records:
-        if record["kind"] in (KIND_EFFECT_CONFIRMATION, KIND_EFFECT_DISPATCH) or (
-            record["kind"] == KIND_EFFECT_DESCRIPTOR and record["outcome"] == "prepared"
+        if record["kind"] in (
+            KIND_EFFECT_CONFIRMATION,
+            KIND_EFFECT_DISPATCH,
+            KIND_EFFECT_DESCRIPTOR,
         ):
             assert record["schema"] == EFFECT_SCHEMA_ID
             assert record["canonicalizer_version"] == CANONICALIZER_EW1
     denied_descriptors = [record for record in descriptors if record["outcome"] == "denied"]
     assert len(denied_descriptors) == 1
-    assert denied_descriptors[0]["schema"] is None
-    assert denied_descriptors[0]["canonicalizer_version"] is None
+    assert denied_descriptors[0]["diagnostic"] == "NIR-EC015"
 
 
 def test_contract_proof_trace_has_no_raw_content_or_handles(tmp_path: Path) -> None:

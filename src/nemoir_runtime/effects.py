@@ -43,17 +43,22 @@ from nemoir_runtime.capabilities import (
     EffectProfile,
     effect_profile_for_capability,
 )
-from nemoir_runtime.contract_trace import ContractEventSink, is_sha256_digest
+from nemoir_runtime.contract_trace import (
+    ContractEventSink,
+    is_sha256_digest,
+    require_trace_identity,
+)
 from nemoir_runtime.errors import ContractDeniedError
 from nemoir_runtime.subjects import Nm1Error, validate_path
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
 EFFECT_SCHEMA_ID = "agent-workflow.effect/v1"
 CANONICALIZER_EW1 = "ew1"
 CONFIRMATION_BINDING_EXACT_DESCRIPTOR = "exact_descriptor"
 DIAGNOSTIC_EFFECT_DENIED = "NIR-EC015"
+DIAGNOSTIC_NO_EFFECT_PROFILE = "NIR-EC018"
 
 _SUMMARY_LINE_LIMIT = 60
 _WRITE_PROTECTED_PARAMS = frozenset(FS_WRITE_EXACT_DESCRIPTOR.protected_params)
@@ -66,9 +71,10 @@ def _deny(
     permit_id: str | None = None,
     expected_effect_id: str | None = None,
     observed: str | None = None,
+    diagnostic: str = DIAGNOSTIC_EFFECT_DENIED,
 ) -> NoReturn:
     raise ContractDeniedError(
-        DIAGNOSTIC_EFFECT_DENIED,
+        diagnostic,
         message,
         binding=CONFIRMATION_BINDING_EXACT_DESCRIPTOR,
         policy_id=policy_id,
@@ -166,6 +172,10 @@ class EffectMediator:
     ) -> None:
         self._run_id = run_id
         self._ir_sha256 = ir_sha256
+        # A sink stamps its own identity on every record, so a foreign sink
+        # would silently attribute this mediator's decisions to another run
+        # and another contract IR while the ledger still verified.
+        require_trace_identity(trace, run_id=run_id, ir_sha256=ir_sha256)
         self._trace = trace
         # The trusted root is host configuration; keep it lexical so a
         # symlinked root does not silently rewrite the descriptor path.
@@ -353,12 +363,59 @@ class EffectMediator:
         if self._trace is not None:
             self._trace.effect_confirmation(
                 policy_id=record.policy_id,
-                permit_id=record.permit_id,
-                effect_id=record.effect_id,
+                outcome="approved",
                 schema=EFFECT_SCHEMA_ID,
                 canonicalizer_version=CANONICALIZER_EW1,
+                permit_id=record.permit_id,
+                effect_id=record.effect_id,
+                stage_id=prepared.descriptor.stage_id,
+                capability=prepared.descriptor.capability,
             )
         return ApprovalPermit(permit_id=permit_id, effect_id=record.effect_id)
+
+    def confirmation_denied(self, prepared: PreparedEffect, *, reason: str) -> None:
+        """Record that the user did not approve a prepared effect.
+
+        Spec §8.7 requires the *confirmation decision* to be traceable, so a
+        declined confirmation must appear in the ledger instead of leaving a
+        prepared descriptor with no following decision. ``reason`` is one of
+        :data:`~nemoir_runtime.contract_trace.CONFIRMATION_DENIAL_REASONS`.
+        """
+        if self._trace is None:
+            return
+        self._trace.effect_confirmation(
+            policy_id=prepared.descriptor.policy_id,
+            outcome="denied",
+            schema=EFFECT_SCHEMA_ID,
+            canonicalizer_version=CANONICALIZER_EW1,
+            stage_id=prepared.descriptor.stage_id,
+            capability=prepared.descriptor.capability,
+            reason=reason,
+        )
+
+    def deny_missing_profile(self, *, stage_id: str, capability: str, policy_id: str) -> NoReturn:
+        """Deny a confirmation policy whose capability has no catalog profile.
+
+        Under ``version_bound_subjects/v1`` every confirmation governed by an
+        effect profile is descriptor-bound (spec §8.5), so a capability with no
+        catalog effect profile has no canonical descriptor to display or
+        dispatch. A compiled artifact is rejected statically as ``NIR-EC018``;
+        this denial covers a host that configures an effect contract directly,
+        where boolean confirmation would otherwise be a silent fail-open.
+        """
+        self._trace_descriptor(
+            stage_id=stage_id,
+            capability=capability,
+            policy_id=policy_id,
+            outcome="denied",
+            diagnostic=DIAGNOSTIC_NO_EFFECT_PROFILE,
+        )
+        _deny(
+            f"capability '{capability}' has no catalog effect profile, so its "
+            "confirmation cannot be descriptor-bound (spec §8.5)",
+            policy_id=policy_id,
+            diagnostic=DIAGNOSTIC_NO_EFFECT_PROFILE,
+        )
 
     def consume(self, permit: ApprovalPermit | None, prepared: PreparedEffect) -> None:
         """Bind ``permit`` to the descriptor being dispatched, then consume it.
@@ -460,8 +517,8 @@ class EffectMediator:
         capability: str,
         policy_id: str,
         outcome: str,
-        schema: str | None = None,
-        canonicalizer_version: str | None = None,
+        schema: str = EFFECT_SCHEMA_ID,
+        canonicalizer_version: str = CANONICALIZER_EW1,
         effect_id: str | None = None,
         path: str | None = None,
         content_sha256: str | None = None,
@@ -522,11 +579,18 @@ class EffectContract:
 
     ir_sha256: str
     workspace_root: Path
+    # ``WorkflowRuntime`` generates the run id itself, so a fixed sink cannot
+    # be bound here: a caller that wants the run's contract decisions recorded
+    # supplies a factory and receives the ledger the run was enforced under.
+    # Threading this through *generated* workflows is still W2 handoff item 3.
+    trace_factory: Callable[[str], ContractEventSink | None] | None = None
 
     def mediator_for(
         self, run_id: str, *, trace: ContractEventSink | None = None
     ) -> EffectMediator:
         """Create the run-scoped mediator for one workflow run."""
+        if trace is None and self.trace_factory is not None:
+            trace = self.trace_factory(run_id)
         return EffectMediator(
             run_id=run_id,
             ir_sha256=self.ir_sha256,
@@ -539,6 +603,7 @@ __all__ = [
     "CANONICALIZER_EW1",
     "CONFIRMATION_BINDING_EXACT_DESCRIPTOR",
     "DIAGNOSTIC_EFFECT_DENIED",
+    "DIAGNOSTIC_NO_EFFECT_PROFILE",
     "EFFECT_SCHEMA_ID",
     "ApprovalPermit",
     "EffectContract",
