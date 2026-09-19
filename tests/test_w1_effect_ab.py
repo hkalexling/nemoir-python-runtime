@@ -611,6 +611,25 @@ async def test_runtime_without_effect_contract_keeps_boolean_confirmation(
     assert CONFIRMATION_BINDING_EXACT_DESCRIPTOR not in messages[0]
 
 
+@pytest.mark.skip(
+    reason=(
+        "W2 gate: enable with the Python target flip (handoff item 3). Requires "
+        "WorkflowManifest to carry the contract features and artifact hash and "
+        "PolicySpec to carry the compiler-synthesized confirmation binding."
+    )
+)
+def test_vbs_manifest_without_matching_effect_contract_is_rejected() -> None:
+    """A contract-bearing manifest must not run under boolean confirmation.
+
+    Once generated manifests thread the contract, ``WorkflowRuntime`` must
+    reject a ``version_bound_subjects/v1`` manifest unless an ``EffectContract``
+    whose ``ir_sha256`` matches the manifest's artifact hash is configured, and
+    must never fall back to boolean confirmation for a policy the compiler
+    bound to ``exact_descriptor``. Flipping ``python_target_support`` without
+    this guard is the silent downgrade the spec forbids.
+    """
+
+
 # ---------------------------------------------------------------------------
 # 9. The confirmation decision itself is ledger-attributable (spec §8.7)
 # ---------------------------------------------------------------------------

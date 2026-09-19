@@ -574,7 +574,11 @@ class EffectContract:
     carry it yet (W2 handoff item 3). Enabling this contract switches every
     ``before ... requires user.confirm`` policy whose trigger capability has a
     catalog effect profile to descriptor-bound confirmation; omitting it keeps
-    the released boolean confirmation semantics unchanged.
+    the released boolean confirmation semantics unchanged. The W2 flip must
+    make this mandatory for contract-bearing manifests: require the compiled
+    ``Policy.confirmation`` binding and verify ``ir_sha256`` against the
+    manifest's artifact hash before descriptor binding is enabled, so the
+    binding cannot remain a host-optional upgrade.
     """
 
     ir_sha256: str
