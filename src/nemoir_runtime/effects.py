@@ -229,6 +229,7 @@ class EffectMediator:
         policy_id: str,
         tool_id: str | None,
         tool_params: Sequence[str] | None,
+        tool_defaults: Mapping[str, Any] | None = None,
         profile: EffectProfile | None = None,
     ) -> PreparedEffect:
         """Canonicalize a concrete mediated call into a prepared effect.
@@ -240,7 +241,12 @@ class EffectMediator:
         ``tool_id`` and ``tool_params`` are the dispatching tool's canonical
         identity and its complete declared parameter set. They select the one
         catalog operation this call resolves to and let the mediator refuse a
-        dispatch whose parameters the profile does not bind.
+        dispatch whose parameters the profile does not bind. ``tool_defaults``
+        are the dispatching tool's declared parameter defaults: a protected
+        parameter the concrete call omits is filled from this mapping, so the
+        descriptor binds the effective value the handler will apply instead of
+        denying a valid defaulted call (spec §8.5). An explicitly supplied
+        value, including ``None``, is never overridden.
         """
         try:
             prepared = self._prepare(
@@ -250,6 +256,7 @@ class EffectMediator:
                 policy_id=policy_id,
                 tool_id=tool_id,
                 tool_params=tool_params,
+                tool_defaults=tool_defaults,
                 profile=profile,
             )
         except ContractDeniedError as exc:
@@ -291,6 +298,7 @@ class EffectMediator:
         policy_id: str,
         tool_id: str | None,
         tool_params: Sequence[str] | None,
+        tool_defaults: Mapping[str, Any] | None = None,
         profile: EffectProfile | None = None,
     ) -> PreparedEffect:
         """Resolve the catalog operation, then build the descriptor."""
@@ -316,7 +324,10 @@ class EffectMediator:
         kinds = _EW1_PARAM_KINDS.get(resolved.profile_id)
         if kinds is None:
             _deny(f"effect profile '{resolved.profile_id}' has no W1 canonicalizer")
-        missing = sorted(param for param in resolved.protected_params if args.get(param) is None)
+        effective = self._apply_tool_defaults(args, resolved.protected_params, tool_defaults)
+        missing = sorted(
+            param for param in resolved.protected_params if effective.get(param) is None
+        )
         if missing:
             _deny(f"'{capability}' call is missing protected parameter(s): {', '.join(missing)}")
         # ``_require_operation_match`` proves the operation covers the tool's
@@ -324,14 +335,14 @@ class EffectMediator:
         # else. An unbound parameter would otherwise be forwarded to the
         # handler after confirmation bought only the covered arguments
         # (spec §8.5).
-        unexpected = sorted(set(args) - set(resolved.protected_params))
+        unexpected = sorted(set(effective) - set(resolved.protected_params))
         if unexpected:
             _deny(
                 f"'{capability}' call passes parameter(s) that operation "
                 f"'{resolved.profile_id}' does not bind: {', '.join(unexpected)}"
             )
 
-        normalized, summary = self._canonicalize(kinds, args)
+        normalized, summary = self._canonicalize(kinds, effective)
         descriptor = EffectDescriptor(
             schema=EFFECT_SCHEMA_ID,
             ir_sha256=self._ir_sha256,
@@ -347,6 +358,28 @@ class EffectMediator:
             profile=resolved,
             display=self._render_display(descriptor, summary),
         )
+
+    @staticmethod
+    def _apply_tool_defaults(
+        args: Mapping[str, Any],
+        protected: Sequence[str],
+        defaults: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Fill omitted protected parameters with the dispatch tool's defaults.
+
+        A handler default is the value the tool will actually apply, so an
+        omitted parameter with a default is not a different effect. Only
+        parameters absent from the concrete call are filled; an explicitly
+        supplied value, including ``None``, is never overridden and remains
+        subject to the missing-value denial.
+        """
+        effective = dict(args)
+        if defaults is None:
+            return effective
+        for param in protected:
+            if param not in effective and param in defaults:
+                effective[param] = defaults[param]
+        return effective
 
     @staticmethod
     def _resolve_operation(

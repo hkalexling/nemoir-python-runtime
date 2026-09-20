@@ -187,6 +187,7 @@ def _prepare(
     extra_args: Mapping[str, Any] | None = None,
     tool_id: str | None = WRITE_TOOL_ID,
     tool_params: tuple[str, ...] | None = WRITE_TOOL_PARAMS,
+    tool_defaults: Mapping[str, Any] | None = None,
 ) -> PreparedEffect:
     args: dict[str, Any] = {"path": path, "content": content}
     if extra_args is not None:
@@ -198,6 +199,7 @@ def _prepare(
         policy_id=policy_id,
         tool_id=tool_id,
         tool_params=tool_params,
+        tool_defaults=tool_defaults,
     )
 
 
@@ -1011,6 +1013,126 @@ async def test_runtime_binds_an_edit_call_to_the_edit_operation(tmp_path: Path) 
     assert edit_calls[0]["new_content"] == "new\n"
     assert messages
     assert "fs.write/edit/exact_descriptor" in messages[0]
+    assert "new_content_sha256" in messages[0]
+
+
+# ---------------------------------------------------------------------------
+# Defaulted protected parameters
+# ---------------------------------------------------------------------------
+
+
+def test_omitted_defaulted_edit_parameter_binds_its_effective_value(tmp_path: Path) -> None:
+    """A valid ``edit_file`` call may omit ``replace_all`` (default ``False``).
+
+    The handler applies ``False``, so that is the effect being confirmed;
+    denying the call as if the mutation were unknown rejected a valid call
+    (spec §8.5).
+    """
+    mediator = _mediator(_workspace(tmp_path))
+    prepared = _prepare(
+        mediator,
+        content="old\n",
+        extra_args={"new_content": "new\n"},
+        tool_id=EDIT_TOOL_ID,
+        tool_params=EDIT_TOOL_PARAMS,
+        tool_defaults={"replace_all": False},
+    )
+
+    assert prepared.descriptor.profile_id == "fs.write/edit/exact_descriptor"
+    assert prepared.descriptor.normalized_sensitive_args["replace_all"] is False
+    assert "replace_all: false" in prepared.display
+
+
+def test_omitted_defaulted_parameter_and_its_explicit_value_are_one_effect(
+    tmp_path: Path,
+) -> None:
+    """Omitting a defaulted parameter is the same effect as passing the default."""
+    mediator = _mediator(_workspace(tmp_path))
+    omitted = _prepare(
+        mediator,
+        content="old\n",
+        extra_args={"new_content": "new\n"},
+        tool_id=EDIT_TOOL_ID,
+        tool_params=EDIT_TOOL_PARAMS,
+        tool_defaults={"replace_all": False},
+    )
+    explicit = _prepare(
+        mediator,
+        content="old\n",
+        extra_args={"new_content": "new\n", "replace_all": False},
+        tool_id=EDIT_TOOL_ID,
+        tool_params=EDIT_TOOL_PARAMS,
+    )
+
+    assert omitted.descriptor.effect_id == explicit.descriptor.effect_id
+
+
+def test_omitted_protected_parameter_without_a_default_is_still_denied(
+    tmp_path: Path,
+) -> None:
+    """No handler default means the omitted effect is unknown, so it fails closed."""
+    mediator = _mediator(_workspace(tmp_path))
+    with pytest.raises(ContractDeniedError) as error:
+        _prepare(
+            mediator,
+            content="old\n",
+            extra_args={"new_content": "new\n"},
+            tool_id=EDIT_TOOL_ID,
+            tool_params=EDIT_TOOL_PARAMS,
+        )
+
+    assert error.value.diagnostic == "NIR-EC015"
+    assert "replace_all" in str(error.value)
+
+
+async def test_runtime_edit_call_may_omit_a_defaulted_protected_parameter(
+    tmp_path: Path,
+) -> None:
+    """The registered tool's default is bound, so the call need not repeat it.
+
+    Uses the official ``edit_file`` tool, whose handler declares
+    ``replace_all: bool = False``, and dispatches through the runtime to prove
+    the default travels from the tool registry into the descriptor.
+    """
+    from nemoir_runtime.official_tools import edit_file  # noqa: PLC0415
+
+    root = _workspace(tmp_path)
+    (root / "src").mkdir()
+    (root / "src" / "a.py").write_text("old\n", encoding="utf-8")
+    messages: list[str] = []
+
+    async def confirm_tool(*, message: str, ctx: ToolContext) -> bool:
+        messages.append(message)
+        return True
+
+    registry = ToolRegistry(
+        [
+            Tool(
+                name="confirm",
+                capability="user.confirm",
+                description="confirm",
+                input_schema={"message": str},
+                handler=confirm_tool,
+            ),
+            edit_file,
+        ]
+    )
+    args: dict[str, Any] = {
+        "path": root / "src" / "a.py",
+        "content": "old\n",
+        "new_content": "new\n",
+    }
+    runtime = WorkflowRuntime(
+        manifest=_manifest(),
+        tools=registry,
+        stage_executor=_WriteExecutor(args),
+        effect_contract=EffectContract(ir_sha256=IR_SHA256, workspace_root=root),
+    )
+    await runtime.run({})
+
+    assert (root / "src" / "a.py").read_text(encoding="utf-8") == "new\n"
+    assert messages
+    assert "replace_all: false" in messages[0]
     assert "new_content_sha256" in messages[0]
 
 

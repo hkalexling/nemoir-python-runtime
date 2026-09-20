@@ -44,6 +44,21 @@ class Tool:
     handler: Callable[..., Any]
     output_schema: Mapping[str, type] | None = None
 
+    @property
+    def param_defaults(self) -> Mapping[str, Any]:
+        """Default values the handler applies to omitted input parameters.
+
+        Computed from the handler signature, intersected with
+        ``input_schema`` (the same rule as
+        :func:`nemoir_runtime.models._non_defaulted_params`), so the value is
+        identical for ``@tool``-decorated and ad-hoc ``Tool(...)`` instances.
+        The execution-contract mediator applies these defaults to omitted
+        protected parameters so a defaulted call is bound to the effective
+        value the handler will dispatch (spec §8.5), rather than denied as if
+        the mutation were unknown.
+        """
+        return _derive_param_defaults(self.handler, self.input_schema)
+
 
 def tool(
     *,
@@ -77,6 +92,19 @@ def _derive_input_schema(handler: Callable[..., Any]) -> Mapping[str, type]:
         if name in hints:
             schema[name] = hints[name]
     return schema
+
+
+def _derive_param_defaults(
+    handler: Callable[..., Any], input_schema: Mapping[str, type]
+) -> Mapping[str, Any]:
+    """Default values the handler declares for its ``input_schema`` params."""
+    sig = inspect.signature(handler)
+    defaults: dict[str, Any] = {}
+    for name in input_schema:
+        param = sig.parameters.get(name)
+        if param is not None and param.default is not inspect.Parameter.empty:
+            defaults[name] = param.default
+    return defaults
 
 
 def _derive_output_schema(handler: Callable[..., Any]) -> Mapping[str, type] | None:

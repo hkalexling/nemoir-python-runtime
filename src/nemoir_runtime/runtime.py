@@ -998,6 +998,9 @@ class WorkflowRuntime:
                                 if dispatch_tool is not None
                                 else None
                             ),
+                            tool_defaults=(
+                                dispatch_tool.param_defaults if dispatch_tool is not None else None
+                            ),
                         )
                 if emitter.has_sink or emitter.has_observer:
                     required_caps = [req.capability for req in policy.requires]
@@ -1084,6 +1087,9 @@ class WorkflowRuntime:
                     tool_id=dispatch_tool.name if dispatch_tool is not None else None,
                     tool_params=(
                         tuple(dispatch_tool.input_schema) if dispatch_tool is not None else None
+                    ),
+                    tool_defaults=(
+                        dispatch_tool.param_defaults if dispatch_tool is not None else None
                     ),
                     profile=confirmed.profile,
                 )
