@@ -8,16 +8,31 @@ import inspect
 import math
 import os
 import uuid
+
+# `Iterable`/`Mapping` are imported at runtime, not only for type checking:
+# public dataclasses such as ``ContractHostConfig`` and ``StageExecutionSpec``
+# use them in annotations, so ``typing.get_type_hints`` must be able to
+# resolve them for downstream hosts.
+from collections.abc import Iterable, Mapping  # noqa: TC003
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_origin
 
+from nemoir_runtime.canonical import parse_json_strict, sha256_tag, to_canonical_bytes
 from nemoir_runtime.capabilities import (
     CAPABILITY_CATALOG,
     CapabilityParamType,
+    EffectProfile,
     has_effect_profile,
 )
 from nemoir_runtime.contract_trace import is_sha256_digest
+
+# Imported at runtime, not only for type checking: ``ContractPolicySpec``
+# exposes ``confirmation: ConfirmationSpec`` as public API, so
+# ``typing.get_type_hints`` must be able to resolve it. ``effects`` does not
+# import this module, so there is no cycle.
+from nemoir_runtime.effects import ConfirmationSpec  # noqa: TC001
 from nemoir_runtime.errors import (
     DataUnavailableError,
     MaxStepsExceededError,
@@ -29,6 +44,7 @@ from nemoir_runtime.errors import (
     WorkflowValidationError,
 )
 from nemoir_runtime.events import WorkflowEvent, WorkflowEventEmitter, WorkflowEventSink
+from nemoir_runtime.subjects import SubjectProvider, resolve_provider_root
 from nemoir_runtime.tools import Tool, ToolContext, ToolRegistry
 from nemoir_runtime.trace import (
     NoOpTraceRecorder,
@@ -37,7 +53,7 @@ from nemoir_runtime.trace import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable
 
     from nemoir_runtime.effects import (
         ApprovalPermit,
@@ -159,6 +175,226 @@ class WorkflowManifest:
     capabilities: frozenset[str]
     policies: tuple[PolicySpec, ...]
     stages: tuple[StageSpec, ...]
+
+
+# ---------------------------------------------------------------------------
+# Execution-contract manifest surface (spec §§1.2, 8)
+# ---------------------------------------------------------------------------
+#
+# The contract surface is a separate generated object rather than extra fields
+# on the released `WorkflowManifest`. The W1 manifest is serialized verbatim
+# into trace vault records (`dataclasses.asdict`) whose frozen cross-language
+# vectors are shared with the Web runtime; extending it would silently change
+# those bytes. Keeping the contract separate also mirrors the specification's
+# split between the base workflow IR and the version-bound extension.
+
+
+@dataclass(frozen=True)
+class PublishSnapshotSpec:
+    """A deterministic `fs.publish_snapshot(path, subject)` execution (spec §8.3.1).
+
+    The destination is an IR expression and the subject is a class id; the
+    runtime-only opaque handle is never represented here.
+    """
+
+    path: ExprSpec
+    subject: str
+
+
+@dataclass(frozen=True)
+class ContractStageSpec:
+    """Per-stage execution-contract role fields (spec §1.2).
+
+    Legacy stages have no entry in the contract's `stages` tuple; a stage that
+    participates in the contract declares exactly the fields it uses. The
+    `publish` execution is carried here rather than on `StageExecutionSpec` so
+    the released manifest shape (and its frozen trace vectors) is unchanged.
+    """
+
+    stage_id: str
+    invalidates: tuple[str, ...] = ()
+    verifier_for: str | None = None
+    commit_requires: tuple[str, ...] = ()
+    commit_binding: Literal["snapshot_handle", "live_admission"] | None = None
+    publish: PublishSnapshotSpec | None = None
+
+
+@dataclass(frozen=True)
+class ContractPolicySpec:
+    """Per-policy compiler-synthesized confirmation binding (spec §8.5)."""
+
+    policy_id: str
+    confirmation: ConfirmationSpec
+
+
+@dataclass(frozen=True)
+class ContractSpec:
+    """The generated artifact's execution-contract surface (spec §§1.2, 8).
+
+    Emitted into the package's `_manifest.py` as `CONTRACT` alongside the
+    released `WORKFLOW_MANIFEST`, so the generated runtime builds every
+    enforcement object from the artifact itself rather than from host-
+    restated fields (P5). `ir_sha256` is the canonical digest of the emitted
+    `workflow.json`; `required_features`, providers, profiles, stage roles,
+    and confirmation metadata are empty for a legacy package.
+    """
+
+    ir_sha256: str
+    required_features: tuple[str, ...] = ()
+    subject_providers: tuple[SubjectProvider, ...] = ()
+    effect_profiles: tuple[EffectProfile, ...] = ()
+    stages: tuple[ContractStageSpec, ...] = ()
+    confirmations: tuple[ContractPolicySpec, ...] = ()
+
+
+def _contract_requires_effect_root(contract: ContractSpec) -> bool:
+    """Whether the contract's effects need the trusted effect workspace root.
+
+    Effect canonicalization and `fs.publish_snapshot` normalize their paths
+    under that root, so a provider-less artifact whose confirmation policies
+    synthesize effect profiles still needs it.
+    """
+    return bool(contract.effect_profiles) or any(
+        stage.publish is not None for stage in contract.stages
+    )
+
+
+def _contract_requires_host_config(contract: ContractSpec) -> bool:
+    """Whether the artifact names any trusted host configuration at all."""
+    return bool(contract.subject_providers) or _contract_requires_effect_root(contract)
+
+
+# ---------------------------------------------------------------------------
+# Trusted host configuration (execution contract)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ContractHostConfig:
+    """Trusted host configuration for a contract-bearing generated package.
+
+    ``roots`` maps each logical ``root_id`` a subject provider declares to an
+    absolute host path; ``effect_workspace_root`` is the trusted root that
+    effect canonicalization normalizes ``ew1`` paths under. Both are host
+    configuration: no workflow input, model output, or DSL expression can
+    supply, manufacture, or replace them (execution plan §3.5).
+
+    The config is validated against the generated contract before a run
+    starts. :meth:`from_pairs` exists because duplicate root ids cannot be
+    represented in a mapping; the constructor rejects relative paths and empty
+    ids.
+    """
+
+    roots: Mapping[str, Path]
+    effect_workspace_root: Path | None = None
+
+    def __post_init__(self) -> None:
+        for root_id, root in self.roots.items():
+            # Host configuration is supplied by the caller; the shape checks
+            # fail closed even though the annotation says `str`.
+            if not isinstance(root_id, str) or not root_id:  # type: ignore[reportUnnecessaryIsInstance]
+                msg = "contract host root ids must be non-empty strings"
+                raise WorkflowValidationError(msg)
+            if not Path(root).is_absolute():
+                msg = (
+                    f"contract host root '{root_id}' must be an absolute path, "
+                    f"got {os.fspath(root)!r}"
+                )
+                raise WorkflowValidationError(msg)
+        if (
+            self.effect_workspace_root is not None
+            and not Path(self.effect_workspace_root).is_absolute()
+        ):
+            msg = (
+                "effect workspace root must be an absolute path, "
+                f"got {os.fspath(self.effect_workspace_root)!r}"
+            )
+            raise WorkflowValidationError(msg)
+        # Freeze the mapping after validation: a later mutation must not be
+        # able to redirect a root that was already checked against the
+        # artifact's declarations.
+        object.__setattr__(self, "roots", MappingProxyType(dict(self.roots)))
+
+    @classmethod
+    def from_pairs(
+        cls,
+        pairs: Iterable[tuple[str, str | os.PathLike[str]]],
+        *,
+        effect_workspace_root: str | os.PathLike[str] | None = None,
+    ) -> ContractHostConfig:
+        """Build from ``(root_id, root)`` pairs, rejecting duplicate ids."""
+        roots: dict[str, Path] = {}
+        for root_id, root in pairs:
+            if root_id in roots:
+                msg = f"duplicate contract host root id '{root_id}'"
+                raise WorkflowValidationError(msg)
+            roots[root_id] = Path(root)
+        workspace = Path(effect_workspace_root) if effect_workspace_root is not None else None
+        return cls(roots=roots, effect_workspace_root=workspace)
+
+    def validate_for(self, contract: ContractSpec) -> None:
+        """Reject a contract/config mismatch before any run starts.
+
+        Every declared provider root must be mapped, every mapping must be
+        declared by a provider, and each mapping must resolve to an absolute
+        path. Missing and undeclared mappings are both fail-closed: a provider
+        that names an unconfigured root could never resolve its subject, and
+        an extra mapping means the host is configuring a root this artifact
+        does not declare. A contract that carries effect profiles or a
+        snapshot publication must also receive the trusted effect workspace
+        root, because the mediator normalizes every ``ew1`` path and
+        publication destination under it.
+        """
+        declared: set[str] = set()
+        for provider in contract.subject_providers:
+            declared.add(provider.root_id)
+            resolve_provider_root(provider, self.roots)
+        undeclared = sorted(set(self.roots) - declared)
+        if undeclared:
+            msg = (
+                "contract host configuration declares root id(s) the artifact "
+                "does not: " + ", ".join(undeclared)
+            )
+            raise WorkflowValidationError(msg)
+        needs_effect_root = _contract_requires_effect_root(contract)
+        if needs_effect_root and self.effect_workspace_root is None:
+            msg = (
+                "contract declares effect profiles or snapshot publication; "
+                "trusted effect workspace root is required before a run starts"
+            )
+            raise WorkflowValidationError(msg)
+
+
+def verify_ir_sha256(contract: ContractSpec, workflow_json_text: str) -> str:
+    """Verify an emitted ``workflow.json`` against the contract's canonical digest.
+
+    Strictly parses the resource (duplicate JSON keys rejected), canonicalizes
+    the parsed IR with RFC 8785, hashes the canonical bytes, and requires the
+    result to equal the digest the compiler embedded in the generated manifest.
+    The pretty-printed file bytes are never hashed and the contract is never
+    reconstructed from partial fields. Raises :class:`WorkflowValidationError`
+    when the digest is malformed or the resource disagrees.
+    """
+    claimed = contract.ir_sha256
+    if not is_sha256_digest(claimed):
+        msg = f"contract ir_sha256 must be 'sha256:' plus 64 lowercase hex digits, got {claimed!r}"
+        raise WorkflowValidationError(msg)
+    try:
+        value = parse_json_strict(workflow_json_text)
+    except ValueError as exc:
+        msg = f"workflow.json is not strict JSON: {exc}"
+        raise WorkflowValidationError(msg) from exc
+    try:
+        actual = sha256_tag(to_canonical_bytes(value))
+    except (TypeError, ValueError) as exc:
+        msg = f"workflow.json is not canonicalizable: {exc}"
+        raise WorkflowValidationError(msg) from exc
+    if actual != claimed:
+        msg = (
+            f"workflow.json canonical hash {actual} does not match the contract ir_sha256 {claimed}"
+        )
+        raise WorkflowValidationError(msg)
+    return actual
 
 
 # ---------------------------------------------------------------------------
@@ -348,11 +584,15 @@ class WorkflowRuntime:
         tools: ToolRegistry,
         stage_executor: StageExecutor,
         effect_contract: EffectContract | None = None,
+        contract: ContractSpec | None = None,
+        host_config: ContractHostConfig | None = None,
     ) -> None:
         self._manifest = manifest
         self._tools = tools
         self._stage_executor = stage_executor
         self._effect_contract = effect_contract
+        self._contract = contract
+        self._host_config = host_config
         if effect_contract is not None:
             if not effect_contract.workspace_root.is_absolute():
                 msg = "EffectContract workspace_root must be an absolute path"
@@ -367,6 +607,30 @@ class WorkflowRuntime:
                     f"digits, got {effect_contract.ir_sha256!r}"
                 )
                 raise WorkflowValidationError(msg)
+        # Trusted root resolution is host configuration, validated before any
+        # run starts. A contract with subject providers must receive a config;
+        # any supplied config must match the artifact's declarations exactly
+        # (no missing or undeclared root ids). A config without a contract
+        # cannot be validated, so it fails closed too.
+        if contract is None:
+            if host_config is not None:
+                msg = "contract host configuration requires a contract manifest"
+                raise WorkflowValidationError(msg)
+        else:
+            if not is_sha256_digest(contract.ir_sha256):
+                msg = (
+                    "contract ir_sha256 must be 'sha256:' plus 64 lowercase hex "
+                    f"digits, got {contract.ir_sha256!r}"
+                )
+                raise WorkflowValidationError(msg)
+            if _contract_requires_host_config(contract) and host_config is None:
+                msg = (
+                    "contract declares subject providers or effects; trusted host "
+                    "configuration is required before a run starts"
+                )
+                raise WorkflowValidationError(msg)
+            if host_config is not None:
+                host_config.validate_for(contract)
         tools.require_capabilities(manifest.capabilities)
 
         self._stage_map: dict[str, StageSpec] = {}

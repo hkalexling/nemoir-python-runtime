@@ -84,6 +84,14 @@ def test_duplicate_keys_rejected_on_parse() -> None:
         parse_json_strict('{"a":1,"a":2}')
 
 
+def test_non_finite_constants_rejected_on_parse() -> None:
+    # Python's json accepts these non-I-JSON tokens by default; a strict reader
+    # must refuse them rather than relying on canonicalization to fail later.
+    for text in ("NaN", "Infinity", "-Infinity", '{"a": NaN}', "[1, Infinity]"):
+        with pytest.raises(ValueError, match="invalid JSON constant"):
+            parse_json_strict(text)
+
+
 def test_minimal_ir_fingerprint_matches_vector() -> None:
     d = VECTORS / "ir-fingerprint"
     raw = json.loads((d / "minimal-ir.input.json").read_text(encoding="utf-8"))

@@ -40,6 +40,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 from nemoir_runtime.canonical import hash_record, sha256_tag, to_canonical_bytes
+from nemoir_runtime.errors import WorkflowValidationError
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -193,6 +194,32 @@ def _require_string_list(data: Mapping[str, Any], field: str) -> tuple[str, ...]
             _invalid(f"subject provider '{field}' must contain only strings")
         items.append(item)
     return tuple(items)
+
+
+def resolve_provider_root(
+    provider: SubjectProvider,
+    roots: Mapping[str, str | os.PathLike[str]],
+) -> Path:
+    """Resolve a provider's logical ``root_id`` through trusted host configuration.
+
+    A workflow can only name a logical root; the absolute host path is
+    supplied by the host and is never part of the subject digest (spec §8.1,
+    execution plan §3.5). An undeclared root id or a relative path fails
+    closed with :class:`WorkflowValidationError` before any scan runs, so a
+    workflow value can never manufacture or replace a root mapping.
+    """
+    declared = roots.get(provider.root_id)
+    if declared is None:
+        msg = (
+            f"subject provider '{provider.provider_id}' declares root id "
+            f"'{provider.root_id}' that trusted host configuration does not map"
+        )
+        raise WorkflowValidationError(msg)
+    root = Path(declared)
+    if not root.is_absolute():
+        msg = f"trusted host root '{provider.root_id}' must be an absolute path, got {declared!r}"
+        raise WorkflowValidationError(msg)
+    return root
 
 
 @dataclass(frozen=True)

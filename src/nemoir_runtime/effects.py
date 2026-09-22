@@ -15,7 +15,10 @@ The module owns the exact-effect path and nothing else:
   confirmed one.
 * :class:`EffectContract` is the host configuration that enables descriptor
   binding. W1 uses it as the stand-in for the compiled ``Policy.confirmation``
-  metadata; generated manifests do not carry that field yet (W2 handoff).
+  metadata. W2 P4 now emits that metadata into generated manifests as
+  ``CONTRACT`` (``ContractPolicySpec.confirmation``); P5 wires the generated
+  contract into mediation, and this host-restated object remains the W1
+  compatibility path.
 
 Scope and non-claims (spec §6.3, §8.5): a permit is a one-dispatch equality
 record, not semantic replay resistance; the confirmation UI and the ``ew1``
@@ -58,6 +61,7 @@ if TYPE_CHECKING:
 EFFECT_SCHEMA_ID = "agent-workflow.effect/v1"
 CANONICALIZER_EW1 = "ew1"
 CONFIRMATION_BINDING_EXACT_DESCRIPTOR = "exact_descriptor"
+CONFIRMATION_BINDING_BOOLEAN = "boolean"
 DIAGNOSTIC_EFFECT_DENIED = "NIR-EC015"
 DIAGNOSTIC_NO_EFFECT_PROFILE = "NIR-EC018"
 
@@ -756,19 +760,33 @@ class EffectMediator:
 
 
 @dataclass(frozen=True)
+class ConfirmationSpec:
+    """Compiler-synthesized confirmation binding for an effect-profile policy.
+
+    ``profile_ids`` is the closed set of catalog operations the mediated
+    dispatch for this policy may resolve to (spec §8.5). The compiler
+    synthesizes this from the policy's trigger capability and copies it into
+    the generated manifest (``CONTRACT``); P5 constructs the mediator from
+    that contract rather than from host configuration, so neither the binding
+    nor the operation set is inferred by the host.
+    """
+
+    binding: str
+    profile_ids: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class EffectContract:
     """Host configuration enabling descriptor-bound confirmation (spec §8.5).
 
-    W1 stand-in for the compiled ``Policy.confirmation`` metadata: the frozen
-    lowering synthesizes that field, but generated Python manifests do not
-    carry it yet (W2 handoff item 3). Enabling this contract switches every
+    W1 stand-in for the compiled ``Policy.confirmation`` metadata. W2 P4 now
+    emits that metadata into generated manifests as ``CONTRACT``
+    (``ContractPolicySpec.confirmation``); P5 builds the mediator from the
+    generated contract and trusted host configuration instead of this
+    host-restated object. Enabling this contract directly still switches every
     ``before ... requires user.confirm`` policy whose trigger capability has a
     catalog effect profile to descriptor-bound confirmation; omitting it keeps
-    the released boolean confirmation semantics unchanged. The W2 flip must
-    make this mandatory for contract-bearing manifests: require the compiled
-    ``Policy.confirmation`` binding and verify ``ir_sha256`` against the
-    manifest's artifact hash before descriptor binding is enabled, so the
-    binding cannot remain a host-optional upgrade.
+    the released boolean confirmation semantics unchanged.
     """
 
     ir_sha256: str
@@ -776,7 +794,7 @@ class EffectContract:
     # ``WorkflowRuntime`` generates the run id itself, so a fixed sink cannot
     # be bound here: a caller that wants the run's contract decisions recorded
     # supplies a factory and receives the ledger the run was enforced under.
-    # Threading this through *generated* workflows is still W2 handoff item 3.
+    # P5 threads the generated ``CONTRACT`` through the runtime instead.
     trace_factory: Callable[[str], ContractEventSink | None] | None = None
 
     def mediator_for(
@@ -795,11 +813,13 @@ class EffectContract:
 
 __all__ = [
     "CANONICALIZER_EW1",
+    "CONFIRMATION_BINDING_BOOLEAN",
     "CONFIRMATION_BINDING_EXACT_DESCRIPTOR",
     "DIAGNOSTIC_EFFECT_DENIED",
     "DIAGNOSTIC_NO_EFFECT_PROFILE",
     "EFFECT_SCHEMA_ID",
     "ApprovalPermit",
+    "ConfirmationSpec",
     "EffectContract",
     "EffectDescriptor",
     "EffectMediator",

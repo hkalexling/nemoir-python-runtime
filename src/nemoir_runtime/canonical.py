@@ -189,7 +189,13 @@ def to_canonical_str(value: Any) -> str:
 
 
 def parse_json_strict(text: str) -> Any:
-    """Parse JSON, rejecting duplicate object keys (reader-side strictness)."""
+    """Parse JSON, rejecting duplicate object keys and non-finite constants.
+
+    Python's :mod:`json` accepts ``NaN``/``Infinity``/``-Infinity`` by default,
+    but those tokens are not valid I-JSON and JCS rejects them. A strict reader
+    must refuse them at parse time rather than relying on a later
+    canonicalization failure.
+    """
 
     def reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -200,4 +206,12 @@ def parse_json_strict(text: str) -> Any:
             result[key] = val
         return result
 
-    return json.loads(text, object_pairs_hook=reject_duplicates)
+    def reject_constant(token: str) -> Any:
+        msg = f"invalid JSON constant: {token}"
+        raise ValueError(msg)
+
+    return json.loads(
+        text,
+        object_pairs_hook=reject_duplicates,
+        parse_constant=reject_constant,
+    )

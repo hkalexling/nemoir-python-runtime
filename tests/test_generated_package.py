@@ -1577,3 +1577,46 @@ def test_generated_package_run_produces_audit_trace(tmp_path: Path) -> None:
     )
     asyncio.run(agent2.run(coding_agent.AgentInput(task="t", cwd=tmp_path)))
     assert verify_archive(second_path).ok
+
+
+# ---------------------------------------------------------------------------
+# W2 P4: contract threading in generated manifests
+#
+# The pure runtime contract coverage (hash verification, host configuration,
+# manifest types) lives in `tests/test_contract_manifest.py`, which does not
+# require the `nemo` binary. Only the compiler-generated-package check stays
+# here, under this module's binary-gated skip.
+# ---------------------------------------------------------------------------
+
+
+def test_generated_package_embeds_the_canonical_ir_sha256(tmp_path: Path) -> None:
+    """The generated contract binds the canonical IR digest of workflow.json.
+
+    The digest is recomputed by parsing the emitted resource and applying RFC
+    8785; hashing the pretty-printed bytes or trusting a partial reconstruction
+    would fail this test.
+    """
+    from nemoir_runtime import verify_ir_sha256  # noqa: PLC0415
+    from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes  # noqa: PLC0415
+
+    out_dir = tmp_path / "gen"
+    out_dir.mkdir()
+    _generate_package(out_dir)
+    coding_agent = _import_generated_package(out_dir)
+
+    workflow_text = (out_dir / "coding_agent" / "workflow.json").read_text(encoding="utf-8")
+    canonical = sha256_tag(to_canonical_bytes(json.loads(workflow_text)))
+    contract = coding_agent.CONTRACT
+
+    assert contract.ir_sha256 == canonical
+    assert canonical == coding_agent._manifest.IR_SHA256  # noqa: SLF001
+    # The pretty resource bytes are deliberately not the hashed input.
+    assert canonical != sha256_tag(workflow_text.encode("utf-8"))
+    assert verify_ir_sha256(contract, workflow_text) == canonical
+
+    # Legacy artifacts carry an empty contract and no contract enforcement.
+    assert contract.required_features == ()
+    assert contract.subject_providers == ()
+    assert contract.effect_profiles == ()
+    assert contract.stages == ()
+    assert contract.confirmations == ()
