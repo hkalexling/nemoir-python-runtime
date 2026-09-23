@@ -12,10 +12,18 @@ import uuid
 # `Iterable`/`Mapping` are imported at runtime, not only for type checking:
 # public dataclasses such as ``ContractHostConfig`` and ``StageExecutionSpec``
 # use them in annotations, so ``typing.get_type_hints`` must be able to
-# resolve them for downstream hosts.
-from collections.abc import Iterable, Mapping  # noqa: TC003
+# resolve them for downstream hosts. ``Callable`` backs the public
+# ``ContractTraceFactory`` alias, which the generated agent imports.
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import (
+    Path,
+    PosixPath,
+    PurePath,
+    PurePosixPath,
+    PureWindowsPath,
+    WindowsPath,
+)
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_origin
 
@@ -24,16 +32,27 @@ from nemoir_runtime.capabilities import (
     CAPABILITY_CATALOG,
     CapabilityParamType,
     EffectProfile,
-    has_effect_profile,
+    effect_profiles_for_capability,
+    get_effect_profile,
 )
-from nemoir_runtime.contract_trace import is_sha256_digest
+from nemoir_runtime.contract_trace import (
+    ContractEventSink,
+    is_sha256_digest,
+    require_trace_identity,
+)
 
 # Imported at runtime, not only for type checking: ``ContractPolicySpec``
 # exposes ``confirmation: ConfirmationSpec`` as public API, so
-# ``typing.get_type_hints`` must be able to resolve it. ``effects`` does not
+# ``typing.get_type_hints`` must be able to resolve it, and ``ContractEnforcement``
+# builds the generated artifact's mediator directly. ``effects`` does not
 # import this module, so there is no cycle.
-from nemoir_runtime.effects import ConfirmationSpec  # noqa: TC001
+from nemoir_runtime.effects import (
+    CONFIRMATION_BINDING_EXACT_DESCRIPTOR,
+    ConfirmationSpec,
+    EffectMediator,
+)
 from nemoir_runtime.errors import (
+    ContractDeniedError,
     DataUnavailableError,
     MaxStepsExceededError,
     MissingCapabilityError,
@@ -44,8 +63,22 @@ from nemoir_runtime.errors import (
     WorkflowValidationError,
 )
 from nemoir_runtime.events import WorkflowEvent, WorkflowEventEmitter, WorkflowEventSink
-from nemoir_runtime.subjects import SubjectProvider, resolve_provider_root
-from nemoir_runtime.tools import Tool, ToolContext, ToolRegistry
+from nemoir_runtime.snapshots import (
+    COMMIT_BINDING_SNAPSHOT_HANDLE,
+    CommitAdmission,
+    SnapshotHandle,
+    SnapshotStore,
+    VerifierEvidence,
+    VerifierSession,
+)
+from nemoir_runtime.subjects import (
+    CANONICALIZER_NM1,
+    SUBJECT_SCHEMA_ID,
+    SubjectProvider,
+    resolve_provider_root,
+    validate_provider,
+)
+from nemoir_runtime.tools import AdmittedSubject, Tool, ToolContext, ToolRegistry
 from nemoir_runtime.trace import (
     NoOpTraceRecorder,
     TraceRecorder,
@@ -53,15 +86,19 @@ from nemoir_runtime.trace import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncIterator, Awaitable
 
     from nemoir_runtime.effects import (
         ApprovalPermit,
         EffectContract,
-        EffectMediator,
         PreparedEffect,
     )
 
+# The runtime asks the host for a run-scoped contract trace sink through this
+# factory. The runtime supplies the run id, so a sink can bind every record it
+# receives to the run it observed; the generated agent threads a host-provided
+# factory into every ``WorkflowRuntime`` it constructs.
+ContractTraceFactory = Callable[[str], ContractEventSink | None]
 # ---------------------------------------------------------------------------
 # Manifest dataclasses (mirror Rust IR shape)
 # ---------------------------------------------------------------------------
@@ -247,6 +284,20 @@ class ContractSpec:
     confirmations: tuple[ContractPolicySpec, ...] = ()
 
 
+CONTRACT_FEATURE_FRESHNESS = "obligation_freshness/v1"
+CONTRACT_FEATURE_VERSION_BOUND = "version_bound_subjects/v1"
+# The features this runtime enforces. ``required_features`` is the enforcement
+# gate, so an unrecognized name must deny rather than run with less enforcement
+# than the artifact declares.
+RUNTIME_SUPPORTED_FEATURES = frozenset({CONTRACT_FEATURE_FRESHNESS, CONTRACT_FEATURE_VERSION_BOUND})
+# The provider kinds the Python target's ``nm1`` canonicalizer implements. The
+# compiler's ``python_target_support()`` lists exactly ``source_tree``; the
+# runtime re-checks a hand-built artifact's providers at construction because
+# capture-time validation only runs when a verifier reaches its provider, and
+# a run that exits before its verifier would never validate the shape.
+RUNTIME_SUPPORTED_PROVIDER_KINDS = frozenset({"source_tree"})
+
+
 def _contract_requires_effect_root(contract: ContractSpec) -> bool:
     """Whether the contract's effects need the trusted effect workspace root.
 
@@ -254,8 +305,10 @@ def _contract_requires_effect_root(contract: ContractSpec) -> bool:
     under that root, so a provider-less artifact whose confirmation policies
     synthesize effect profiles still needs it.
     """
-    return bool(contract.effect_profiles) or any(
-        stage.publish is not None for stage in contract.stages
+    return (
+        bool(contract.effect_profiles)
+        or bool(contract.confirmations)
+        or any(stage.publish is not None for stage in contract.stages)
     )
 
 
@@ -398,6 +451,1224 @@ def verify_ir_sha256(contract: ContractSpec, workflow_json_text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Run-scoped contract enforcement
+# ---------------------------------------------------------------------------
+
+
+RUNTIME_CLASS_NONE = "none"
+RUNTIME_CLASS_DIRTY = "dirty"
+RUNTIME_CLASS_VERIFIED = "verified"
+
+# Classes and stage roles the generated runtime can enforce. A generated
+# artifact is validated statically, but a hand-built contract can reach the
+# runtime directly, so every role is checked before a run starts instead of
+# being trusted.
+
+
+def _commit_edge(predecessor: str | None, commit_stage: str) -> str:
+    """Render the failing predecessor -> commit edge for a denial (W1 handoff 10)."""
+    return f"{predecessor or '<entry>'} -> {commit_stage}"
+
+
+@dataclass
+class _ClassState:
+    """Run-scoped mirror of one class's declared freshness boundary.
+
+    The runtime state machine is the executable twin of the P1 lattice: a
+    successful stage declaring ``invalidates`` moves the class to ``dirty`` and
+    drops its current evidence, and a completed verifier moves it to
+    ``verified`` with the evidence it produced. Admission requires
+    ``verified``; a stale or never-verified class is denied before the commit
+    body runs.
+    """
+
+    state: str = RUNTIME_CLASS_NONE
+    evidence: VerifierEvidence | None = None
+    verifier_id: str | None = None
+
+
+@dataclass
+class _ActiveVerification:
+    """One verifier entry the boundary has not yet completed.
+
+    ``complete_verifier`` requires and consumes the matching entry, so a
+    caller cannot mark a class verified without entering a verifier for the
+    contract's declared (class, verifier) pair, and cannot complete the same
+    entry twice. ``session`` is the exact object ``enter_verifier`` returned
+    (``None`` for a freshness-only artifact), so a version-bound completion
+    proves session ownership by identity rather than by trusting the
+    caller-supplied class or verifier ids.
+    """
+
+    class_id: str
+    verifier_id: str
+    declared_outputs: tuple[str, ...]
+    session: VerifierSession | None
+
+
+@dataclass(frozen=True)
+class _PreparedAdmission:
+    """One validated, not-yet-committed admission (spec §8.3.1 step 2).
+
+    Internal to :meth:`ContractEnforcement.admit_batch`: it is created and
+    consumed inside one synchronous call, so it is never a transferable or
+    replayable public token. ``slot`` carries the runtime-only handle the
+    commit body reads; ``store_admission`` is the store's resolved admission
+    whose decision is recorded at commit time.
+    """
+
+    class_id: str
+    binding: str | None
+    slot: AdmittedSubject
+    store_admission: CommitAdmission | None = field(default=None, repr=False)
+
+
+class ContractEnforcement:
+    """One run's generated-contract enforcement objects (spec §§8.2-8.3.1).
+
+    Built per run from the generated :class:`ContractSpec` and trusted
+    :class:`ContractHostConfig` only. Nothing here is host-restated: providers,
+    effect profiles, confirmation bindings, class roles, and the canonical IR
+    hash all come from the artifact, and the workflow can neither manufacture
+    nor replace a root mapping, snapshot handle, or evidence object
+    (execution plan §3.5).
+
+    ``WorkflowRuntime`` builds one per run and discards it when the run
+    terminates. It is public because it is the admission boundary the runtime
+    enforces at: tests (and the P9 live-state binding) drive the same
+    ``enter_verifier``/``complete_verifier``/``admit`` path the generated
+    commit uses, rather than restating the contract by hand. Construction
+    re-validates the artifact's feature set, stage roles, providers, and
+    confirmation bindings and validates the trusted host configuration itself,
+    so the public boundary fails closed even when a host bypasses
+    ``WorkflowRuntime``.
+    """
+
+    def __init__(
+        self,
+        *,
+        contract: ContractSpec,
+        host_config: ContractHostConfig | None,
+        run_id: str,
+        trace: ContractEventSink | None,
+    ) -> None:
+        # The admission boundary does not trust its caller: an artifact whose
+        # features or stage roles the generated runtime would refuse must not
+        # be constructible directly either (execution plan §3.5). The
+        # class/provider and confirmation/profile checks are manifest-free, so
+        # they run here too; only the policy-to-manifest binding check needs
+        # the full ``WorkflowRuntime`` validation.
+        _validate_contract_features(contract)
+        _validate_contract_stage_roles(contract)
+        _validate_contract_classes_and_confirmations(contract)
+        # Provider kind and full ``nm1`` shape are validated here, not only at
+        # snapshot capture: a hand-built artifact whose run exits before its
+        # verifier would otherwise never reach the capture-time check.
+        _validate_contract_providers(contract)
+        # The digest is the artifact's identity on every terminal record and
+        # every store/mediator decision. A malformed value must not construct
+        # an enforcement object even when a freshness-only contract builds no
+        # store or mediator to validate it (mirrors ``WorkflowRuntime``).
+        if not is_sha256_digest(contract.ir_sha256):
+            msg = (
+                "contract ir_sha256 must be 'sha256:' plus 64 lowercase hex "
+                f"digits, got {contract.ir_sha256!r}"
+            )
+            raise WorkflowValidationError(msg)
+        # The trace sink is run-scoped: a foreign ledger would attribute this
+        # run's decisions to another run or contract IR while the ledger's own
+        # integrity check still passed. The store and mediator check this too,
+        # but a freshness-only contract builds neither, so the boundary checks
+        # it directly before any decision can be recorded.
+        require_trace_identity(trace, run_id=run_id, ir_sha256=contract.ir_sha256)
+        # Trusted root resolution is host configuration, validated before any
+        # run starts: every declared provider root must be mapped and any
+        # required effect workspace root must be present.
+        if _contract_requires_host_config(contract) and host_config is None:
+            msg = (
+                "contract declares subject providers or effects; trusted host "
+                "configuration is required before a run starts"
+            )
+            raise WorkflowValidationError(msg)
+        if host_config is not None:
+            host_config.validate_for(contract)
+        self.contract = contract
+        self.run_id = run_id
+        self._host_config = host_config
+        self._version_bound = CONTRACT_FEATURE_VERSION_BOUND in contract.required_features
+        self._providers: dict[str, SubjectProvider] = {
+            provider.provider_id: provider for provider in contract.subject_providers
+        }
+        self._stages: dict[str, ContractStageSpec] = {
+            stage.stage_id: stage for stage in contract.stages
+        }
+        self._classes = _contract_classes(contract)
+        self._states: dict[str, _ClassState] = {
+            class_id: _ClassState() for class_id in self._classes
+        }
+        # Runtime-owned record of the slots this run actually admitted. Only
+        # the immutable ``subject_version`` string is kept here: the terminal
+        # ``CommitResult`` is built from this map, and the handler-visible
+        # ``AdmittedSubject`` copies on the stage's ``ToolContext`` share no
+        # object with it.
+        self._admissions: dict[str, str | None] = {}
+        # Verifier entries that have not completed yet, keyed by class. A
+        # completion must match and consume its entry, so the public boundary
+        # cannot fabricate a verified class without entering the contract's
+        # declared verifier (execution plan §3.5).
+        self._active_verifications: dict[str, _ActiveVerification] = {}
+        # One-shot lifetime guard: a closed enforcement refuses further
+        # admission, so a run-scoped object can never be replayed after its
+        # run ended.
+        self._closed = False
+        self._trace = trace
+        # The mediator is built before the store so a failed construction can
+        # never leak the store's scratch directory: the store allocates it in
+        # ``SnapshotStore.__init__`` and only a successful constructor is
+        # followed by any other step that can raise.
+        self._effect_mediator = self._build_effect_mediator(trace)
+        self._store = (
+            SnapshotStore(run_id=run_id, ir_sha256=contract.ir_sha256, trace=trace)
+            if self._version_bound
+            else None
+        )
+
+    @property
+    def store(self) -> SnapshotStore | None:
+        """The run's snapshot store, or ``None`` for a freshness-only artifact."""
+        return self._store
+
+    @property
+    def effect_mediator(self) -> EffectMediator | None:
+        return self._effect_mediator
+
+    def stage(self, stage_id: str) -> ContractStageSpec | None:
+        return self._stages.get(stage_id)
+
+    def close(self) -> None:
+        self._closed = True
+        for active in self._active_verifications.values():
+            if active.session is not None:
+                active.session.close()
+        self._active_verifications.clear()
+        if self._store is not None:
+            self._store.close()
+
+    def _require_open(self) -> None:
+        if self._closed:
+            msg = (
+                "ContractEnforcement is closed; a run-scoped admission cannot be "
+                "replayed after the run ended"
+            )
+            raise WorkflowValidationError(msg)
+
+    # -- freshness state ------------------------------------------------
+
+    def invalidate(self, class_ids: Iterable[str]) -> None:
+        """Apply a successful stage's declared invalidation boundary.
+
+        The stored snapshot is untouched; only the "current evidence" pointer
+        is dropped, so a subsequent commit finds no accepted evidence and
+        denies. A later verifier run records fresh evidence for the new
+        subject version, which is what makes re-verification restore the
+        class. An unknown class id is refused rather than ignored: the public
+        boundary must not accept an invalidation the contract never declared,
+        because silently dropping it would report a successful stage that
+        changed less than it named (the generated path only ever passes
+        declared ids). An invalidation also cancels any active verifier entry
+        for the class: the snapshot that entry is inspecting is stale, so its
+        completion must not move the class from ``dirty`` back to
+        ``verified``. Like every other run-scoped operation it refuses after
+        ``close``.
+        """
+        self._require_open()
+        for class_id in class_ids:
+            state = self._states.get(class_id)
+            if state is None:
+                msg = (
+                    f"invalidation names unknown class '{class_id}'; the contract "
+                    "declares no such subject class"
+                )
+                raise WorkflowValidationError(msg)
+            state.state = RUNTIME_CLASS_DIRTY
+            state.evidence = None
+            self._cancel_active_verification(class_id)
+            if self._store is not None:
+                self._store.invalidate_evidence(class_id)
+
+    def _cancel_active_verification(self, class_id: str) -> None:
+        """Discard an unfinished verifier entry and close its sandbox.
+
+        Called by :meth:`invalidate` (the entry's snapshot is now stale) and
+        by :meth:`close` (the run is over). Closing the session releases the
+        verifier materialization; the run loop's own ``finally`` close is a
+        no-op after this.
+        """
+        active = self._active_verifications.pop(class_id, None)
+        if active is not None and active.session is not None:
+            active.session.close()
+
+    # -- verifier sessions ----------------------------------------------
+
+    def enter_verifier(
+        self,
+        class_id: str,
+        *,
+        verifier_id: str,
+        declared_outputs: Iterable[str],
+    ) -> VerifierSession | None:
+        """Create the immutable snapshot and verifier sandbox at verifier entry.
+
+        A freshness-only artifact has no subject provider, so it returns
+        ``None``; the class is still tracked and its verifier completion still
+        marks it ``verified``. A provider linkage failure, an unresolvable
+        root, and a materialization failure all deny verification before any
+        verifier code runs (``NIR-EC009``/``NIR-EC013``). An empty declared-
+        output set is rejected here, before the store branch, so the public
+        boundary cannot mark a class verified with no evidence at all
+        (spec §2: a verifier must materialize at least one output). The
+        (class, verifier) pair must be the contract's declared pairing, the
+        entry is recorded for :meth:`complete_verifier`, and a class cannot
+        have two concurrent entries.
+        """
+        declared = tuple(declared_outputs)
+        if not declared:
+            msg = f"verifier '{verifier_id}' must declare at least one output (spec §2)"
+            raise ValueError(msg)
+        self._require_open()
+        self._require_declared_verifier(class_id, verifier_id)
+        if class_id in self._active_verifications:
+            msg = (
+                f"class '{class_id}' already has an active verifier entry; a verifier "
+                "must complete before another entry for the same class"
+            )
+            raise WorkflowValidationError(msg)
+        if self._store is None:
+            session = None
+        else:
+            provider = self._providers.get(class_id)
+            if provider is None:
+                msg = (
+                    f"class '{class_id}' has no subject provider in the generated contract; "
+                    "verifier entry cannot create a snapshot"
+                )
+                diagnostic = "NIR-EC009"
+                raise ContractDeniedError(diagnostic, msg, class_id=class_id)
+            if self._host_config is None:  # pragma: no cover - validated in __init__
+                msg = "contract verifier entry requires trusted host configuration"
+                raise WorkflowValidationError(msg)
+            root = resolve_provider_root(provider, self._host_config.roots)
+            session = self._store.enter_verifier(
+                class_id,
+                provider,
+                root,
+                verifier_id=verifier_id,
+                declared_outputs=declared,
+            )
+        self._active_verifications[class_id] = _ActiveVerification(
+            class_id=class_id,
+            verifier_id=verifier_id,
+            declared_outputs=declared,
+            session=session,
+        )
+        return session
+
+    def complete_verifier(
+        self,
+        class_id: str,
+        *,
+        verifier_id: str,
+        session: VerifierSession | None,
+        outputs: Mapping[str, Any],
+        declared_outputs: Iterable[str],
+    ) -> None:
+        """Record evidence and mark the class verified after a verifier run.
+
+        The store creates evidence only when every declared output is present
+        (spec §8.2); a missing output raises before any state change, so a
+        partially materialized verifier never discharges its obligation. A
+        freshness-only artifact has no store session, so the same declared-
+        output rule is enforced here: optional verifier outputs are still
+        declared outputs, and a verifier that omits one has not completed. An
+        empty declared-output set is rejected outright, matching
+        :meth:`enter_verifier` and the store, so no direct caller can complete
+        a verifier that declared nothing to materialize. The session argument
+        must match the artifact: a version-bound run completes through the
+        exact session its entry created (a missing or foreign session would
+        mark the class verified with no evidence or with another run's
+        snapshot), and a freshness-only run has no store, so a supplied
+        session is refused instead of being trusted. Completion requires and
+        consumes the active entry recorded by :meth:`enter_verifier` for the
+        contract's declared (class, verifier) pair, so a verified class can
+        never be fabricated without entering its verifier.
+        """
+        self._require_open()
+        declared = tuple(declared_outputs)
+        if not declared:
+            msg = f"verifier '{verifier_id}' must declare at least one output (spec §2)"
+            raise ValueError(msg)
+        active = self._active_verifications.get(class_id)
+        if active is None:
+            msg = (
+                f"no active verifier entry for class '{class_id}'; "
+                "complete_verifier requires a preceding enter_verifier"
+            )
+            raise WorkflowValidationError(msg)
+        if active.verifier_id != verifier_id:
+            msg = (
+                f"verifier '{verifier_id}' does not match the active entry for class "
+                f"'{class_id}' ('{active.verifier_id}')"
+            )
+            raise WorkflowValidationError(msg)
+        if active.declared_outputs != declared:
+            msg = (
+                f"declared outputs for verifier '{verifier_id}' do not match the "
+                f"active entry for class '{class_id}'"
+            )
+            raise WorkflowValidationError(msg)
+
+        # The call now names this entry's verifier and declared outputs: the
+        # verifier run is over, so any failure below releases the entry (and
+        # its sandbox). Otherwise a direct caller whose completion failed —
+        # for example a missing declared output — could never enter a fresh
+        # verifier for the class (``enter_verifier`` refuses a concurrent
+        # entry). The run loop's own session close stays a no-op afterwards.
+        def _materialize() -> VerifierEvidence | None:
+            """Materialize the completion once the entry has matched."""
+            if self._store is None:
+                if session is not None:
+                    msg = (
+                        f"verifier '{verifier_id}' supplied a snapshot session, but this "
+                        "artifact has no subject store (freshness-only)"
+                    )
+                    raise WorkflowValidationError(msg)
+                missing = [name for name in declared if name not in outputs]
+                if missing:
+                    msg = (
+                        f"verifier '{verifier_id}' did not materialize declared output(s): "
+                        f"{', '.join(missing)}"
+                    )
+                    raise StageOutputValidationError(msg)
+                return None
+            if session is None:
+                msg = (
+                    f"verifier '{verifier_id}' completed without a snapshot session; "
+                    "a version-bound class cannot be marked verified without evidence"
+                )
+                raise WorkflowValidationError(msg)
+            if session is not active.session:
+                msg = f"session does not belong to the active verifier entry for class '{class_id}'"
+                raise WorkflowValidationError(msg)
+            return session.complete(outputs)
+
+        try:
+            evidence = _materialize()
+        except BaseException:
+            self._cancel_active_verification(class_id)
+            raise
+        # The entry is consumed only after the call matched it and the store
+        # recorded evidence, so a fabricated or replayed completion cannot
+        # mark a class verified and one entry can complete at most once.
+        del self._active_verifications[class_id]
+        state = self._states[class_id]
+        state.state = RUNTIME_CLASS_VERIFIED
+        state.evidence = evidence
+        state.verifier_id = verifier_id
+
+    def _require_declared_verifier(self, class_id: str, verifier_id: str) -> None:
+        """Require the contract's declared (class, verifier) pairing."""
+        stage_spec = self._stages.get(verifier_id)
+        if stage_spec is None or stage_spec.verifier_for != class_id:
+            msg = f"stage '{verifier_id}' is not the declared verifier for class '{class_id}'"
+            raise WorkflowValidationError(msg)
+
+    # -- commit admission ------------------------------------------------
+
+    def admit_batch(
+        self,
+        *,
+        commit_stage: str,
+        predecessor: str | None,
+        binding: str | None,
+    ) -> dict[str, AdmittedSubject]:
+        """Atomically admit every class a protected commit requires.
+
+        The class set comes from the stage's own ``commit_requires``, so a
+        caller cannot admit a subset, reorder classes, or fabricate one. Every
+        class is resolved and validated against current evidence first; only
+        then are all admitted slots written and all admitted decisions
+        recorded. A denial anywhere in the batch leaves no admitted slot and
+        no admitted trace decision (spec §8.3.1 step 2). The operation is
+        synchronous and one-shot: there is no intermediate token a caller
+        could replay after an invalidation, close, or in another run.
+        """
+        self._require_open()
+        stage_spec = self._require_commit_stage(commit_stage)
+        if not stage_spec.commit_requires:
+            msg = f"stage '{commit_stage}' is not a protected commit"
+            raise WorkflowValidationError(msg)
+        prepared = {
+            class_id: self._prepare_admission(
+                class_id,
+                commit_stage=commit_stage,
+                predecessor=predecessor,
+                binding=binding,
+            )
+            for class_id in stage_spec.commit_requires
+        }
+        return self._commit_prepared(prepared)
+
+    def admit(
+        self,
+        class_id: str,
+        *,
+        commit_stage: str,
+        predecessor: str | None,
+        binding: str | None,
+        candidate: object | None = None,
+    ) -> AdmittedSubject:
+        """Resolve the evidence-named handle and admit one protected commit.
+
+        Single-class convenience over :meth:`admit_batch` for the direct
+        boundary and the substitution control; the generated runtime always
+        calls :meth:`admit_batch` with the stage's complete class set. The
+        generated commit path passes no ``candidate``: the handle always comes
+        from current accepted evidence, so no workflow, model, or DSL value can
+        reach admission (execution-plan P5 stop condition). ``candidate`` is
+        the runtime's own presentation point — the substitution denial is
+        proven by presenting a different snapshot handle, and the P9 live-state
+        binding presents a live-derived candidate through the same comparison.
+        """
+        self._require_open()
+        stage_spec = self._require_commit_stage(commit_stage)
+        if class_id not in stage_spec.commit_requires:
+            msg = (
+                f"commit stage '{commit_stage}' does not declare 'commit_requires' "
+                f"for class '{class_id}'"
+            )
+            raise WorkflowValidationError(msg)
+        if stage_spec.commit_requires != (class_id,):
+            msg = (
+                f"commit stage '{commit_stage}' requires classes "
+                f"{list(stage_spec.commit_requires)}; single-class admit() may only "
+                "be used on a single-class commit, and never for a partial batch"
+            )
+            raise WorkflowValidationError(msg)
+        if candidate is None:
+            return self.admit_batch(
+                commit_stage=commit_stage,
+                predecessor=predecessor,
+                binding=binding,
+            )[class_id]
+        prepared = self._prepare_admission(
+            class_id,
+            commit_stage=commit_stage,
+            predecessor=predecessor,
+            binding=binding,
+            candidate=candidate,
+        )
+        return self._commit_prepared({class_id: prepared})[class_id]
+
+    def _require_commit_stage(self, commit_stage: str) -> ContractStageSpec:
+        stage_spec = self._stages.get(commit_stage)
+        if stage_spec is None:
+            msg = f"commit stage '{commit_stage}' is not in the generated contract"
+            raise WorkflowValidationError(msg)
+        return stage_spec
+
+    def _prepare_admission(
+        self,
+        class_id: str,
+        *,
+        commit_stage: str,
+        predecessor: str | None,
+        binding: str | None,
+        candidate: object | None = None,
+    ) -> _PreparedAdmission:
+        """Validate and resolve one class without committing the admission.
+
+        The stage's own ``commit_binding`` is authoritative: ``binding`` must
+        present exactly that value, and a mismatch, a stage that does not
+        declare the class, or an unknown stage is refused rather than trusted,
+        so direct construction cannot admit under a fabricated binding. A
+        stale class is denied before the store is consulted; an unknown or
+        mismatched handle is denied by the store and enriched here with the
+        class, provider, expected subject version, failing edge, and binding
+        (spec §8.4). Denials are traced as they happen; no admitted decision is
+        emitted until the batch commits.
+        """
+        self._require_open()
+        stage_spec = self._require_commit_stage(commit_stage)
+        if class_id not in stage_spec.commit_requires:
+            msg = (
+                f"commit stage '{commit_stage}' does not declare 'commit_requires' "
+                f"for class '{class_id}'"
+            )
+            raise WorkflowValidationError(msg)
+        effective_binding = stage_spec.commit_binding
+        if binding != effective_binding:
+            msg = (
+                f"commit stage '{commit_stage}' declares binding "
+                f"{effective_binding!r}, but the caller presented {binding!r}; the "
+                "artifact's binding is authoritative at the admission boundary"
+            )
+            raise WorkflowValidationError(msg)
+        state = self._states.get(class_id)
+        edge = _commit_edge(predecessor, commit_stage)
+        provider_id = class_id if class_id in self._providers else None
+        if state is None or state.state != RUNTIME_CLASS_VERIFIED:
+            stale = state is not None and state.state == RUNTIME_CLASS_DIRTY
+            detail = (
+                "was invalidated after its last verification"
+                if stale
+                else "has never been verified on this path"
+            )
+            msg = (
+                f"commit '{commit_stage}' for class '{class_id}': the class {detail}; "
+                "no current verifier evidence is accepted"
+            )
+            diagnostic = "NIR-EC014"
+            self._record_commit_decision(
+                class_id=class_id,
+                binding=effective_binding,
+                outcome="denied",
+                diagnostic=diagnostic,
+            )
+            raise ContractDeniedError(
+                diagnostic,
+                msg,
+                class_id=class_id,
+                binding=effective_binding,
+                provider_id=provider_id,
+                commit_edge=edge,
+                observed=state.state if state is not None else RUNTIME_CLASS_NONE,
+            )
+        if self._store is None:
+            return _PreparedAdmission(
+                class_id=class_id,
+                binding=effective_binding,
+                slot=AdmittedSubject(class_id=class_id, subject_version=None),
+            )
+        evidence = state.evidence
+        if evidence is None:  # pragma: no cover - verified implies evidence
+            diagnostic = "NIR-EC014"
+            self._record_commit_decision(
+                class_id=class_id,
+                binding=effective_binding,
+                outcome="denied",
+                diagnostic=diagnostic,
+            )
+            raise ContractDeniedError(
+                diagnostic,
+                f"commit '{commit_stage}' for class '{class_id}' has no bound evidence",
+                class_id=class_id,
+                binding=effective_binding,
+                provider_id=provider_id,
+                commit_edge=edge,
+            )
+        handle = candidate if candidate is not None else evidence.snapshot_handle
+        try:
+            admission = self._store.resolve_commit(class_id, handle)
+        except ContractDeniedError as exc:
+            raise exc.with_commit_context(
+                class_id=class_id,
+                provider_id=provider_id,
+                expected_subject_version=evidence.subject_version,
+                commit_edge=edge,
+                binding=effective_binding,
+            ) from None
+        return _PreparedAdmission(
+            class_id=class_id,
+            binding=effective_binding,
+            slot=AdmittedSubject(
+                class_id=class_id,
+                subject_version=admission.subject_version,
+                snapshot_handle=admission.snapshot_handle,
+            ),
+            store_admission=admission,
+        )
+
+    def _commit_prepared(
+        self, prepared: Mapping[str, _PreparedAdmission]
+    ) -> dict[str, AdmittedSubject]:
+        """Commit a fully resolved batch and emit one admitted decision each.
+
+        Called only after every class in ``prepared`` resolved without denial
+        (and only from within :meth:`admit_batch`/``admit``). Every decision is
+        recorded before any admission state is written, so a failure while
+        recording (a trace sink or store error) leaves no class in the
+        runtime's admitted record and no admitted slot: a terminal
+        ``admitted`` result can never report a partially recorded batch
+        (spec §8.3.1 step 2). An append-only sink may already hold the
+        decisions recorded before the failure; that prefix is not runtime
+        admission state and cannot be rolled back.
+        """
+        self._require_open()
+        # Record every class's decision first. If recording class k raises,
+        # ``_admissions`` and the returned slots stay untouched, so
+        # ``result("admitted")`` reports no class even though classes
+        # 1..k-1 may already appear in the ledger.
+        for class_id, item in prepared.items():
+            if item.store_admission is not None:
+                store = self._store
+                if store is None:  # pragma: no cover - store admission implies store
+                    msg = (
+                        f"prepared admission for class '{class_id}' has a store "
+                        "admission but the run has no snapshot store"
+                    )
+                    raise WorkflowValidationError(msg)
+                store.record_admitted(class_id, item.store_admission)
+            else:
+                # A freshness-only commit has no store to record its decision,
+                # so the runtime records the admitted decision itself (spec
+                # §8.2 requirement 7).
+                self._record_commit_decision(
+                    class_id=class_id,
+                    binding=item.binding,
+                    outcome="admitted",
+                )
+        # Only now, with every decision recorded, write the runtime-owned
+        # admission state the terminal result and the commit body derive from.
+        slots: dict[str, AdmittedSubject] = {}
+        for class_id, item in prepared.items():
+            self._admissions[class_id] = item.slot.subject_version
+            slots[class_id] = item.slot
+        return slots
+
+    def result(
+        self,
+        *,
+        status: Literal["admitted", "exited", "denied", "error"],
+        diagnostic: str | None = None,
+    ) -> CommitResult:
+        """Build the terminal ``agent-workflow.commit-result/v1`` record.
+
+        A plain ``@exit`` returns ``exited`` with an empty classes map; a
+        logical commit returns ``admitted`` with the admitted class's subject
+        version and verifying stage; a denied commit returns ``denied`` with
+        the identifier that caused it (spec §8.3.1 step 7).
+
+        ``classes`` is projected from :attr:`_admissions`, the runtime's own
+        record of what it admitted — immutable subject-version strings that no
+        workflow value and no commit-stage handler can reach — so the terminal
+        record cannot be forged. The mapping on the stage's ``ToolContext`` is
+        a frozen mapping of fresh copies exposed for the commit body only.
+        """
+        classes: dict[str, ClassCommitOutcome] = {}
+        if status == "admitted":
+            for class_id, subject_version in self._admissions.items():
+                state = self._states.get(class_id)
+                classes[class_id] = ClassCommitOutcome(
+                    subject_version=subject_version,
+                    verifier=state.verifier_id if state is not None else None,
+                )
+        return CommitResult(
+            status=status,
+            run_id=self.run_id,
+            ir_sha256=self.contract.ir_sha256,
+            classes=MappingProxyType(classes),
+            diagnostic=diagnostic,
+        )
+
+    def _record_commit_decision(
+        self,
+        *,
+        class_id: str,
+        binding: str | None,
+        outcome: str,
+        diagnostic: str | None = None,
+        expected_subject_version: str | None = None,
+        observed_subject_version: str | None = None,
+    ) -> None:
+        """Record a pre-store commit decision on the optional trace sink.
+
+        The snapshot store records every admission it decides itself. A denial
+        the runtime reaches before consulting the store (a stale or unverified
+        class) would otherwise leave no ``commit_decision`` record even though
+        the runtime enforced the decision, so it is recorded here against the
+        class's provider schema and canonicalizer. The recorded binding is the
+        stage's declared binding as-is: a freshness-only commit has no binding,
+        and tracing ``snapshot_handle`` for it would disagree with both the
+        contract and the raised denial.
+        """
+        if self._trace is None:
+            return
+        provider = self._providers.get(class_id)
+        self._trace.commit_decision(
+            class_id=class_id,
+            binding=binding,
+            outcome=outcome,
+            schema=SUBJECT_SCHEMA_ID,
+            canonicalizer_version=(
+                provider.canonicalizer_version if provider is not None else CANONICALIZER_NM1
+            ),
+            diagnostic=diagnostic,
+            expected_subject_version=expected_subject_version,
+            observed_subject_version=observed_subject_version,
+        )
+
+    def _build_effect_mediator(self, trace: ContractEventSink | None) -> EffectMediator | None:
+        """Build exact-effect mediation from the generated artifact, if any.
+
+        An artifact that carries confirmation bindings but no closed profile
+        set is malformed: building no mediator would fall back to ordinary
+        boolean confirmation, which is the silent downgrade the closed-profile
+        requirement forbids (spec §§8.4-8.5).
+        """
+        if not self.contract.effect_profiles:
+            if self.contract.confirmations:
+                msg = (
+                    "the contract carries confirmation bindings but no effect profiles; "
+                    "refusing to fall back to boolean confirmation"
+                )
+                raise WorkflowValidationError(msg)
+            return None
+        if self._host_config is None or self._host_config.effect_workspace_root is None:
+            # ``WorkflowRuntime`` already refuses a contract that needs effect
+            # canonicalization without the trusted root; this is a structural
+            # guard for direct construction.
+            msg = "generated effect profiles require the trusted effect workspace root"
+            raise WorkflowValidationError(msg)
+        return EffectMediator(
+            run_id=self.run_id,
+            ir_sha256=self.contract.ir_sha256,
+            workspace_root=self._host_config.effect_workspace_root,
+            trace=trace,
+            profiles=self.contract.effect_profiles,
+            confirmations={
+                item.policy_id: item.confirmation for item in self.contract.confirmations
+            },
+        )
+
+
+def _contract_classes(contract: ContractSpec) -> list[str]:
+    """Every class the contract names, in stable order."""
+    classes: set[str] = {provider.provider_id for provider in contract.subject_providers}
+    for stage in contract.stages:
+        classes.update(stage.invalidates)
+        classes.update(stage.commit_requires)
+        if stage.verifier_for is not None:
+            classes.add(stage.verifier_for)
+    return sorted(classes)
+
+
+def _validate_contract_features(contract: ContractSpec) -> None:
+    """Reject ``required_features`` this runtime cannot enforce.
+
+    The list is the runtime's enforcement gate and mirrors the frozen IR
+    validator rules: only implemented identifiers are accepted (``NIR-EC011``),
+    the list must be sorted and unique, and ``version_bound_subjects/v1``
+    requires ``obligation_freshness/v1`` (both ``NIR-EC008``).
+    """
+    unknown = sorted(set(contract.required_features) - RUNTIME_SUPPORTED_FEATURES)
+    if unknown:
+        names = ", ".join(repr(name) for name in unknown)
+        msg = (
+            f"NIR-EC011 runtime cannot preserve required feature(s) {names}; an "
+            "unrecognized feature would run with less enforcement than the artifact "
+            "declares"
+        )
+        raise WorkflowValidationError(msg)
+    if list(contract.required_features) != sorted(set(contract.required_features)):
+        msg = "NIR-EC008 required_features must be sorted and unique"
+        raise WorkflowValidationError(msg)
+    if (
+        CONTRACT_FEATURE_VERSION_BOUND in contract.required_features
+        and CONTRACT_FEATURE_FRESHNESS not in contract.required_features
+    ):
+        msg = (
+            f"NIR-EC008 '{CONTRACT_FEATURE_VERSION_BOUND}' requires '{CONTRACT_FEATURE_FRESHNESS}'"
+        )
+        raise WorkflowValidationError(msg)
+
+
+def _validate_contract_stage_roles(contract: ContractSpec) -> None:
+    """Validate contract roles that do not need the workflow manifest.
+
+    Shared by ``WorkflowRuntime`` (full validation before a run starts) and
+    :class:`ContractEnforcement` (the public admission boundary), so direct
+    construction cannot accept a binding or operation the generated runtime
+    would refuse. Manifest-dependent checks (stage existence, verifier writes,
+    and policy bindings) stay in the caller.
+    """
+    version_bound = CONTRACT_FEATURE_VERSION_BOUND in contract.required_features
+    seen_stages: set[str] = set()
+    seen_verifiers: dict[str, str] = {}
+    for stage_spec in contract.stages:
+        # A duplicate stage id would make the runtime's role map last-wins, so a
+        # later entry could silently replace a protected role with an inert one
+        # (execution plan §3.5). Refuse the shape before any map is built.
+        if stage_spec.stage_id in seen_stages:
+            msg = (
+                f"contract declares duplicate stage id '{stage_spec.stage_id}'; a "
+                "last-wins role map would silently drop enforcement for one of them"
+            )
+            raise WorkflowValidationError(msg)
+        seen_stages.add(stage_spec.stage_id)
+        # Repeated role classes are a malformed contract, not a set to collapse:
+        # the compiler rejects them as ``NIR-EC001``, and the boundary's own
+        # class maps are keyed by class id, so a duplicate would silently drop
+        # one declared role (for example in ``admit_batch``'s batch). Mirror
+        # the compiler rather than trusting the hand-built shape.
+        seen_invalidates: set[str] = set()
+        for class_id in stage_spec.invalidates:
+            if class_id in seen_invalidates:
+                msg = (
+                    f"NIR-EC001 stage '{stage_spec.stage_id}' declares duplicate "
+                    f"invalidated class '{class_id}'"
+                )
+                raise WorkflowValidationError(msg)
+            seen_invalidates.add(class_id)
+        seen_commits: set[str] = set()
+        for class_id in stage_spec.commit_requires:
+            if class_id in seen_commits:
+                msg = (
+                    f"NIR-EC001 stage '{stage_spec.stage_id}' declares duplicate "
+                    f"commit class '{class_id}'"
+                )
+                raise WorkflowValidationError(msg)
+            seen_commits.add(class_id)
+        # ``live_admission`` (P9) and ``fs.publish_snapshot`` (P6) are not
+        # implemented; refusing them here means the compiler target-support
+        # flip can never silently preserve less than it claims, and a
+        # hand-built contract cannot reach them by omitting the feature list.
+        _reject_unimplemented_stage(stage_spec)
+        # A verifier cannot invalidate the class it verifies: the transfer
+        # order in the runtime applies invalidation before verification, so
+        # such a declaration would silently cancel its own evidence (spec §2,
+        # ``NIR-EC002``). Static validation rejects it; the runtime refuses a
+        # hand-built contract too.
+        if (
+            stage_spec.verifier_for is not None
+            and stage_spec.verifier_for in stage_spec.invalidates
+        ):
+            msg = (
+                f"verifier stage '{stage_spec.stage_id}' invalidates the class it "
+                f"verifies ('{stage_spec.verifier_for}')"
+            )
+            raise WorkflowValidationError(msg)
+        # One verifier per class, mirroring the compiler's ``NIR-EC002``: the
+        # boundary keys verifier entries by class, so an ambiguous pairing
+        # would make "the declared verifier" undefined.
+        if stage_spec.verifier_for is not None:
+            previous = seen_verifiers.get(stage_spec.verifier_for)
+            if previous is not None:
+                msg = (
+                    f"NIR-EC002 duplicate verifier for class '{stage_spec.verifier_for}': "
+                    f"stages '{previous}' and '{stage_spec.stage_id}'"
+                )
+                raise WorkflowValidationError(msg)
+            seen_verifiers[stage_spec.verifier_for] = stage_spec.stage_id
+    # Version-bound fields are only meaningful with the governing feature; a
+    # hand-built artifact that declares providers, effect profiles, or exact
+    # confirmation bindings without it is malformed, and honoring the fields
+    # would be an undeclared extension of the released freshness semantics.
+    if (
+        contract.subject_providers or contract.effect_profiles or contract.confirmations
+    ) and not version_bound:
+        msg = (
+            "subject providers, effect profiles, and confirmation bindings require "
+            f"the '{CONTRACT_FEATURE_VERSION_BOUND}' feature"
+        )
+        raise WorkflowValidationError(msg)
+    # Enforcement is gated on ``required_features``; a hand-built artifact that
+    # carries obligation roles but no feature would otherwise run with no
+    # invalidation, verifier, or commit enforcement at all.
+    if contract.stages and CONTRACT_FEATURE_FRESHNESS not in contract.required_features:
+        msg = (
+            f"contract stage roles require the '{CONTRACT_FEATURE_FRESHNESS}' feature; "
+            "an artifact without it would run with no obligation enforcement"
+        )
+        raise WorkflowValidationError(msg)
+    for stage_spec in contract.stages:
+        if stage_spec.commit_requires:
+            if not version_bound:
+                if stage_spec.commit_binding is not None:
+                    msg = (
+                        f"a commit binding requires the '{CONTRACT_FEATURE_VERSION_BOUND}' feature"
+                    )
+                    raise WorkflowValidationError(msg)
+            elif stage_spec.commit_binding != COMMIT_BINDING_SNAPSHOT_HANDLE:
+                # A missing or unknown binding must deny rather than fall
+                # through to snapshot admission (spec §8.4, NIR-EC010);
+                # ``live_admission`` is already rejected above as NIR-EC011.
+                msg = (
+                    f"NIR-EC010: version-bound commit stage '{stage_spec.stage_id}' "
+                    f"must bind '{COMMIT_BINDING_SNAPSHOT_HANDLE}', got "
+                    f"{stage_spec.commit_binding!r}; a missing or unknown commit "
+                    "binding would silently fall back to snapshot admission"
+                )
+                raise WorkflowValidationError(msg)
+        elif stage_spec.commit_binding is not None:
+            msg = (
+                f"NIR-EC010: stage '{stage_spec.stage_id}' declares a commit binding "
+                "without 'commit_requires'"
+            )
+            raise WorkflowValidationError(msg)
+
+
+def _validate_contract_classes_and_confirmations(contract: ContractSpec) -> None:
+    """Validate class/provider and confirmation/profile consistency.
+
+    These checks need no workflow manifest, so the public
+    :class:`ContractEnforcement` boundary runs them too: every provider must
+    name a verification class (mirroring the compiler's ``NIR-EC001``) and
+    there is exactly one provider per class (``NIR-EC017``); every
+    confirmation must be ``exact_descriptor``-bound with a non-empty, sorted,
+    unique profile-id set (``NIR-EC018``); every declared profile must match
+    the frozen catalog definition and name a catalog operation; every
+    confirmation profile id must be declared in the artifact's own closed
+    ``effect_profiles`` set; and a confirmation must declare exactly the
+    catalog's closed profile set for its capability (spec §8.4: a set omitting
+    any catalog profile of a confirmation-reached capability is invalid). A
+    malformed confirmation would otherwise run with no mediator (or no
+    matching profile) and degrade to boolean confirmation (``NIR-EC018``/
+    silent downgrade).
+    """
+    if CONTRACT_FEATURE_VERSION_BOUND not in contract.required_features:
+        return
+    verifier_classes = {
+        stage.verifier_for for stage in contract.stages if stage.verifier_for is not None
+    }
+    seen_providers: set[str] = set()
+    for provider in contract.subject_providers:
+        if provider.provider_id in seen_providers:
+            msg = (
+                f"class '{provider.provider_id}' has more than one subject provider "
+                "in the generated contract"
+            )
+            raise WorkflowValidationError(msg)
+        seen_providers.add(provider.provider_id)
+        if provider.provider_id not in verifier_classes:
+            msg = (
+                f"subject provider '{provider.provider_id}' names no verification class; "
+                "a provider must own a class a verifier declares (NIR-EC001)"
+            )
+            raise WorkflowValidationError(msg)
+    for class_id in _contract_classes(contract):
+        if class_id not in seen_providers:
+            msg = f"class '{class_id}' has no subject provider in the generated contract"
+            raise WorkflowValidationError(msg)
+    declared_profiles = {profile.profile_id: profile for profile in contract.effect_profiles}
+    profile_ids = [profile.profile_id for profile in contract.effect_profiles]
+    duplicates = sorted(
+        {profile_id for profile_id in profile_ids if profile_ids.count(profile_id) > 1}
+    )
+    if duplicates:
+        msg = f"NIR-EC018 duplicate effect profile(s): {', '.join(duplicates)}"
+        raise WorkflowValidationError(msg)
+    if profile_ids != sorted(profile_ids):
+        msg = "NIR-EC018 effect_profiles must be sorted by profile_id"
+        raise WorkflowValidationError(msg)
+    for profile in contract.effect_profiles:
+        # The mediator resolves artifact profiles, so a hand-built manifest
+        # must not be able to restate the canonicalization contract: every
+        # profile must be a catalog operation with the frozen definition
+        # (spec §8.4, NIR-EC018). This also guarantees the catalog lookup used
+        # for the confirmation-set check below is well defined.
+        catalog = get_effect_profile(profile.profile_id)
+        if catalog is None:
+            msg = (
+                f"effect profile '{profile.profile_id}' is not a catalog operation; "
+                "the runtime has no canonicalizer for it"
+            )
+            raise WorkflowValidationError(msg)
+        if (
+            profile.capability != catalog.capability
+            or profile.tool_id != catalog.tool_id
+            or tuple(profile.protected_params) != tuple(catalog.protected_params)
+            or profile.canonicalizer_version != catalog.canonicalizer_version
+            or profile.binding != catalog.binding
+        ):
+            msg = (
+                f"effect profile '{profile.profile_id}' does not match the frozen "
+                "catalog definition; a hand-built manifest cannot restate the "
+                "mediation contract"
+            )
+            raise WorkflowValidationError(msg)
+    for item in contract.confirmations:
+        confirmation = item.confirmation
+        if confirmation.binding != CONFIRMATION_BINDING_EXACT_DESCRIPTOR:
+            msg = (
+                f"confirmation for policy '{item.policy_id}' must bind "
+                f"'{CONFIRMATION_BINDING_EXACT_DESCRIPTOR}', got {confirmation.binding!r}; "
+                "silent downgrade to boolean confirmation is forbidden"
+            )
+            raise WorkflowValidationError(msg)
+        if not confirmation.profile_ids:
+            msg = (
+                f"confirmation for policy '{item.policy_id}' must declare at least one "
+                "effect profile"
+            )
+            raise WorkflowValidationError(msg)
+        if tuple(confirmation.profile_ids) != tuple(sorted(set(confirmation.profile_ids))):
+            msg = (
+                f"confirmation for policy '{item.policy_id}' profile_ids must be sorted and unique"
+            )
+            raise WorkflowValidationError(msg)
+        for profile_id in confirmation.profile_ids:
+            if profile_id not in declared_profiles:
+                msg = (
+                    f"confirmation for policy '{item.policy_id}' names effect profile "
+                    f"'{profile_id}' which the artifact does not declare; silent "
+                    "downgrade to boolean confirmation is forbidden"
+                )
+                raise WorkflowValidationError(msg)
+        capabilities = {
+            declared_profiles[profile_id].capability for profile_id in confirmation.profile_ids
+        }
+        if len(capabilities) != 1:
+            msg = (
+                f"confirmation for policy '{item.policy_id}' mixes effect-profile "
+                f"capabilities {sorted(capabilities)}"
+            )
+            raise WorkflowValidationError(msg)
+        capability = next(iter(capabilities))
+        expected = tuple(
+            sorted(profile.profile_id for profile in effect_profiles_for_capability(capability))
+        )
+        if tuple(confirmation.profile_ids) != expected:
+            # A confirmation that names only part of the catalog would show the
+            # user a descriptor set the compiler contract never described
+            # (spec §8.4: an `effect_profiles` set omitting any catalog profile
+            # of a confirmation-reached capability is invalid).
+            missing = sorted(set(expected) - set(confirmation.profile_ids))
+            extra = sorted(set(confirmation.profile_ids) - set(expected))
+            msg = (
+                f"confirmation for policy '{item.policy_id}' must declare exactly the "
+                f"catalog profile set {list(expected)}; missing {missing}, extra {extra}"
+            )
+            raise WorkflowValidationError(msg)
+
+
+def _validate_contract_providers(contract: ContractSpec) -> None:
+    """Validate provider kind and full ``nm1`` shape before a run starts.
+
+    ``subjects.validate_provider`` runs during snapshot capture, so a
+    hand-built artifact whose run exits before its verifier would otherwise
+    never validate its providers (the compiler's ``python_target_support()``
+    check is bypassed too). The boundary mirrors both: an unsupported kind is
+    ``NIR-EC011`` (the compiler rejects it the same way) and a malformed
+    supported provider is ``NIR-EC009``.
+    """
+    for provider in contract.subject_providers:
+        if provider.kind not in RUNTIME_SUPPORTED_PROVIDER_KINDS:
+            msg = (
+                f"NIR-EC011 runtime cannot canonicalize provider kind "
+                f"'{provider.kind}' for class '{provider.provider_id}'; the Python "
+                "target supports 'source_tree' only"
+            )
+            raise WorkflowValidationError(msg)
+        validate_provider(provider)
+
+
+def _validate_contract_roles(contract: ContractSpec, manifest: WorkflowManifest) -> None:
+    """Fail closed on contract shapes the generated runtime cannot enforce yet.
+
+    Static validation rejects these artifacts, but a hand-built
+    ``WorkflowRuntime`` bypasses the compiler, so the runtime re-checks the
+    roles it acts on. ``live_admission`` and ``fs.publish_snapshot`` are
+    deliberately unimplemented in P5 (P9 and P6 own them); rejecting them here
+    means the compiler target-support flip can never silently preserve less
+    than it claims. A ``version_bound_subjects/v1`` artifact must provide the
+    trusted host root for every class it names, and every
+    ``before ... requires user.confirm`` policy must carry the
+    compiler-synthesized ``exact_descriptor`` binding (no silent fallback to
+    boolean confirmation).
+    """
+    _validate_contract_features(contract)
+    _validate_contract_stage_roles(contract)
+    _validate_contract_classes_and_confirmations(contract)
+    _validate_contract_providers(contract)
+    version_bound = CONTRACT_FEATURE_VERSION_BOUND in contract.required_features
+    stages_by_id = {stage.id: stage for stage in manifest.stages}
+    # Named stages must exist in the manifest, since the runtime resolves roles
+    # by stage id.
+    for stage_spec in contract.stages:
+        if stage_spec.stage_id not in stages_by_id:
+            msg = (
+                f"contract names stage '{stage_spec.stage_id}' which is not in the "
+                "workflow manifest"
+            )
+            raise WorkflowValidationError(msg)
+    if not contract.required_features:
+        return
+    for stage_spec in contract.stages:
+        stage = stages_by_id[stage_spec.stage_id]
+        if stage_spec.verifier_for is not None:
+            # ``NIR-EC002``: a verifier must use deterministic tool execution.
+            # A model- or prompt-driven verifier would create evidence from
+            # model output, so it is refused before any run starts.
+            if stage.execution.kind != "tool":
+                msg = f"NIR-EC002 verifier stage '{stage.id}' must use deterministic tool execution"
+                raise WorkflowValidationError(msg)
+            if not stage.writes:
+                msg = (
+                    f"verifier stage '{stage.id}' declares no outputs; a verifier "
+                    "must materialize at least one declared output"
+                )
+                raise WorkflowValidationError(msg)
+        if stage_spec.commit_requires and (
+            stage.id not in manifest.exit_stage_ids or stage.transitions
+        ):
+            # ``NIR-EC003``: a protected commit is a terminal admission point.
+            # A non-exit or a commit with outgoing transitions could continue
+            # running after admission, so it is refused before any run starts.
+            msg = (
+                f"NIR-EC003 protected commit stage '{stage.id}' must be an exit "
+                "with no outgoing transitions"
+            )
+            raise WorkflowValidationError(msg)
+    if not version_bound:
+        return
+    confirmations = {item.policy_id: item.confirmation for item in contract.confirmations}
+    declared_profiles = {profile.profile_id: profile for profile in contract.effect_profiles}
+    for policy in manifest.policies:
+        if policy.kind != "before":
+            continue
+        if not any(requirement.capability == "user.confirm" for requirement in policy.requires):
+            continue
+        confirmation = confirmations.get(policy.id)
+        if (
+            confirmation is None
+            or confirmation.binding != "exact_descriptor"
+            or not confirmation.profile_ids
+        ):
+            msg = (
+                f"policy '{policy.id}' requires user confirmation but the artifact "
+                "carries no compiler-synthesized exact_descriptor binding; silent "
+                "downgrade to boolean confirmation is forbidden"
+            )
+            raise WorkflowValidationError(msg)
+        for profile_id in confirmation.profile_ids:
+            profile = declared_profiles[profile_id]
+            if profile.capability != policy.trigger.capability:
+                msg = (
+                    f"confirmation for policy '{policy.id}' names effect profile "
+                    f"'{profile_id}' for capability '{profile.capability}', not the "
+                    f"policy's trigger capability '{policy.trigger.capability}'"
+                )
+                raise WorkflowValidationError(msg)
+
+
+def _reject_unimplemented_stage(stage_spec: ContractStageSpec) -> None:
+    """Fail closed on contract operations P5 does not implement."""
+    if stage_spec.commit_binding == "live_admission":
+        msg = (
+            "NIR-EC011 target cannot preserve commit binding 'live_admission'; "
+            "the exact-identity claim ends at admission and the compatibility "
+            "binding is not implemented"
+        )
+        raise WorkflowValidationError(msg)
+    if stage_spec.publish is not None:
+        msg = (
+            "NIR-EC011 target cannot preserve operation 'fs.publish_snapshot'; "
+            "atomic snapshot publication is not implemented"
+        )
+        raise WorkflowValidationError(msg)
+
+
+# ---------------------------------------------------------------------------
 # Run options and results
 # ---------------------------------------------------------------------------
 
@@ -420,10 +1691,48 @@ class WorkflowState:
     steps: int
 
 
+COMMIT_RESULT_SCHEMA = "agent-workflow.commit-result/v1"
+
+
+@dataclass(frozen=True)
+class ClassCommitOutcome:
+    """One class entry in a :class:`CommitResult` (spec §8.3.1 step 7).
+
+    ``subject_version`` is present only for a version-bound class with current
+    evidence; a logical-only acceptance in a freshness-only artifact still
+    names the verifier that produced the accepted result.
+    """
+
+    subject_version: str | None = None
+    verifier: str | None = None
+
+
+@dataclass(frozen=True)
+class CommitResult:
+    """The ``agent-workflow.commit-result/v1`` terminal record (spec §8.3.1).
+
+    P5 emits the logical status (``exited``/``admitted``/``denied``); P6 adds
+    external publication ``effects`` and the ``error`` status. A denial
+    terminates the workflow and is reported on the raised
+    :class:`~nemoir_runtime.errors.ContractDeniedError` as well as here.
+    """
+
+    schema: str = COMMIT_RESULT_SCHEMA
+    status: Literal["admitted", "exited", "denied", "error"] = "exited"
+    run_id: str = ""
+    ir_sha256: str = ""
+    classes: Mapping[str, ClassCommitOutcome] = field(default_factory=dict)  # type: ignore[reportUnknownVariableType]
+    effects: tuple[object, ...] = ()
+    diagnostic: str | None = None
+
+
 @dataclass(frozen=True)
 class WorkflowResult:
     output: Mapping[str, Any]
     state: WorkflowState
+    # Present only for a contract-bearing run; a legacy workflow keeps the
+    # released result shape and never fabricates a commit record.
+    commit_result: CommitResult | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +1753,13 @@ class StageContext:
     # NemoTrace audit recorder (Phase 1). ``None`` disables tracing; the
     # runtime substitutes a no-op so execution paths stay identical.
     trace_recorder: Any = None
+    # Runtime-only contract slots (spec §8.3.1): the verifier sandbox and the
+    # admitted-subject slots. Suppressed from ``repr`` so a logged context
+    # never prints a trusted absolute root or an opaque handle.
+    verifier_root: Path | None = field(default=None, repr=False)
+    admitted: Mapping[str, AdmittedSubject] = field(  # type: ignore[reportUnknownVariableType]
+        default_factory=dict, repr=False, compare=False
+    )
 
 
 class StageExecutor(Protocol):
@@ -586,6 +1902,7 @@ class WorkflowRuntime:
         effect_contract: EffectContract | None = None,
         contract: ContractSpec | None = None,
         host_config: ContractHostConfig | None = None,
+        contract_trace_factory: ContractTraceFactory | None = None,
     ) -> None:
         self._manifest = manifest
         self._tools = tools
@@ -593,7 +1910,15 @@ class WorkflowRuntime:
         self._effect_contract = effect_contract
         self._contract = contract
         self._host_config = host_config
+        self._contract_trace_factory = contract_trace_factory
         if effect_contract is not None:
+            if contract is not None:
+                msg = (
+                    "a runtime takes either the generated contract or the W1 "
+                    "EffectContract, not both; the generated contract already carries "
+                    "the compiler-synthesized confirmation bindings"
+                )
+                raise WorkflowValidationError(msg)
             if not effect_contract.workspace_root.is_absolute():
                 msg = "EffectContract workspace_root must be an absolute path"
                 raise WorkflowValidationError(msg)
@@ -631,6 +1956,7 @@ class WorkflowRuntime:
                 raise WorkflowValidationError(msg)
             if host_config is not None:
                 host_config.validate_for(contract)
+            _validate_contract_roles(contract, manifest)
         tools.require_capabilities(manifest.capabilities)
 
         self._stage_map: dict[str, StageSpec] = {}
@@ -715,19 +2041,27 @@ class WorkflowRuntime:
         return candidates[0]
 
     def _coerce_path_inputs(self, inputs: dict[str, Any]) -> dict[str, Any]:
-        """Coerce path-typed workflow inputs from str to Path.
+        """Coerce path-typed workflow inputs to plain ``Path`` values.
 
         This ensures that method dispatch in policy evaluation (e.g.
         ``contains``, ``eq``) sees `Path` values for path-typed inputs,
         matching the declared manifest types.  Path-typed inputs that
-        arrive as strings (common from CLI/env) become ``Path`` objects.
+        arrive as strings (common from CLI/env) become ``Path`` objects, and
+        any other path-like wrapper is rebuilt as a plain ``Path`` so a
+        custom ``os.PathLike`` cannot smuggle runtime state (for example a
+        snapshot handle) into a path-typed stage value.
         """
         if not inputs:
             return inputs
         input_types: dict[str, str] = {s.name: s.type for s in self._manifest.inputs}
         for k, v in inputs.items():
-            if input_types.get(k) == "path" and isinstance(v, str):
-                inputs[k] = Path(v)
+            if input_types.get(k) != "path" or not isinstance(v, (str, os.PathLike)):
+                continue
+            try:
+                inputs[k] = _plain_path(cast("str | os.PathLike[str]", v))
+            except (TypeError, ValueError) as exc:
+                msg = f"workflow path input '{k}' is not a valid path: {exc}"
+                raise WorkflowValidationError(msg) from exc
         return inputs
 
     # ------------------------------------------------------------------
@@ -744,109 +2078,258 @@ class WorkflowRuntime:
     ) -> WorkflowResult:
         opts = options if options is not None else RunOptions()
         inputs = self._coerce_path_inputs(dict(inputs))
+        # Opaque handles are runtime capabilities, not workflow values (spec
+        # §8.3.1 step 2). Python annotations do not stop an untyped caller from
+        # passing one, so the whole input tree is validated and rebuilt as
+        # plain values before any trace record or stage runs, and before
+        # ``stream()`` (which delegates here) can surface anything.
+        normalized_inputs: dict[str, Any] = {}
+        for raw_name, value in cast("dict[object, Any]", inputs).items():
+            if not isinstance(raw_name, str):
+                msg = (
+                    f"workflow input name {raw_name!r} must be a string; workflow "
+                    "inputs are JSON-shaped"
+                )
+                raise WorkflowValidationError(msg)
+            key = str.__str__(raw_name)
+            normalized_inputs[key] = _normalize_workflow_input(value, path=key)
+        inputs = normalized_inputs
         stage_outputs: dict[str, dict[str, Any]] = {}
         current_id = self._manifest.entry_stage_id
+        predecessor_id: str | None = None
         steps = 0
         run_id = uuid.uuid4().hex
-        effects = (
-            self._effect_contract.mediator_for(run_id)
-            if self._effect_contract is not None
-            else None
-        )
-        rec = resolve_recorder(trace_recorder)
-        rec.begin_run(self._manifest)
-        # Vault-bound run inputs for taped replay (no-op unless replay).
-        rec.record_run_inputs(inputs)
-        # Trace observer does not count as a live sink, so provider
-        # streaming stays gated on a real caller consumer. The observer
-        # is invoked inside ``WorkflowEventEmitter.emit`` before the sink.
-        if isinstance(rec, TraceRecorder):
-            emitter = WorkflowEventEmitter(
-                run_id=run_id, sink=event_sink, observer=rec.observe_workflow_event
+        contract_run = self._start_contract_run(run_id)
+        try:
+            effects = (
+                contract_run.effect_mediator
+                if contract_run is not None
+                else (
+                    self._effect_contract.mediator_for(run_id)
+                    if self._effect_contract is not None
+                    else None
+                )
             )
-        else:
-            emitter = WorkflowEventEmitter(run_id=run_id, sink=event_sink)
+            rec = resolve_recorder(trace_recorder)
+            rec.begin_run(self._manifest)
+            # Vault-bound run inputs for taped replay (no-op unless replay).
+            rec.record_run_inputs(inputs)
+            # Trace observer does not count as a live sink, so provider
+            # streaming stays gated on a real caller consumer. The observer
+            # is invoked inside ``WorkflowEventEmitter.emit`` before the sink.
+            if isinstance(rec, TraceRecorder):
+                emitter = WorkflowEventEmitter(
+                    run_id=run_id, sink=event_sink, observer=rec.observe_workflow_event
+                )
+            else:
+                emitter = WorkflowEventEmitter(run_id=run_id, sink=event_sink)
 
-        await emitter.emit(
-            "run_started",
-            metadata={"workflow_id": self._manifest.workflow_id, "entry": current_id},
-        )
+            await emitter.emit(
+                "run_started",
+                metadata={"workflow_id": self._manifest.workflow_id, "entry": current_id},
+            )
+        except BaseException:
+            # The run-scoped enforcement owns a scratch directory from the
+            # moment it is built, but the run's own try/finally starts only
+            # after initialization. A failing recorder or event sink must
+            # close it here or the store leaks its scratch directory.
+            if contract_run is not None:
+                contract_run.close()
+            raise
         # Set once the success path finalizes, so a finalization failure
         # itself never triggers a second terminal event/finalization below.
         finalized = False
 
         try:
-            while True:
-                if steps >= opts.max_steps:
-                    msg = (
-                        f"Workflow '{self._manifest.workflow_id}' "
-                        f"exceeded max_steps={opts.max_steps}"
+            try:
+                while True:
+                    if steps >= opts.max_steps:
+                        msg = (
+                            f"Workflow '{self._manifest.workflow_id}' "
+                            f"exceeded max_steps={opts.max_steps}"
+                        )
+                        raise MaxStepsExceededError(msg)  # noqa: TRY301
+
+                    stage = self._require_stage(current_id)
+                    readable = self._resolve_reads(stage, inputs, stage_outputs)
+                    contract_stage = (
+                        contract_run.stage(stage.id) if contract_run is not None else None
                     )
-                    raise MaxStepsExceededError(msg)  # noqa: TRY301
-
-                stage = self._require_stage(current_id)
-                readable = self._resolve_reads(stage, inputs, stage_outputs)
-                ctx = self._make_stage_context(
-                    stage, inputs, readable, opts, emitter, rec, effects=effects
-                )
-                visit_id = rec.begin_stage_visit(stage.id)
-                await emitter.emit("stage_started", stage_id=stage.id)
-                if stage.execution.kind == "tool":
-                    raw_output = await self._deterministic_executor.execute(ctx)
-                else:
-                    raw_output = await self._stage_executor.execute(ctx)
-                self._validate_output(stage, raw_output)
-                normalized = self._normalize_optional_empty_arrays(stage, raw_output)
-                stage_outputs[stage.id] = normalized
-                steps += 1
-                await emitter.emit(
-                    "stage_completed",
-                    stage_id=stage.id,
-                    output=dict(normalized),
-                )
-
-                if stage.id in self._exit_ids:
-                    result = WorkflowResult(
-                        output=raw_output,
-                        state=WorkflowState(
-                            current_stage_id=stage.id,
-                            stage_outputs=dict(stage_outputs),
-                            steps=steps,
+                    admitted_slots: dict[str, AdmittedSubject] = {}
+                    session: VerifierSession | None = None
+                    if contract_run is not None and contract_stage is not None:
+                        # Admission runs before the commit body: a denied commit
+                        # never executes the handler and terminates the run
+                        # (spec §8.3.1 step 1). Every candidate handle is resolved
+                        # from current accepted evidence, never from a workflow
+                        # value.
+                        if contract_stage.commit_requires:
+                            # One atomic batch: the runtime resolves and
+                            # validates every required class against current
+                            # evidence before writing any admitted slot, so a
+                            # later stale or handle denial leaves no partial
+                            # admission (spec §8.3.1 step 2).
+                            try:
+                                admitted_slots.update(
+                                    contract_run.admit_batch(
+                                        commit_stage=stage.id,
+                                        predecessor=predecessor_id,
+                                        binding=contract_stage.commit_binding,
+                                    )
+                                )
+                            except ContractDeniedError as exc:
+                                exc.commit_result = contract_run.result(
+                                    status="denied", diagnostic=exc.diagnostic
+                                )
+                                raise
+                        if contract_stage.verifier_for is not None:
+                            session = contract_run.enter_verifier(
+                                contract_stage.verifier_for,
+                                verifier_id=stage.id,
+                                declared_outputs=tuple(w.name for w in stage.writes),
+                            )
+                    ctx = self._make_stage_context(
+                        stage,
+                        inputs,
+                        readable,
+                        opts,
+                        emitter,
+                        rec,
+                        effects=effects,
+                        verifier_root=session.sandbox if session is not None else None,
+                        # Admitted slots are runtime-only capabilities for the
+                        # commit body. Only a deterministic ``exec:`` handler
+                        # may perform a commit-bound publication, so a model- or
+                        # prompt-driven commit stage (logical-only) never sees
+                        # them (spec §8.3.1 step 3). The exposed value is a
+                        # frozen mapping of fresh copies: a handler can read its
+                        # class's slot but shares no object with the runtime's
+                        # private admission record, which is what the terminal
+                        # ``CommitResult`` is built from.
+                        admitted=(
+                            MappingProxyType(
+                                {
+                                    class_id: dataclasses.replace(slot)
+                                    for class_id, slot in admitted_slots.items()
+                                }
+                            )
+                            if stage.execution.kind == "tool"
+                            else {}
                         ),
                     )
-                    await emitter.emit("run_completed", result=result)
-                    finalized = True
-                    rec.finish_run("complete")
-                    return result
+                    visit_id = rec.begin_stage_visit(stage.id)
+                    await emitter.emit("stage_started", stage_id=stage.id)
+                    try:
+                        if stage.execution.kind == "tool":
+                            raw_output = await self._deterministic_executor.execute(ctx)
+                        else:
+                            raw_output = await self._stage_executor.execute(ctx)
+                        # Checking and rebuilding are one pass over the captured
+                        # value; the plain rebuild is then re-checked and used
+                        # everywhere afterwards (evidence, stage context,
+                        # events, and the terminal result), so a stateful
+                        # container cannot present one value to validation and
+                        # another to the rebuild.
+                        normalized = self._normalize_output(stage, raw_output)
+                        self._validate_output(stage, normalized)
+                        if contract_run is not None and contract_stage is not None:
+                            # Invalidation before verifier transfer, mirroring the
+                            # frozen transfer order; a verifier cannot invalidate
+                            # its own class (static rule, re-checked fail-closed).
+                            if contract_stage.invalidates:
+                                contract_run.invalidate(contract_stage.invalidates)
+                            if contract_stage.verifier_for is not None:
+                                contract_run.complete_verifier(
+                                    contract_stage.verifier_for,
+                                    verifier_id=stage.id,
+                                    session=session,
+                                    outputs=normalized,
+                                    declared_outputs=tuple(w.name for w in stage.writes),
+                                )
+                    finally:
+                        # A failed verifier/session discards the sandbox and
+                        # creates no evidence, so the class is never verified and
+                        # no commit body can run (spec §8.2).
+                        if session is not None:
+                            session.close()
+                    stage_outputs[stage.id] = normalized
+                    steps += 1
+                    await emitter.emit(
+                        "stage_completed",
+                        stage_id=stage.id,
+                        output=dict(normalized),
+                    )
 
-                selected = self._select_transition(stage, inputs, stage_outputs, rec, visit_id)
+                    if stage.id in self._exit_ids:
+                        commit_result = None
+                        if contract_run is not None:
+                            if contract_stage is not None and contract_stage.commit_requires:
+                                commit_result = contract_run.result(status="admitted")
+                            else:
+                                commit_result = contract_run.result(status="exited")
+                        result = WorkflowResult(
+                            output=normalized,
+                            state=WorkflowState(
+                                current_stage_id=stage.id,
+                                stage_outputs=dict(stage_outputs),
+                                steps=steps,
+                            ),
+                            commit_result=commit_result,
+                        )
+                        await emitter.emit("run_completed", result=result)
+                        finalized = True
+                        rec.finish_run("complete")
+                        return result
+
+                    selected = self._select_transition(stage, inputs, stage_outputs, rec, visit_id)
+                    await emitter.emit(
+                        "transition_selected",
+                        stage_id=stage.id,
+                        transition_to=selected.to,
+                        metadata={"reason": selected.reason, "priority": selected.priority},
+                    )
+                    predecessor_id = stage.id
+                    current_id = selected.to
+            except Exception as exc:
+                if finalized:
+                    raise
+                if (
+                    contract_run is not None
+                    and isinstance(exc, ContractDeniedError)
+                    and exc.commit_result is None
+                ):
+                    # Every contract denial terminates the run and returns a
+                    # terminal record (spec §8.3.1 step 7). Denials the runtime
+                    # reaches before commit admission — snapshot creation or
+                    # verifier-entry failures, and effect-mediation denials —
+                    # attach the denied record here; admission denials already
+                    # attached theirs in ``admit``.
+                    exc.commit_result = contract_run.result(
+                        status="denied", diagnostic=exc.diagnostic
+                    )
+                rec.record_run_error(exc)
                 await emitter.emit(
-                    "transition_selected",
-                    stage_id=stage.id,
-                    transition_to=selected.to,
-                    metadata={"reason": selected.reason, "priority": selected.priority},
+                    "run_failed",
+                    error=str(exc),
+                    metadata={"reason": type(exc).__name__},
                 )
-                current_id = selected.to
-        except Exception as exc:
-            if finalized:
+                # A blocked finalization is loud: it chains onto the original error.
+                rec.finish_run("failed")
                 raise
-            rec.record_run_error(exc)
-            await emitter.emit(
-                "run_failed",
-                error=str(exc),
-                metadata={"reason": type(exc).__name__},
-            )
-            # A blocked finalization is loud: it chains onto the original error.
-            rec.finish_run("failed")
-            raise
-        except BaseException:
-            if finalized:
+            except BaseException:
+                if finalized:
+                    raise
+                # Cancellation (or interpreter shutdown): finalize as interrupted
+                # without emitting a live event, and never mask the original.
+                with contextlib.suppress(Exception):
+                    rec.finish_run("interrupted")
                 raise
-            # Cancellation (or interpreter shutdown): finalize as interrupted
-            # without emitting a live event, and never mask the original.
-            with contextlib.suppress(Exception):
-                rec.finish_run("interrupted")
-            raise
+        finally:
+            # Snapshots are run-scoped: the store is closed once the terminal
+            # result is emitted (or the run terminates), invalidating every
+            # handle it issued (spec §8.3.1 step 6).
+            if contract_run is not None:
+                contract_run.close()
 
     # ------------------------------------------------------------------
     # Read resolution
@@ -893,28 +2376,38 @@ class WorkflowRuntime:
                 _validate_write_type(val, write.type, write.name, stage.id)
 
     @staticmethod
-    def _normalize_optional_empty_arrays(
-        stage: StageSpec,
-        output: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """Treat empty lists for optional array outputs as None.
+    def _normalize_output(stage: StageSpec, output: Mapping[str, Any]) -> dict[str, Any]:
+        """Check declared stage outputs and rebuild them as plain values.
 
-        LLMs often emit ``[]`` for optional array outputs when they mean
-        "no items".  The runtime treats ``[]`` as a truthy value, which
-        causes ``has_value`` guards to fire when they shouldn't.  This
-        normalizes empty optional arrays to ``None`` so that the
-        ``has_value`` guard evaluates to ``False`` and the workflow
-        proceeds correctly.
+        Checking and rebuilding are one pass over the captured value
+        (``_normalize_write_value``), so a stateful container cannot present
+        safe values to a checking pass and a runtime capability (for example a
+        ``SnapshotHandle``) to the rebuild. Unknown fields are rejected here
+        because the rebuild drops them, and the returned mapping is what the
+        runtime uses everywhere afterwards: stage context, verifier evidence,
+        events, and the terminal result. It also keeps the existing
+        normalization of empty optional arrays to ``None``: LLMs often emit
+        ``[]`` for optional array outputs when they mean "no items", and the
+        runtime treats ``[]`` as a truthy value, which causes ``has_value``
+        guards to fire when they shouldn't.
         """
-        result = dict(output)
+        allowed_names = {w.name for w in stage.writes}
+        for key in output:
+            if key not in allowed_names:
+                msg = f"Stage '{stage.id}' returned unknown output field '{key}'"
+                raise StageOutputValidationError(msg)
+        result: dict[str, Any] = {}
         for write in stage.writes:
-            if not write.optional:
+            if write.name not in output:
                 continue
-            if not write.type.endswith("[]"):
-                continue
-            val = result.get(write.name)
-            if isinstance(val, list) and len(val) == 0:  # type: ignore[reportUnknownArgumentType]
+            val = output[write.name]
+            if val is None:
                 result[write.name] = None
+                continue
+            normalized = _normalize_write_value(val, write.type, write.name, stage.id)
+            if write.optional and write.type.endswith("[]") and normalized == []:
+                normalized = None
+            result[write.name] = normalized
         return result
 
     # ------------------------------------------------------------------
@@ -994,6 +2487,29 @@ class WorkflowRuntime:
     # Stage context factory
     # ------------------------------------------------------------------
 
+    def _start_contract_run(self, run_id: str) -> ContractEnforcement | None:
+        """Build the run's contract enforcement from the generated artifact.
+
+        The trace sink is run-scoped and identity-checked before the store or
+        mediator are built, so a foreign sink can never attribute this run's
+        decisions to another run or contract IR. A legacy package (no required
+        features) has no enforcement state.
+        """
+        if self._contract is None or not self._contract.required_features:
+            return None
+        trace = (
+            self._contract_trace_factory(run_id)
+            if self._contract_trace_factory is not None
+            else None
+        )
+        require_trace_identity(trace, run_id=run_id, ir_sha256=self._contract.ir_sha256)
+        return ContractEnforcement(
+            contract=self._contract,
+            host_config=self._host_config,
+            run_id=run_id,
+            trace=trace,
+        )
+
     def _make_stage_context(
         self,
         stage: StageSpec,
@@ -1004,6 +2520,8 @@ class WorkflowRuntime:
         recorder: TraceRecorder | NoOpTraceRecorder | None = None,
         *,
         effects: EffectMediator | None = None,
+        verifier_root: Path | None = None,
+        admitted: Mapping[str, AdmittedSubject] | None = None,
     ) -> StageContext:
         return StageContext(
             workflow_id=self._manifest.workflow_id,
@@ -1013,10 +2531,19 @@ class WorkflowRuntime:
             allowed_capabilities=stage.requires,
             options=options,
             call_tool=self._make_tool_caller(
-                stage, inputs, options, emitter, recorder, effects=effects
+                stage,
+                inputs,
+                options,
+                emitter,
+                recorder,
+                effects=effects,
+                verifier_root=verifier_root,
+                admitted=admitted,
             ),
             event_emitter=emitter,
             trace_recorder=recorder,
+            verifier_root=verifier_root,
+            admitted=admitted if admitted is not None else {},
         )
 
     def _make_tool_caller(
@@ -1028,6 +2555,8 @@ class WorkflowRuntime:
         recorder: TraceRecorder | NoOpTraceRecorder | None = None,
         *,
         effects: EffectMediator | None = None,
+        verifier_root: Path | None = None,
+        admitted: Mapping[str, AdmittedSubject] | None = None,
     ) -> Callable[..., Awaitable[Any]]:
         async def call_tool(
             capability: str,
@@ -1045,6 +2574,8 @@ class WorkflowRuntime:
                 recorder,
                 tool_name=tool_name,
                 effects=effects,
+                verifier_root=verifier_root,
+                admitted=admitted,
             )
 
         return call_tool
@@ -1065,6 +2596,8 @@ class WorkflowRuntime:
         *,
         tool_name: str | None = None,
         effects: EffectMediator | None = None,
+        verifier_root: Path | None = None,
+        admitted: Mapping[str, AdmittedSubject] | None = None,
     ) -> Any:
         if capability not in stage.requires:
             msg = f"capability '{capability}' is not available in stage '{stage.id}'"
@@ -1080,6 +2613,8 @@ class WorkflowRuntime:
             recorder=recorder,
             tool_name=tool_name,
             effects=effects,
+            verifier_root=verifier_root,
+            admitted=admitted,
         )
 
     async def _enforce_policy_call(
@@ -1116,6 +2651,8 @@ class WorkflowRuntime:
         recorder: TraceRecorder | NoOpTraceRecorder | None = None,
         tool_name: str | None = None,
         effects: EffectMediator | None = None,
+        verifier_root: Path | None = None,
+        admitted: Mapping[str, AdmittedSubject] | None = None,
     ) -> Any:
         rec = resolve_recorder(recorder)
         policies = self._policies_by_trigger.get(capability, [])
@@ -1231,7 +2768,12 @@ class WorkflowRuntime:
                 )
                 prepared: PreparedEffect | None = None
                 if effects is not None:
-                    has_profile = has_effect_profile(capability)
+                    # A generated artifact resolves operations from its own closed
+                    # ``effect_profiles`` set, not the wider released catalog
+                    # (spec §8.4); a host-configured W1 mediator keeps the global
+                    # catalog. Either way the capability must be covered before a
+                    # confirmation can be descriptor-bound.
+                    has_profile = effects.capability_has_profile(capability)
                     requires_confirmation = any(
                         req.capability == "user.confirm" for req in policy.requires
                     )
@@ -1384,6 +2926,8 @@ class WorkflowRuntime:
             stage_id=stage.id,
             inputs=inputs,
             metadata=run_opts.metadata,
+            verifier_root=verifier_root,
+            admitted=admitted if admitted is not None else {},
         )
         try:
             result = await self._tools.call(capability, tool_args, ctx, tool_name=tool_name)
@@ -1537,6 +3081,339 @@ class WorkflowRuntime:
 # ---------------------------------------------------------------------------
 # Read resolution helpers
 # ---------------------------------------------------------------------------
+
+
+# The ordinary ``pathlib`` value classes. A custom ``os.PathLike`` or a
+# ``Path`` subclass defined outside ``pathlib`` can carry arbitrary state
+# (including a snapshot handle), so the workflow-input check accepts only these
+# exact classes; ``_coerce_path_inputs`` rebuilds path-typed inputs as plain
+# ``Path`` values first.
+_PLAIN_PATH_TYPES: tuple[type, ...] = (
+    Path,
+    PurePath,
+    PurePosixPath,
+    PureWindowsPath,
+    PosixPath,
+    WindowsPath,
+)
+
+
+# Sentinel for ``_plain_leaf``: ``None`` is a valid plain value, so a distinct
+# object marks "not a JSON scalar".
+_MISSING: object = object()
+
+
+def _plain_str(value: object) -> str:
+    """Return the plain ``str`` value of a (possibly subclassed) string.
+
+    Calling the base descriptor directly bypasses an overridden ``__str__``
+    that could return the wrapper (and its attributes) instead of a plain
+    string. Callers validate the type first; the guard keeps this total.
+    """
+    if not isinstance(value, str):  # pragma: no cover - callers validate first
+        msg = f"expected a string, got {type(value).__name__}"
+        raise TypeError(msg)
+    return str.__str__(value)
+
+
+def _plain_leaf(value: Any) -> Any:
+    """Return a plain JSON scalar for ``value``, or ``_MISSING``.
+
+    Exact primitives cannot carry attributes and are returned unchanged. A
+    subclass is rebuilt through the base type's own implementation; calling
+    the base descriptor directly also bypasses an overridden ``__str__``/
+    ``__int__``/``__float__`` that could otherwise return the wrapper itself.
+    This strips hidden runtime state — a ``str`` subclass holding a
+    ``SnapshotHandle``, for example — before the value enters stage, model, or
+    trace context.
+    """
+    if value is None or type(value) is bool:
+        return value
+    if type(value) is str or type(value) is int or type(value) is float:
+        return value
+    if isinstance(value, str):
+        return _plain_str(value)
+    if isinstance(value, int):
+        return int.__int__(value)
+    if isinstance(value, float):
+        return float.__float__(value)
+    return _MISSING
+
+
+def _plain_path(value: str | os.PathLike[str]) -> Path:
+    """Rebuild an accepted path value as a plain concrete path.
+
+    ``Path`` stores the string it was constructed from, so a path built from a
+    ``str`` subclass keeps that wrapper (and any attributes) in its internal
+    raw parts. Forcing the ``os.fspath`` result through ``str.__str__`` strips
+    the wrapper before the plain path is built.
+    """
+    return Path(_plain_str(os.fspath(value)))
+
+
+def _normalize_workflow_input(value: Any, *, path: str, _seen: set[int] | None = None) -> Any:
+    """Validate a workflow input tree and rebuild it with plain values.
+
+    A handle has no DSL or JSON form and must never enter readable, model, or
+    stage-output context (spec §8.3.1 step 2). Mappings, lists, and tuples are
+    walked recursively; sets and frozensets are rejected because the input
+    tree is JSON-shaped and an unordered set has no canonical form. Scalars
+    must be JSON-representable too: non-finite numbers and lone-surrogate
+    strings are refused at every depth (values and mapping keys) because the
+    shared RFC 8785 canonicalizer rejects them. Mapping keys must be strings
+    for the same reason, so a handle cannot hide as a key either. Container
+    identities are tracked so a cyclic value fails as a controlled validation
+    error instead of a ``RecursionError``. Every accepted value is rebuilt as
+    a plain value (``_plain_leaf``/``_plain_path``), so a ``str``, ``Path``,
+    or container subclass cannot carry hidden state into stage context.
+    """
+    if isinstance(value, SnapshotHandle):
+        msg = (
+            f"workflow input '{path}' contains an OpaqueSnapshotHandle; snapshot "
+            "handles are runtime-only capabilities and cannot be workflow values"
+        )
+        raise WorkflowValidationError(msg)
+    if type(value) in _PLAIN_PATH_TYPES:
+        return _plain_path(value)
+    leaf = _plain_leaf(value)
+    if leaf is not _MISSING:
+        if isinstance(leaf, float) and not math.isfinite(leaf):
+            msg = (
+                f"workflow input '{path}' is a non-finite number; workflow "
+                "inputs are JSON-shaped and JCS rejects non-finite numbers"
+            )
+            raise WorkflowValidationError(msg)
+        if isinstance(leaf, str) and not _check_string_utf8(leaf):
+            msg = (
+                f"workflow input '{path}' contains invalid Unicode (lone "
+                "surrogate); workflow inputs are JSON-shaped"
+            )
+            raise WorkflowValidationError(msg)
+        return leaf
+    if isinstance(value, (set, frozenset)):
+        kind = "frozenset" if isinstance(value, frozenset) else "set"
+        msg = (
+            f"workflow input '{path}' is a {kind}; workflow "
+            "inputs are JSON-shaped, and an unordered set has no canonical form"
+        )
+        raise WorkflowValidationError(msg)
+    seen: set[int] = _seen if _seen is not None else set()
+    if isinstance(value, Mapping):
+        mapping = cast("Mapping[object, object]", value)
+        container_id = id(mapping)
+        if container_id in seen:
+            msg = f"workflow input '{path}' contains a cyclic mapping"
+            raise WorkflowValidationError(msg)
+        seen.add(container_id)
+        try:
+            normalized: dict[str, Any] = {}
+            for key, item in mapping.items():
+                if not isinstance(key, str):
+                    msg = (
+                        f"workflow input '{path}' has a non-string mapping key "
+                        f"({type(key).__name__}); workflow inputs are JSON-shaped"
+                    )
+                    raise WorkflowValidationError(msg)
+                key_str = _plain_str(key)
+                if not _check_string_utf8(key_str):
+                    msg = (
+                        f"workflow input '{path}' has a mapping key containing "
+                        "invalid Unicode (lone surrogate); workflow inputs are "
+                        "JSON-shaped"
+                    )
+                    raise WorkflowValidationError(msg)
+                normalized[key_str] = _normalize_workflow_input(
+                    item, path=f"{path}.{key_str}", _seen=seen
+                )
+            return normalized
+        finally:
+            seen.discard(container_id)
+    if isinstance(value, (list, tuple)):
+        sequence = cast("Iterable[object]", value)
+        container_id = id(sequence)
+        if container_id in seen:
+            msg = f"workflow input '{path}' contains a cyclic sequence"
+            raise WorkflowValidationError(msg)
+        seen.add(container_id)
+        try:
+            items = [
+                _normalize_workflow_input(item, path=f"{path}[{index}]", _seen=seen)
+                for index, item in enumerate(sequence)
+            ]
+        finally:
+            seen.discard(container_id)
+        return items if isinstance(value, list) else tuple(items)
+    # The input tree is JSON-shaped (plus ordinary ``pathlib`` paths), so any
+    # other leaf is a runtime capability object the compiler never described.
+    # ``AdmittedSubject`` is the sharp case: it carries the evidence-named
+    # snapshot handle, so accepting it would hand a model- or prompt-driven
+    # stage the opaque token the input check exists to exclude. A custom
+    # ``os.PathLike`` (or a ``Path`` subclass defined outside ``pathlib``) is
+    # refused for the same reason: it can carry arbitrary state, including a
+    # handle, while passing an ``os.PathLike`` check. Path-typed inputs are
+    # canonicalized to plain ``Path`` values by ``_coerce_path_inputs`` before
+    # this check runs.
+    msg = (
+        f"workflow input '{path}' has non-JSON-shaped type {type(value).__name__}; "
+        "workflow inputs may contain only JSON values, ordinary pathlib paths, "
+        "and their containers, so a runtime capability object cannot enter "
+        "stage or model context"
+    )
+    raise WorkflowValidationError(msg)
+
+
+def _normalize_json_value(value: Any, *, field_name: str, stage_id: str) -> Any:
+    """Check a JSON output value and rebuild it as plain values in one pass.
+
+    Each container is iterated exactly once, so a stateful ``list``/``dict``
+    subclass cannot yield safe values to a checking pass and a different value
+    (for example a ``SnapshotHandle``) to a rebuilding pass. Non-finite
+    numbers, invalid Unicode, non-string keys, and any leaf that is not a JSON
+    value are rejected instead of passed through.
+    """
+    leaf = _plain_leaf(value)
+    if leaf is not _MISSING:
+        if isinstance(leaf, str) and not _check_string_utf8(leaf):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': "
+                "string contains invalid Unicode (lone surrogate)"
+            )
+            raise StageOutputValidationError(msg)
+        if isinstance(leaf, float) and not math.isfinite(leaf):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': "
+                f"expected JSON-safe value, got {type(value).__name__}"
+            )
+            raise StageOutputValidationError(msg)
+        return leaf
+    if isinstance(value, dict):
+        mapping = cast("dict[object, object]", value)
+        normalized: dict[str, Any] = {}
+        for key, item in mapping.items():
+            if not isinstance(key, str) or not _check_string_utf8(key):
+                msg = (
+                    f"Stage '{stage_id}' output field '{field_name}': "
+                    f"expected JSON-safe value, got {type(key).__name__}"
+                )
+                raise StageOutputValidationError(msg)
+            normalized[_plain_str(key)] = _normalize_json_value(
+                item, field_name=field_name, stage_id=stage_id
+            )
+        return normalized
+    if isinstance(value, (list, tuple)):
+        sequence = cast("list[object] | tuple[object, ...]", value)
+        items = [
+            _normalize_json_value(item, field_name=field_name, stage_id=stage_id)
+            for item in sequence
+        ]
+        return items if isinstance(value, list) else tuple(items)
+    msg = (
+        f"Stage '{stage_id}' output field '{field_name}': "
+        f"expected JSON-safe value, got {type(value).__name__}"
+    )
+    raise StageOutputValidationError(msg)
+
+
+def _normalize_write_value(value: Any, write_type: str, field_name: str, stage_id: str) -> Any:
+    """Check one stage output value and rebuild it as a plain value.
+
+    Type checking and rebuilding happen in the same pass, and every container
+    is iterated exactly once, so a stateful subclass cannot present one value
+    to a checking pass and another to the rebuild. Accepted values are plain;
+    wrong or unrecognized values raise ``StageOutputValidationError`` with the
+    same wording as ``_validate_write_type``.
+    """
+    if write_type == "string":
+        if not isinstance(value, str):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': expected str, "
+                f"got {type(value).__name__}"
+            )
+            raise StageOutputValidationError(msg)
+        plain = _plain_str(value)
+        if not _check_string_utf8(plain):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': "
+                "string contains invalid Unicode (lone surrogate)"
+            )
+            raise StageOutputValidationError(msg)
+        return plain
+    if write_type == "bool":
+        if type(value) is not bool:
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': expected bool, "
+                f"got {type(value).__name__}"
+            )
+            raise StageOutputValidationError(msg)
+        return value
+    if write_type == "path":
+        if not isinstance(value, Path):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': expected Path, "
+                f"got {type(value).__name__}"
+            )
+            raise StageOutputValidationError(msg)
+        try:
+            return _plain_path(value)
+        except (TypeError, ValueError) as exc:
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': "
+                f"expected Path, got {type(value).__name__} ({exc})"
+            )
+            raise StageOutputValidationError(msg) from exc
+    if write_type == "string[]":
+        if not isinstance(value, list):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': expected list[str], "
+                f"got {type(value).__name__}"
+            )
+            raise StageOutputValidationError(msg)
+        items: list[str] = []
+        for item in cast("list[object]", value):
+            if not isinstance(item, str):
+                msg = (
+                    f"Stage '{stage_id}' output field '{field_name}': expected list[str] "
+                    f"but contains non-string elements"
+                )
+                raise StageOutputValidationError(msg)
+            plain = _plain_str(item)
+            if not _check_string_utf8(plain):
+                msg = (
+                    f"Stage '{stage_id}' output field '{field_name}': "
+                    "string contains invalid Unicode (lone surrogate)"
+                )
+                raise StageOutputValidationError(msg)
+            items.append(plain)
+        return items
+    if write_type == "number":
+        # accept int/float, reject bool (bool subclasses int)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': expected int/float (number), "
+                f"got {type(value).__name__}"
+            )
+            raise StageOutputValidationError(msg)
+        if type(value) is int or type(value) is float:
+            plain = value
+        elif isinstance(value, int):
+            plain = int.__int__(value)
+        else:
+            plain = float.__float__(value)
+        # The output value is canonicalized (RFC 8785) for stage context,
+        # events, terminal results, and verifier evidence; JCS rejects
+        # non-finite numbers, so the boundary must refuse them here instead of
+        # letting a raw ``ValueError`` escape from canonicalization later.
+        if isinstance(plain, float) and not math.isfinite(plain):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': "
+                f"expected finite number, got {plain!r}"
+            )
+            raise StageOutputValidationError(msg)
+        return plain
+    if write_type == "json":
+        return _normalize_json_value(value, field_name=field_name, stage_id=stage_id)
+    msg = f"Stage '{stage_id}' output field '{field_name}': unsupported type '{write_type}'"
+    raise StageOutputValidationError(msg)
 
 
 def _resolve_read_ref(
@@ -1762,6 +3639,12 @@ def _validate_write_type(value: Any, write_type: str, field_name: str, stage_id:
             msg = (
                 f"Stage '{stage_id}' output field '{field_name}': expected int/float (number), "
                 f"got {type(value).__name__}"
+            )
+            raise StageOutputValidationError(msg)
+        if isinstance(value, float) and not math.isfinite(value):
+            msg = (
+                f"Stage '{stage_id}' output field '{field_name}': "
+                f"expected finite number, got {value!r}"
             )
             raise StageOutputValidationError(msg)
     elif write_type == "json":

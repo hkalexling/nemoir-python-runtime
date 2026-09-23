@@ -26,6 +26,10 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from nemoir_runtime.canonical import hash_record, sha256_tag
+from nemoir_runtime.capabilities import (
+    FS_WRITE_EDIT_EXACT_DESCRIPTOR,
+    FS_WRITE_EXACT_DESCRIPTOR,
+)
 from nemoir_runtime.contract_trace import (
     KIND_EFFECT_CONFIRMATION,
     KIND_EFFECT_DESCRIPTOR,
@@ -40,9 +44,13 @@ from nemoir_runtime.effects import (
     EffectMediator,
     PreparedEffect,
 )
-from nemoir_runtime.errors import ContractDeniedError, PolicyDeniedError
+from nemoir_runtime.errors import ContractDeniedError, PolicyDeniedError, WorkflowValidationError
 from nemoir_runtime.official_tools import write_file
 from nemoir_runtime.runtime import (
+    ConfirmationSpec,
+    ContractHostConfig,
+    ContractPolicySpec,
+    ContractSpec,
     ExprSpec,
     InputSpec,
     PolicySpec,
@@ -650,27 +658,73 @@ async def test_runtime_without_effect_contract_keeps_boolean_confirmation(
     assert CONFIRMATION_BINDING_EXACT_DESCRIPTOR not in messages[0]
 
 
-@pytest.mark.skip(
-    reason=(
-        "W2 gate: enable with the Python target flip (handoff item 3). Requires "
-        "WorkflowManifest to carry the contract features and artifact hash and "
-        "PolicySpec to carry the compiler-synthesized confirmation binding."
-    )
-)
+# ---------------------------------------------------------------------------
+# 9. A version-bound artifact never falls back to boolean confirmation (P5)
+# ---------------------------------------------------------------------------
+
+
 def test_vbs_manifest_without_matching_effect_contract_is_rejected() -> None:
     """A contract-bearing manifest must not run under boolean confirmation.
 
     Once generated manifests thread the contract, ``WorkflowRuntime`` must
-    reject a ``version_bound_subjects/v1`` manifest unless an ``EffectContract``
-    whose ``ir_sha256`` matches the manifest's artifact hash is configured, and
-    must never fall back to boolean confirmation for a policy the compiler
-    bound to ``exact_descriptor``. Flipping ``python_target_support`` without
-    this guard is the silent downgrade the spec forbids.
+    reject a ``version_bound_subjects/v1`` manifest unless the artifact carries
+    the compiler-synthesized ``exact_descriptor`` binding for every
+    confirmation-protected policy, and must never fall back to boolean
+    confirmation for a policy the compiler bound to ``exact_descriptor``.
+    Rejecting construction is the fail-closed form; the generated-package path
+    is exercised by ``tests/test_w2_generated_contract.py``.
     """
+    incomplete = ContractSpec(
+        ir_sha256=IR_SHA256,
+        required_features=("obligation_freshness/v1", "version_bound_subjects/v1"),
+    )
+    with pytest.raises(WorkflowValidationError, match="exact_descriptor"):
+        WorkflowRuntime(
+            manifest=_manifest(),
+            tools=ToolRegistry([]),
+            stage_executor=_WriteExecutor({}),
+            contract=incomplete,
+        )
+
+    # The compiler-synthesized binding lets the same shape construct; the
+    # mediator then resolves operations from the artifact's closed set. The
+    # confirmation names the complete catalog set for the capability, as the
+    # compiler requires: a partial set is now rejected during construction.
+    complete = ContractSpec(
+        ir_sha256=IR_SHA256,
+        required_features=("obligation_freshness/v1", "version_bound_subjects/v1"),
+        effect_profiles=(FS_WRITE_EDIT_EXACT_DESCRIPTOR, FS_WRITE_EXACT_DESCRIPTOR),
+        confirmations=(
+            ContractPolicySpec(
+                policy_id=POLICY_ID,
+                confirmation=ConfirmationSpec(
+                    binding="exact_descriptor",
+                    profile_ids=(
+                        FS_WRITE_EDIT_EXACT_DESCRIPTOR.profile_id,
+                        FS_WRITE_EXACT_DESCRIPTOR.profile_id,
+                    ),
+                ),
+            ),
+        ),
+    )
+    manifest = _manifest()
+    root = Path("/tmp") / "nemoir-vbs-confirmation-guard"
+    runtime = WorkflowRuntime(
+        manifest=manifest,
+        tools=_registry(write_calls=[], confirm=_always_true),
+        stage_executor=_WriteExecutor({}),
+        contract=complete,
+        host_config=ContractHostConfig(roots={}, effect_workspace_root=root),
+    )
+    assert runtime is not None
+
+
+async def _always_true(_message: str) -> bool:
+    return True
 
 
 # ---------------------------------------------------------------------------
-# 9. The confirmation decision itself is ledger-attributable (spec §8.7)
+# 10. The confirmation decision itself is ledger-attributable (spec §8.7)
 # ---------------------------------------------------------------------------
 
 
@@ -725,7 +779,7 @@ async def test_declined_confirmation_is_recorded_in_the_contract_ledger(
 
 
 # ---------------------------------------------------------------------------
-# 10. No catalog profile means no descriptor, so the confirmation must deny
+# 11. No catalog profile means no descriptor, so the confirmation must deny
 # ---------------------------------------------------------------------------
 
 

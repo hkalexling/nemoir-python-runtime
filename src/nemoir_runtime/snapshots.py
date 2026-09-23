@@ -253,7 +253,12 @@ class SnapshotStore:
                 f"subject provider '{provider.provider_id}' is not linked to class "
                 f"'{class_id}' (provider_id == class_id, spec §1.2)"
             )
-            raise ContractDeniedError(_DIAGNOSTIC_PROVIDER_LINKAGE, msg, class_id=class_id)
+            raise ContractDeniedError(
+                _DIAGNOSTIC_PROVIDER_LINKAGE,
+                msg,
+                class_id=class_id,
+                provider_id=provider.provider_id,
+            )
         try:
             capture = capture_source_tree(root, provider)
             selected = select_entries(provider, capture.entries)
@@ -261,7 +266,12 @@ class SnapshotStore:
             self._record_snapshot_failure(
                 class_id, exc.diagnostic, canonicalizer_version=provider.canonicalizer_version
             )
-            raise ContractDeniedError(exc.diagnostic, exc.message, class_id=class_id) from exc
+            raise ContractDeniedError(
+                exc.diagnostic,
+                exc.message,
+                class_id=class_id,
+                provider_id=provider.provider_id,
+            ) from exc
         contents = {entry.path: capture.contents[entry.path] for entry in selected}
         record = _SnapshotRecord(
             class_id=class_id,
@@ -316,6 +326,7 @@ class SnapshotStore:
                 _DIAGNOSTIC_SNAPSHOT_FAILURE,
                 msg,
                 class_id=record.class_id,
+                provider_id=record.provider_id,
                 observed=record.subject_version,
                 binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
             ) from exc
@@ -361,6 +372,21 @@ class SnapshotStore:
         """Return the latest accepted evidence for a class, if any."""
         return self._evidence.get(class_id)
 
+    def invalidate_evidence(self, class_id: str) -> None:
+        """Discard the class's current evidence because it was invalidated.
+
+        The generated runtime calls this after a successful stage that declares
+        ``invalidates`` for the class, so the next commit finds no *current*
+        evidence and denies ``NIR-EC014``. The store itself stays
+        declaration-independent (spec §6.3): it clears whatever evidence the
+        caller names and never reads ``invalidates``. Stored snapshots are
+        untouched — only the accepted-evidence pointer is dropped — so a later
+        verifier run records fresh evidence for the new subject version.
+        Like every other store operation it refuses after ``close``.
+        """
+        self._require_open()
+        self._evidence.pop(class_id, None)
+
     def admit_commit(self, class_id: str, snapshot_handle: object) -> CommitAdmission:
         """Admit a protected commit only against the evidence-named handle.
 
@@ -373,12 +399,126 @@ class SnapshotStore:
 
         Every outcome is recorded on the optional trace sink before it is
         returned or raised, so the decision and the versions compared are
-        attributable to the same run and IR as the evidence.
+        attributable to the same run and IR as the evidence. Multi-class
+        callers resolve every class with :meth:`resolve_commit` and then
+        record the batch through :meth:`record_admitted`, so a later denial
+        cannot leave an earlier class partially admitted (spec §8.3.1 step 2).
+        """
+        admission = self.resolve_commit(class_id, snapshot_handle)
+        self.record_admitted(class_id, admission)
+        return admission
+
+    def resolve_commit(self, class_id: str, snapshot_handle: object) -> CommitAdmission:
+        """Validate a commit admission without recording the admitted outcome.
+
+        Applies the same fixed order as :meth:`_admit_commit` and raises the
+        same denials, but only a denial is traced here: it is the decision the
+        store enforced, and it is the only decision a failed multi-class batch
+        produces. The admitted decision is recorded later, once every class in
+        the batch has resolved.
         """
         self._require_open()
         try:
-            admission = self._admit_commit(class_id, snapshot_handle)
+            return self._admit_commit(class_id, snapshot_handle)
         except ContractDeniedError as exc:
+            self._trace_commit_decision(
+                class_id=class_id,
+                outcome="denied",
+                diagnostic=exc.diagnostic,
+                expected_subject_version=exc.expected_subject_version,
+                observed_subject_version=_digest_or_none(exc.observed),
+            )
+            raise
+
+    def record_admitted(self, class_id: str, admission: CommitAdmission) -> None:
+        """Record the admitted decision for an admission already resolved.
+
+        The admission is revalidated against the store's *current* accepted
+        evidence: it must be the exact evidence object the store currently
+        holds for the class, name the same snapshot handle and subject version,
+        and carry this store's run and contract IR. A token resolved before an
+        invalidation or re-verification, a token replayed from another run or
+        store, and a fabricated :class:`CommitAdmission` that merely carries a
+        local handle are all denied, so the ``resolve_commit``/``record_admitted``
+        split cannot record a stale admission. Like every other store
+        operation it refuses after ``close``.
+        """
+        self._require_open()
+
+        def _record() -> None:
+            """Revalidate the token against current evidence and record it."""
+            current = self._evidence.get(class_id)
+            # The comparison fields follow ``resolve_commit``: the store's
+            # current accepted evidence is the expected side, and the presented
+            # token is the observed side. A token resolved before a
+            # re-verification (A replayed after B) must not read as though the
+            # store expected A and observed B.
+            expected_version = current.subject_version if current is not None else None
+            if (
+                admission.class_id != class_id
+                or admission.binding != COMMIT_BINDING_SNAPSHOT_HANDLE
+            ):
+                msg = (
+                    f"admission for class '{class_id}' does not describe a snapshot-bound "
+                    f"admission of this class (presented class '{admission.class_id}', "
+                    f"binding '{admission.binding}')"
+                )
+                raise ContractDeniedError(
+                    _DIAGNOSTIC_BAD_HANDLE,
+                    msg,
+                    class_id=class_id,
+                    expected_subject_version=expected_version,
+                    observed=admission.subject_version,
+                    binding=admission.binding,
+                )
+            if (
+                current is None
+                or current is not admission.evidence
+                or current.snapshot_handle is not admission.snapshot_handle
+                or current.subject_version != admission.subject_version
+                or current.run_id != self._run_id
+                or current.ir_sha256 != self._ir_sha256
+            ):
+                msg = (
+                    f"admission for class '{class_id}' does not match this store's "
+                    "current accepted evidence; a stale, replayed, or fabricated "
+                    "admission cannot be recorded"
+                )
+                raise ContractDeniedError(
+                    _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE,
+                    msg,
+                    class_id=class_id,
+                    expected_subject_version=expected_version,
+                    observed=admission.subject_version,
+                    binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+                )
+            record = self._require_record(
+                admission.snapshot_handle,
+                class_id=class_id,
+                expected_subject_version=admission.subject_version,
+            )
+            if record.class_id != class_id or record.subject_version != admission.subject_version:
+                msg = (
+                    f"admission for class '{class_id}' does not match this store's snapshot record"
+                )
+                raise ContractDeniedError(
+                    _DIAGNOSTIC_BAD_HANDLE,
+                    msg,
+                    class_id=class_id,
+                    expected_subject_version=record.subject_version,
+                    observed=admission.subject_version,
+                    binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+                )
+
+        try:
+            _record()
+        except ContractDeniedError as exc:
+            # Every outcome is traced, including the stale, replayed, or
+            # fabricated denials a direct ``resolve_commit``/``record_admitted``
+            # caller reaches: a refused record call must leave a denied
+            # decision in the ledger, not only the admitted decisions that
+            # follow a successful record, and its comparison fields are
+            # attributable to this run and IR like ``resolve_commit``'s.
             self._trace_commit_decision(
                 class_id=class_id,
                 outcome="denied",
@@ -393,7 +533,6 @@ class SnapshotStore:
             expected_subject_version=admission.subject_version,
             observed_subject_version=admission.subject_version,
         )
-        return admission
 
     def _admit_commit(self, class_id: str, snapshot_handle: object) -> CommitAdmission:
         """Apply the fixed admission order and return the admission."""
@@ -430,7 +569,11 @@ class SnapshotStore:
         # unbound, and is reported as NIR-EC012; a same-version second snapshot
         # is reported as NIR-EC014, because identity, not equality, gates the
         # headline mode.
-        record = self._require_record(snapshot_handle)
+        record = self._require_record(
+            snapshot_handle,
+            class_id=class_id,
+            expected_subject_version=evidence.subject_version,
+        )
         if record.subject_version != evidence.subject_version:
             msg = (
                 f"commit for class '{class_id}' presented subject version "
@@ -490,7 +633,13 @@ class SnapshotStore:
             msg = "SnapshotStore is closed"
             raise RuntimeError(msg)
 
-    def _require_record(self, snapshot_handle: object) -> _SnapshotRecord:
+    def _require_record(
+        self,
+        snapshot_handle: object,
+        *,
+        class_id: str | None = None,
+        expected_subject_version: str | None = None,
+    ) -> _SnapshotRecord:
         if isinstance(snapshot_handle, SnapshotHandle):
             record = self._records.get(snapshot_handle)
             if record is not None:
@@ -502,6 +651,8 @@ class SnapshotStore:
         raise ContractDeniedError(
             _DIAGNOSTIC_BAD_HANDLE,
             msg,
+            class_id=class_id,
+            expected_subject_version=expected_subject_version,
             observed=_describe_candidate(snapshot_handle),
             binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
         )
@@ -531,9 +682,18 @@ class SnapshotStore:
         digests: dict[str, str] = {}
         for name in declared_outputs:
             value = result[name]
+            # A ``path``-typed stage output is validated as a ``Path`` (spec §1),
+            # but evidence fields are canonical JSON values; the path's string
+            # form is its canonical JSON value.
+            if isinstance(value, Path):
+                value = str(value)
             try:
                 canonical = to_canonical_bytes(value)
-            except TypeError as exc:
+            except (TypeError, ValueError) as exc:
+                # ``TypeError`` is an unsupported value shape; ``ValueError``
+                # is a value JCS refuses (a non-finite number or lone
+                # surrogate) that an output type accepted. Both are boundary
+                # failures, not raw canonicalizer errors.
                 msg = (
                     f"verifier '{verifier_id}' output '{name}' is not a canonical JSON value: {exc}"
                 )

@@ -11,6 +11,15 @@ pick the tools they need and add them to their own ``ToolRegistry``::
 Official tools validate inputs and perform the operation.  They do **not**
 enforce workflow policy — path containment, write confirmation, shell
 allowlists, and similar authorization remain owned by NemoIR policies.
+
+Verifier isolation is different: when ``ToolContext.verifier_root`` is set, the
+runtime has already materialized the immutable subject snapshot and the tool
+must operate inside that sandbox instead of the live workspace.  Path tools
+resolve relative paths against the sandbox and refuse any path that escapes
+it, and ``run_shell`` spawns with the sandbox as its working directory.  The
+sandbox is a working-directory boundary, not an OS sandbox: a shell command
+can still name absolute paths outside it if the host allows that, which is why
+the generated contract keeps verification deterministic and host-owned.
 """
 
 from __future__ import annotations
@@ -71,15 +80,53 @@ class ShellResult:
 
 
 def _resolve_path(path: Path, ctx: ToolContext) -> Path:
-    """Resolve a relative path against ``ctx.inputs[\"cwd\"]`` if present.
+    """Resolve ``path`` against the verifier sandbox or the stage ``cwd``.
 
-    Absolute paths are returned as-is.  This is a convenience — containment
-    is enforced by workflow policies, not by the tool.
+    In verifier mode (``ctx.verifier_root`` is set) the path is resolved
+    inside the immutable snapshot materialization and a path that escapes it
+    is refused: a verifier must inspect and write exactly the object it will
+    attest to, never live state the snapshot never captured.  Outside verifier
+    mode the stage's ``cwd`` input is a convenience — containment is enforced
+    by workflow policies, not by the tool.
     """
+    verifier_root = ctx.verifier_root
+    if verifier_root is not None:
+        return _resolve_in_verifier_root(path, verifier_root)
     cwd = ctx.inputs.get("cwd")
     if cwd is not None and not path.is_absolute():
         return (Path(cwd) / path).resolve()
     return path.resolve()
+
+
+def _resolve_in_verifier_root(path: Path, verifier_root: Path) -> Path:
+    """Resolve ``path`` inside the verifier sandbox and refuse escapes.
+
+    Both the candidate and the sandbox root are resolved (so a symlink placed
+    inside the sandbox cannot escape it, and a platform-symlinked temporary
+    root compares correctly), then the candidate must be the root itself or a
+    descendant of it.
+
+    The refusal is a verifier failure, not a contract denial. The shipped
+    tool holds the isolation boundary; the verifier did not complete, so no
+    evidence is recorded and the run fails before commit admission (spec §8.2;
+    frozen verifier ABI rule 2). ``NIR-EC013`` is reserved for the runtime
+    failing to create or materialize the sandbox, which denies verification
+    before any verifier code runs — and because isolation is a
+    working-directory boundary rather than an OS sandbox (a shell verifier can
+    still name absolute host paths under the trusted-verifier assumption),
+    attributing a shipped-tool refusal as a contract-level isolation failure
+    would claim detection the runtime does not have.
+    """
+    root = verifier_root.resolve()
+    candidate = path if path.is_absolute() else root / path
+    resolved = candidate.resolve()
+    if resolved != root and root not in resolved.parents:
+        msg = (
+            f"path '{path}' escapes the verifier snapshot root '{root}'; a "
+            "verifier may only read and write inside its materialized snapshot"
+        )
+        raise ValueError(msg)
+    return resolved
 
 
 # ------------------------------------------------------------------
@@ -215,8 +262,11 @@ async def run_shell(
     max_timeout = 300.0
     effective_timeout = min(timeout, max_timeout) if timeout > 0 else max_timeout
 
-    cwd = ctx.inputs.get("cwd")
-    cwd_str = str(cwd) if cwd is not None else str(Path.cwd())
+    if ctx.verifier_root is not None:
+        cwd_str = str(ctx.verifier_root.resolve())
+    else:
+        cwd = ctx.inputs.get("cwd")
+        cwd_str = str(cwd) if cwd is not None else str(Path.cwd())
 
     try:
         proc = await asyncio.create_subprocess_shell(

@@ -36,12 +36,16 @@ from nemoir_runtime import (
     GuardSpec,
     PublishSnapshotSpec,
     SnapshotHandle,
+    StageExecutionSpec,
     StageSpec,
     SubjectProvider,
+    Tool,
+    ToolContext,
     ToolRegistry,
     TransitionSpec,
     WorkflowManifest,
     WorkflowRuntime,
+    WriteSpec,
     resolve_provider_root,
     verify_ir_sha256,
 )
@@ -94,28 +98,83 @@ def _contract_spec(ir_sha256: str, provider: SubjectProvider) -> ContractSpec:
     )
 
 
+def _logical_contract_spec(ir_sha256: str, provider: SubjectProvider) -> ContractSpec:
+    """The frozen fixture's contract without the P6 publication operation.
+
+    P5 enforces snapshot-bound logical commits and deliberately rejects
+    ``fs.publish_snapshot``; this is the generated shape a P5 runtime accepts.
+    """
+    return ContractSpec(
+        ir_sha256=ir_sha256,
+        required_features=("obligation_freshness/v1", "version_bound_subjects/v1"),
+        subject_providers=(provider,),
+        effect_profiles=(FS_WRITE_EDIT_EXACT_DESCRIPTOR, FS_WRITE_EXACT_DESCRIPTOR),
+        stages=(
+            ContractStageSpec(stage_id="Apply", invalidates=("candidate",)),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(
+                stage_id="Accept",
+                commit_requires=("candidate",),
+                commit_binding="snapshot_handle",
+            ),
+        ),
+        confirmations=(
+            ContractPolicySpec(
+                policy_id="before fs.write(path, content) requires user.confirm",
+                confirmation=ConfirmationSpec(
+                    binding="exact_descriptor",
+                    profile_ids=(
+                        "fs.write/edit/exact_descriptor",
+                        "fs.write/exact_descriptor",
+                    ),
+                ),
+            ),
+        ),
+    )
+
+
 def _base_manifest() -> WorkflowManifest:
     return WorkflowManifest(
         workflow_id="CandidateReview",
-        entry_stage_id="Start",
+        entry_stage_id="Apply",
         exit_stage_ids=frozenset({"Accept"}),
         inputs=(),
-        capabilities=frozenset(),
+        capabilities=frozenset({"os.shell"}),
         policies=(),
         stages=(
             StageSpec(
-                id="Start",
+                id="Apply",
                 prompt="",
                 reads=(),
                 writes=(),
                 requires=frozenset(),
                 transitions=(
                     TransitionSpec(
-                        to="Accept",
+                        to="Evaluate",
                         priority=0,
                         reason="fallthrough",
                         guard=GuardSpec(kind="always"),
                     ),
+                ),
+            ),
+            StageSpec(
+                id="Evaluate",
+                prompt="",
+                reads=(),
+                writes=(WriteSpec(name="passed", type="bool", optional=False),),
+                requires=frozenset({"os.shell"}),
+                transitions=(
+                    TransitionSpec(
+                        to="Accept",
+                        priority=0,
+                        reason="passed",
+                        guard=GuardSpec(kind="always"),
+                    ),
+                ),
+                execution=StageExecutionSpec(
+                    kind="tool",
+                    capability="os.shell",
+                    args={"command": ExprSpec(kind="literal", type="string", value="./verify")},
                 ),
             ),
             StageSpec(
@@ -127,6 +186,27 @@ def _base_manifest() -> WorkflowManifest:
                 transitions=(),
             ),
         ),
+    )
+
+
+def _base_tools() -> ToolRegistry:
+    """A registry satisfying the base manifest's deterministic verifier."""
+
+    async def shell(*, command: str, ctx: ToolContext) -> dict[str, Any]:
+        del command, ctx
+        return {"passed": True}
+
+    return ToolRegistry(
+        [
+            Tool(
+                name="shell",
+                capability="os.shell",
+                description="deterministic verifier",
+                input_schema={"command": str},
+                handler=shell,
+                output_schema={"passed": bool},
+            ),
+        ]
     )
 
 
@@ -201,9 +281,9 @@ def test_contract_host_config_rejects_bad_root_mappings(tmp_path: Path) -> None:
 
 def test_workflow_runtime_requires_host_config_for_contract_manifests(tmp_path: Path) -> None:
     provider = _frozen_provider()
-    contract = _contract_spec("sha256:" + "0" * 64, provider)
+    contract = _logical_contract_spec("sha256:" + "0" * 64, provider)
     manifest = _base_manifest()
-    tools = ToolRegistry([])
+    tools = _base_tools()
     executor = DeterministicStageExecutor(tools=tools, tool_for_stage={})
 
     with pytest.raises(WorkflowValidationError, match="host configuration"):
@@ -232,6 +312,19 @@ def test_workflow_runtime_requires_host_config_for_contract_manifests(tmp_path: 
         host_config=config,
     )
     assert runtime is not None
+
+    # P5 enforces logical commits only: a publication-bearing contract is
+    # rejected in the runtime too, so a hand-built manifest cannot reach the
+    # P6 operation before it exists (spec §8.3.1 step 4; target support owns
+    # the same rejection at compile time).
+    with pytest.raises(WorkflowValidationError, match=r"fs\.publish_snapshot"):
+        WorkflowRuntime(
+            manifest=manifest,
+            tools=tools,
+            stage_executor=executor,
+            contract=_contract_spec("sha256:" + "0" * 64, provider),
+            host_config=config,
+        )
 
     # A config without a contract cannot be validated and fails closed.
     with pytest.raises(WorkflowValidationError, match="requires a contract"):
@@ -262,11 +355,12 @@ def test_workflow_runtime_requires_host_config_for_effect_only_contracts(tmp_pat
     start without a trusted effect workspace root.
     """
     manifest = _base_manifest()
-    tools = ToolRegistry([])
+    tools = _base_tools()
     executor = DeterministicStageExecutor(tools=tools, tool_for_stage={})
 
     effect_only = ContractSpec(
         ir_sha256="sha256:" + "0" * 64,
+        required_features=("obligation_freshness/v1", "version_bound_subjects/v1"),
         effect_profiles=(FS_WRITE_EXACT_DESCRIPTOR,),
     )
     with pytest.raises(WorkflowValidationError, match="host configuration"):
@@ -309,13 +403,17 @@ def test_workflow_runtime_requires_host_config_for_effect_only_contracts(tmp_pat
         contract=effect_only,
         host_config=config,
     )
-    WorkflowRuntime(
-        manifest=manifest,
-        tools=tools,
-        stage_executor=executor,
-        contract=publication_only,
-        host_config=config,
-    )
+    # A publication-only artifact needs the effect root for the same reason,
+    # but P5 cannot preserve the operation yet: the host configuration check
+    # fires first, then the unimplemented-operation rejection (NIR-EC011).
+    with pytest.raises(WorkflowValidationError, match=r"fs\.publish_snapshot"):
+        WorkflowRuntime(
+            manifest=manifest,
+            tools=tools,
+            stage_executor=executor,
+            contract=publication_only,
+            host_config=config,
+        )
 
     # A provider-less, effect-free contract needs no host configuration.
     WorkflowRuntime(

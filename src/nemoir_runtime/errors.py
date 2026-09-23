@@ -70,8 +70,11 @@ class ContractDeniedError(NemoIRRuntimeError):
 
     The remaining fields carry the comparison the denial is about so the
     runtime can report it without leaking subject bytes or effect arguments
-    (spec §8.4; provider and commit-edge attribution arrive with the generated
-    runtime ABI in W2).
+    (spec §8.4). ``class_id``, ``provider_id``, ``expected_subject_version``,
+    and ``commit_edge`` are completed by the generated runtime, which knows
+    which class and stage preceded the protected commit and which provider
+    owns the denied class; a denial raised at the store or mediator boundary
+    may leave some of them unset until that enrichment.
     """
 
     def __init__(
@@ -86,6 +89,8 @@ class ContractDeniedError(NemoIRRuntimeError):
         policy_id: str | None = None,
         permit_id: str | None = None,
         expected_effect_id: str | None = None,
+        provider_id: str | None = None,
+        commit_edge: str | None = None,
     ) -> None:
         super().__init__(f"{diagnostic} {message}")
         self.diagnostic = diagnostic
@@ -97,6 +102,45 @@ class ContractDeniedError(NemoIRRuntimeError):
         self.policy_id = policy_id
         self.permit_id = permit_id
         self.expected_effect_id = expected_effect_id
+        self.provider_id = provider_id
+        self.commit_edge = commit_edge
+        # Set by ``WorkflowRuntime`` when a commit denial terminates a
+        # contract-bearing run: the logical terminal record (spec §8.3.1 step
+        # 7). Typed as ``object`` because ``errors`` cannot import the runtime
+        # that defines ``CommitResult`` (cycle); callers read it as
+        # ``nemoir_runtime.runtime.CommitResult``.
+        self.commit_result: object | None = None
+
+    def with_commit_context(
+        self,
+        *,
+        class_id: str | None = None,
+        provider_id: str | None = None,
+        expected_subject_version: str | None = None,
+        commit_edge: str | None = None,
+        binding: str | None = None,
+    ) -> ContractDeniedError:
+        """Attach generated-runtime commit attribution to a denial, in place.
+
+        The store and mediator deny at their own boundary and do not know the
+        workflow stage that preceded the commit; the generated runtime enriches
+        the denial before it terminates the run so ``NIR-EC012``-``NIR-EC014``
+        can name the class, provider, expected ``subject_version``, observed
+        version or handle, failing predecessor -> commit edge, and binding
+        (spec §8.4). Existing values are never overwritten, so a more specific
+        boundary keeps its own report.
+        """
+        if self.class_id is None:
+            self.class_id = class_id
+        if self.provider_id is None:
+            self.provider_id = provider_id
+        if self.expected_subject_version is None:
+            self.expected_subject_version = expected_subject_version
+        if self.commit_edge is None:
+            self.commit_edge = commit_edge
+        if self.binding is None:
+            self.binding = binding
+        return self
 
 
 class ModelProviderError(NemoIRRuntimeError):

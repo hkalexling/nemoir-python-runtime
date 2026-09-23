@@ -210,7 +210,7 @@ class ContractEventSink(Protocol):
         self,
         *,
         class_id: str,
-        binding: str,
+        binding: str | None,
         outcome: str,
         schema: str,
         canonicalizer_version: str,
@@ -375,7 +375,7 @@ class ContractTrace:
         self,
         *,
         class_id: str,
-        binding: str,
+        binding: str | None,
         outcome: str,
         schema: str,
         canonicalizer_version: str,
@@ -383,7 +383,12 @@ class ContractTrace:
         expected_subject_version: str | None = None,
         observed_subject_version: str | None = None,
     ) -> None:
-        """Record one commit admission decision and the versions compared."""
+        """Record one commit admission decision and the versions compared.
+
+        ``binding`` is the stage's declared commit binding, or ``None`` for a
+        freshness-only commit that declares none; the record must not claim a
+        binding the contract never declared.
+        """
         self._append(
             KIND_COMMIT_DECISION,
             class_id=class_id,
@@ -620,7 +625,7 @@ class ContractTrace:
             if outcome not in COMMIT_OUTCOMES:
                 found.append(f"{where}: invalid commit outcome {outcome!r}")
             binding = record.get("binding")
-            if binding not in COMMIT_BINDINGS:
+            if binding is not None and binding not in COMMIT_BINDINGS:
                 found.append(f"{where}: invalid commit binding {binding!r}")
             if outcome == "denied" and diagnostic is None:
                 found.append(f"{where}: a denied commit must name its diagnostic")

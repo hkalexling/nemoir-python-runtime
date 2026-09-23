@@ -52,7 +52,7 @@ from nemoir_runtime.contract_trace import (
     is_sha256_digest,
     require_trace_identity,
 )
-from nemoir_runtime.errors import ContractDeniedError
+from nemoir_runtime.errors import ContractDeniedError, WorkflowValidationError
 from nemoir_runtime.subjects import Nm1Error, validate_path
 
 if TYPE_CHECKING:
@@ -197,6 +197,8 @@ class EffectMediator:
         ir_sha256: str,
         workspace_root: str | os.PathLike[str],
         trace: ContractEventSink | None = None,
+        profiles: Sequence[EffectProfile] | None = None,
+        confirmations: Mapping[str, ConfirmationSpec] | None = None,
     ) -> None:
         if not run_id:
             msg = "run_id must be non-empty"
@@ -217,8 +219,31 @@ class EffectMediator:
         if not self._workspace_root.is_absolute():
             msg = "workspace_root must be an absolute path resolved by host configuration"
             raise ValueError(msg)
+        # A generated artifact carries the closed set of operations the
+        # compiler snapshotted for its confirmation-reached capabilities
+        # (spec §8.4); resolution must never fall back to the wider released
+        # catalog for such an artifact. ``None`` keeps the released global
+        # catalog for the W1 host-configured compatibility path.
+        self._profiles_by_capability = (
+            None if profiles is None else _index_artifact_profiles(profiles)
+        )
+        self._confirmations = None if confirmations is None else dict(confirmations)
         self._permits: dict[str, _PermitRecord] = {}
         self._sequence = 0
+
+    def capability_has_profile(self, capability: str) -> bool:
+        """Whether this mediator's catalog covers ``capability``.
+
+        For a generated artifact this answers from the emitted
+        ``effect_profiles`` set, not the released global catalog, so a host
+        cannot descriptor-bind a capability the compiler did not snapshot.
+        """
+        return bool(self._profiles_for_capability(capability))
+
+    def _profiles_for_capability(self, capability: str) -> tuple[EffectProfile, ...]:
+        if self._profiles_by_capability is None:
+            return effect_profiles_for_capability(capability)
+        return self._profiles_by_capability.get(capability, ())
 
     # ------------------------------------------------------------------
     # Descriptor construction and display
@@ -310,7 +335,9 @@ class EffectMediator:
             profile
             if profile is not None
             else self._resolve_operation(
-                capability=capability, tool_id=tool_id, tool_params=tool_params
+                capability=capability,
+                tool_id=tool_id,
+                tool_params=tool_params,
             )
         )
         if resolved.capability != capability:
@@ -318,6 +345,7 @@ class EffectMediator:
                 f"effect profile '{resolved.profile_id}' covers capability "
                 f"'{resolved.capability}', not '{capability}'"
             )
+        self._require_confirmation_covers(policy_id, resolved)
         if profile is not None:
             self._require_operation_match(resolved, tool_id=tool_id, tool_params=tool_params)
         if resolved.canonicalizer_version != CANONICALIZER_EW1:
@@ -385,9 +413,12 @@ class EffectMediator:
                 effective[param] = defaults[param]
         return effective
 
-    @staticmethod
     def _resolve_operation(
-        *, capability: str, tool_id: str | None, tool_params: Sequence[str] | None
+        self,
+        *,
+        capability: str,
+        tool_id: str | None,
+        tool_params: Sequence[str] | None,
     ) -> EffectProfile:
         """Select the one catalog operation a mediated call resolves to.
 
@@ -395,9 +426,12 @@ class EffectMediator:
         dispatching tool and the operation is confirmed to bind that tool's
         complete parameter set. A call that matches nothing, or matches more
         than one operation, is denied instead of being confirmed against a
-        partial descriptor (spec §8.5).
+        partial descriptor (spec §8.5). When the mediator was built from a
+        generated artifact, the resolved operation must also be one the
+        compiler bound to this policy (``ConfirmationSpec.profile_ids``), so a
+        confirmation can never authorize an operation outside its closed set.
         """
-        catalog = effect_profiles_for_capability(capability)
+        catalog = self._profiles_for_capability(capability)
         if not catalog:
             _deny(f"capability '{capability}' has no catalog effect profile")
         if tool_id is None:
@@ -419,6 +453,30 @@ class EffectMediator:
         resolved = candidates[0]
         EffectMediator._require_operation_match(resolved, tool_id=tool_id, tool_params=tool_params)
         return resolved
+
+    def _require_confirmation_covers(self, policy_id: str, resolved: EffectProfile) -> None:
+        """Fail closed when a policy's compiled confirmation omits the operation.
+
+        ``ConfirmationSpec.profile_ids`` is the closed set of operations the
+        policy may dispatch under (spec §8.5). The generated runtime builds the
+        mediator with this metadata, so a resolved operation outside the set is
+        a binding violation rather than an ordinary catalog miss. A policy the
+        artifact bound to ``exact_descriptor`` must carry a non-empty set.
+        """
+        if self._confirmations is None:
+            return
+        confirmation = self._confirmations.get(policy_id)
+        if confirmation is None:
+            _deny(
+                f"policy '{policy_id}' has no compiler-synthesized confirmation binding",
+                policy_id=policy_id,
+            )
+        if resolved.profile_id not in confirmation.profile_ids:
+            _deny(
+                f"operation '{resolved.profile_id}' is not in the confirmed closed set for "
+                f"policy '{policy_id}'",
+                policy_id=policy_id,
+            )
 
     @staticmethod
     def _require_operation_match(
@@ -830,6 +888,29 @@ __all__ = [
 def _digest_or_none(value: str | None) -> str | None:
     """Keep a compared effect id only when it is a well-formed digest."""
     return value if is_sha256_digest(value) else None
+
+
+def _index_artifact_profiles(
+    profiles: Sequence[EffectProfile],
+) -> Mapping[str, tuple[EffectProfile, ...]]:
+    """Index a generated artifact's closed operation set by capability.
+
+    Duplicate profile ids are a malformed artifact rather than a host error, so
+    the mediator refuses to build instead of silently keeping one of them
+    (``NIR-EC018``, mirroring the compiler's duplicate-profile rule).
+    """
+    by_capability: dict[str, list[EffectProfile]] = {}
+    seen: set[str] = set()
+    for profile in profiles:
+        if profile.profile_id in seen:
+            msg = (
+                f"NIR-EC018 duplicate effect profile id '{profile.profile_id}' "
+                "in the generated contract"
+            )
+            raise WorkflowValidationError(msg)
+        seen.add(profile.profile_id)
+        by_capability.setdefault(profile.capability, []).append(profile)
+    return MappingProxyType({name: tuple(items) for name, items in by_capability.items()})
 
 
 def _text_or_none(value: object) -> str | None:

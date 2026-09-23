@@ -171,9 +171,7 @@ class SubjectProvider:
             modes=modes,
             canonicalizer_version=canonicalizer_version,
         )
-        _validate_provider(provider)
-        for pattern in (*include, *exclude):
-            validate_pattern(pattern)
+        validate_provider(provider)
         return provider
 
 
@@ -375,7 +373,14 @@ def is_selected(include: Iterable[str], exclude: Iterable[str], path: str) -> bo
     return included and not excluded
 
 
-def _validate_provider(provider: SubjectProvider) -> None:
+def validate_provider(provider: SubjectProvider) -> None:
+    """Validate one provider's full ``nm1`` shape (``NIR-EC009``).
+
+    Public because the runtime re-checks a hand-built artifact's providers at
+    the admission boundary, before a run starts: capture-time validation only
+    runs when a verifier reaches its provider, so a run that exits before its
+    verifier would otherwise never validate the shape.
+    """
     if provider.kind != "source_tree":
         _invalid(
             f"canonicalizer '{CANONICALIZER_NM1}' supports only 'source_tree' providers, "
@@ -393,6 +398,8 @@ def _validate_provider(provider: SubjectProvider) -> None:
         _invalid("provider id and root id must be non-empty")
     if provider.modes not in ("include", "exclude"):
         _invalid(f"unknown mode policy '{provider.modes}'")
+    for pattern in (*provider.include, *provider.exclude):
+        validate_pattern(pattern)
 
 
 def _validate_content_digest(entry: Nm1Entry) -> None:
@@ -417,11 +424,9 @@ def select_entries(
     path order (rule 4). Malformed input raises ``NIR-EC009``; an empty
     selection or duplicate selected path raises ``NIR-EC013``.
     """
-    _validate_provider(provider)
+    validate_provider(provider)
     include = list(provider.include)
     exclude = list(provider.exclude)
-    for pattern in (*include, *exclude):
-        validate_pattern(pattern)
 
     materialized = list(entries)
     for entry in materialized:
@@ -449,7 +454,7 @@ def canonical_manifest(
     Malformed input is reported as ``NIR-EC009``; an empty selection and
     duplicate paths are ``NIR-EC013``.
     """
-    _validate_provider(provider)
+    validate_provider(provider)
     selected = select_entries(provider, entries)
 
     manifest_entries: list[dict[str, Any]] = []
@@ -587,7 +592,7 @@ def _scan_tree(
     *,
     capture: bool,
 ) -> tuple[list[Nm1Entry], dict[str, bytes] | None]:
-    _validate_provider(provider)
+    validate_provider(provider)
     root_path = Path(root)
     if not root_path.is_dir():
         _scan(f"root '{root_path}' cannot be resolved as a directory")

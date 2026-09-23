@@ -31,10 +31,11 @@ from typing import Any, Self
 import pytest
 
 from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
-from nemoir_runtime.contract_trace import KIND_SNAPSHOT_FAILURE, ContractTrace
+from nemoir_runtime.contract_trace import KIND_COMMIT_DECISION, KIND_SNAPSHOT_FAILURE, ContractTrace
 from nemoir_runtime.errors import ContractDeniedError, StageOutputValidationError
 from nemoir_runtime.snapshots import (
     COMMIT_BINDING_SNAPSHOT_HANDLE,
+    CommitAdmission,
     SnapshotHandle,
     SnapshotStore,
     VerifierSession,
@@ -131,6 +132,121 @@ def test_verify_a_admits_a_and_keeps_the_snapshot_immutable(tmp_path: Path) -> N
         (root / "src" / "a.py").write_bytes(b"changed\n")
         assert store.describe(handle).subject_version == version
         assert (store.materialize(handle) / "src" / "a.py").read_bytes() == b"a\n"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), {1, 2}])
+def test_verifier_evidence_rejects_non_canonical_values(tmp_path: Path, bad: Any) -> None:
+    """A non-canonical verifier output is a controlled boundary error.
+
+    ``VerifierSession.complete`` is a public store entry point a host can drive
+    directly (bypassing the runtime's output validation), so
+    ``_record_evidence`` must wrap every canonicalizer refusal — unsupported
+    value shapes (``TypeError``) and JCS-refused values such as non-finite
+    numbers (``ValueError``) — as ``StageOutputValidationError`` and record no
+    evidence, instead of letting a raw canonicalizer exception escape.
+    """
+    root = tmp_path / "workspace"
+    write_tree(root, TREE_A)
+    with SnapshotStore(run_id="run-1", ir_sha256=IR_SHA256) as store:
+        with (
+            store.enter_verifier(
+                "candidate",
+                PROVIDER,
+                root,
+                verifier_id="Evaluate",
+                declared_outputs=("passed", "score"),
+            ) as session,
+            pytest.raises(StageOutputValidationError, match="not a canonical JSON value"),
+        ):
+            session.complete({"passed": True, "score": bad})
+        assert store.current_evidence("candidate") is None
+
+
+def test_record_admitted_rejects_stale_or_fabricated_admissions(tmp_path: Path) -> None:
+    """A resolved admission must match the store's *current* accepted evidence.
+
+    ``record_admitted`` is the second half of the split the runtime uses for
+    batched commits. It revalidates the token against current evidence, so a
+    resolve -> invalidate -> record sequence, a token left stale by
+    re-verification, an unrelated evidence object, and a foreign run/IR all
+    deny instead of recording an admitted decision (spec §8.3.1 step 2). Every
+    refusal is also traced as a denied ``commit_decision``, so the ledger never
+    shows a resolve without the denial that followed it.
+    """
+    root = tmp_path / "workspace"
+    write_tree(root, TREE_A)
+    ledger = ContractTrace(run_id="run-1", ir_sha256=IR_SHA256)
+    with SnapshotStore(run_id="run-1", ir_sha256=IR_SHA256, trace=ledger) as store:
+        handle, version = verify_a(store, root)
+        evidence = store.current_evidence("candidate")
+        assert evidence is not None
+        assert evidence.subject_version == version
+
+        # resolve -> invalidate -> record: the token is stale. The store has no
+        # current evidence, so only the presented token's version is reported.
+        stale = store.resolve_commit("candidate", handle)
+        store.invalidate_evidence("candidate")
+        with pytest.raises(ContractDeniedError) as invalidated:
+            store.record_admitted("candidate", stale)
+        assert invalidated.value.diagnostic == "NIR-EC014"
+        assert invalidated.value.expected_subject_version is None
+        assert invalidated.value.observed == version
+
+        # Re-verification after a subject change creates a new evidence object
+        # and a new version. The old token stays stale, and the denial reports
+        # the current evidence as the expected side and the presented token as
+        # the observed side, matching ``resolve_commit``'s convention (A
+        # replayed after B must not read as expected A / observed B).
+        (root / "src" / "a.py").write_bytes(b"revised\n")
+        handle_again, version_again = verify_a(store, root, expected=b"revised\n")
+        assert version_again != version
+        with pytest.raises(ContractDeniedError, match="current accepted evidence") as replayed:
+            store.record_admitted("candidate", stale)
+        assert replayed.value.expected_subject_version == version_again
+        assert replayed.value.observed == version
+
+        # A token whose evidence object is not the current one is fabricated.
+        unrelated = replace(stale, evidence=replace(evidence, verifier_id="OtherVerifier"))
+        with pytest.raises(ContractDeniedError, match="current accepted evidence") as fabricated:
+            store.record_admitted("candidate", unrelated)
+        assert fabricated.value.expected_subject_version == version_again
+        assert fabricated.value.observed == version
+
+        # A foreign run/IR evidence object is refused too.
+        foreign = replace(
+            stale, evidence=replace(evidence, run_id="other-run", ir_sha256=OTHER_IR_SHA256)
+        )
+        with pytest.raises(
+            ContractDeniedError, match="current accepted evidence"
+        ) as foreign_denied:
+            store.record_admitted("candidate", foreign)
+        assert foreign_denied.value.expected_subject_version == version_again
+        assert foreign_denied.value.observed == version
+
+        # The genuine, freshly resolved token still records.
+        fresh = store.resolve_commit("candidate", handle_again)
+        store.record_admitted("candidate", fresh)
+        assert isinstance(fresh, CommitAdmission)
+
+    # Each refused record call left a denied decision: four denials, then the
+    # one admitted decision from the genuine token.
+    decisions = [record for record in ledger.records if record["kind"] == KIND_COMMIT_DECISION]
+    assert [record["outcome"] for record in decisions] == [
+        "denied",
+        "denied",
+        "denied",
+        "denied",
+        "admitted",
+    ]
+    denials = [record for record in decisions if record["outcome"] == "denied"]
+    assert all(record["diagnostic"] == "NIR-EC014" for record in denials)
+    # The invalidated class has no current evidence (no expected version); the
+    # later denials report the current re-verified version as expected and the
+    # stale token's version as observed, the same convention as resolve_commit.
+    assert denials[0]["expected_subject_version"] is None
+    assert denials[0]["observed_subject_version"] == version
+    assert all(record["expected_subject_version"] == version_again for record in denials[1:])
+    assert all(record["observed_subject_version"] == version for record in denials[1:])
 
 
 @pytest.mark.parametrize("declared", [True, False], ids=["declared", "omitted"])
