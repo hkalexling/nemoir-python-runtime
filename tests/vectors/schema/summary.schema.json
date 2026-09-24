@@ -47,6 +47,17 @@
         "type": "string",
         "maxLength": 320
       }
+    },
+    "contract_record_count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "contract_counts_by_kind": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "integer",
+        "minimum": 0
+      }
     }
   },
   "additionalProperties": false

@@ -42,8 +42,11 @@ from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
 from nemoir_runtime.commit import PublishedSnapshot
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
+    decision_record_lost,
     is_sha256_digest,
     require_trace_identity,
+    rollback_scope,
+    trace_record_count,
 )
 from nemoir_runtime.errors import ContractDeniedError, StageOutputValidationError
 from nemoir_runtime.subjects import (
@@ -205,6 +208,7 @@ class SnapshotStore:
         ir_sha256: str,
         trace: ContractEventSink | None = None,
         on_contract_error: Callable[[ContractDeniedError], None] | None = None,
+        on_lost_decision: Callable[[], None] | None = None,
     ) -> None:
         if not run_id:
             msg = "run_id must be non-empty"
@@ -234,6 +238,16 @@ class SnapshotStore:
         # of the same public type never passes through ``_denial`` and is
         # never certified (review round 9).
         self._on_contract_error = on_contract_error
+        # The run installs this callback so a suppressed lost denial write
+        # marks the archive incomplete when the record did not land; the run
+        # then refuses finalization instead of writing an archive missing an
+        # enforced denial (W2 P7 review round 17).
+        self._on_lost_decision = on_lost_decision
+
+    def _mark_lost_decision(self) -> None:
+        """Mark the run's archive incomplete after a suppressed lost write."""
+        if self._on_lost_decision is not None:
+            self._on_lost_decision()
 
     @property
     def run_id(self) -> str:
@@ -314,7 +328,10 @@ class SnapshotStore:
         # round 15): a trace-sink failure must fail the run closed before the
         # snapshot is stored, matching the admission path's record-then-write
         # order. The store writes below cannot fail, so a recorded trace event
-        # always names a stored snapshot.
+        # always names a stored snapshot. The scope rolls the archive record
+        # back out of a composite sink when its host half fails, so the
+        # archive cannot certify a snapshot the store never took (W2 P7
+        # review round 7).
         self._trace_subject_snapshot(record)
         self._records[handle] = record
         self._canonicalizers[record.class_id] = record.canonicalizer_version
@@ -481,7 +498,11 @@ class SnapshotStore:
             # the denial the store enforced: the run loop attaches a terminal
             # ``denied`` record only for the runtime's own denial, so a
             # replacement would terminate the run with no terminal record
-            # (review round 11). The lost write becomes a note.
+            # (review round 11). The lost write becomes a note; when the
+            # archive ledger did not receive the record, finalization is
+            # refused so the archive cannot omit an enforced denial (review
+            # round 17).
+            before = trace_record_count(self._trace)
             try:
                 self._trace_commit_decision(
                     class_id=class_id,
@@ -491,6 +512,8 @@ class SnapshotStore:
                     observed_subject_version=_digest_or_none(exc.observed),
                 )
             except Exception as trace_exc:
+                if decision_record_lost(self._trace, before):
+                    self._mark_lost_decision()
                 exc.add_note(f"contract trace decision write failed: {trace_exc!r}")
             raise
 
@@ -584,7 +607,9 @@ class SnapshotStore:
             # follow a successful record, and its comparison fields are
             # attributable to this run and IR like ``resolve_commit``'s. A
             # trace-sink failure must not replace the denial (review round
-            # 11); it is noted on the denial instead.
+            # 11); it is noted on the denial instead, and a record the archive
+            # ledger did not receive refuses finalization (review round 17).
+            before = trace_record_count(self._trace)
             try:
                 self._trace_commit_decision(
                     class_id=class_id,
@@ -594,6 +619,8 @@ class SnapshotStore:
                     observed_subject_version=_digest_or_none(exc.observed),
                 )
             except Exception as trace_exc:
+                if decision_record_lost(self._trace, before):
+                    self._mark_lost_decision()
                 exc.add_note(f"contract trace decision write failed: {trace_exc!r}")
             raise
         self._trace_commit_decision(
@@ -784,16 +811,20 @@ class SnapshotStore:
         )
         # Trace before committing evidence (spec §8.3.1 step 2, review round
         # 15): a trace-sink failure leaves no accepted evidence for the class,
-        # matching the admission path's record-then-write order.
+        # matching the admission path's record-then-write order. The scope
+        # rolls the archive record back out of a composite sink when its host
+        # half fails, so the archive cannot certify evidence the store never
+        # accepted (W2 P7 review round 7).
         if self._trace is not None:
-            self._trace.verifier_evidence(
-                class_id=record.class_id,
-                verifier_id=verifier_id,
-                schema=EVIDENCE_SCHEMA_ID,
-                canonicalizer_version=record.canonicalizer_version,
-                subject_version=record.subject_version,
-                result_field_digests=dict(digests),
-            )
+            with rollback_scope(self._trace):
+                self._trace.verifier_evidence(
+                    class_id=record.class_id,
+                    verifier_id=verifier_id,
+                    schema=EVIDENCE_SCHEMA_ID,
+                    canonicalizer_version=record.canonicalizer_version,
+                    subject_version=record.subject_version,
+                    result_field_digests=dict(digests),
+                )
         self._evidence[record.class_id] = evidence
         return evidence
 
@@ -802,15 +833,16 @@ class SnapshotStore:
         if self._trace is None:
             return
         total_bytes = sum(entry.size for entry in record.entries)
-        self._trace.subject_snapshot(
-            class_id=record.class_id,
-            provider_id=record.provider_id,
-            schema=SUBJECT_SCHEMA_ID,
-            canonicalizer_version=record.canonicalizer_version,
-            subject_version=record.subject_version,
-            entry_count=len(record.entries),
-            total_bytes=total_bytes,
-        )
+        with rollback_scope(self._trace):
+            self._trace.subject_snapshot(
+                class_id=record.class_id,
+                provider_id=record.provider_id,
+                schema=SUBJECT_SCHEMA_ID,
+                canonicalizer_version=record.canonicalizer_version,
+                subject_version=record.subject_version,
+                entry_count=len(record.entries),
+                total_bytes=total_bytes,
+            )
 
     def _record_snapshot_failure(
         self,
@@ -829,10 +861,13 @@ class SnapshotStore:
         ``note_on`` is set when this write records a failure already
         represented by a runtime-owned denial: a trace-sink failure must not
         replace the denial and drop its terminal record, so the lost write
-        becomes a note on the denial instead (review round 12).
+        becomes a note on the denial instead (review round 12). A write the
+        archive ledger did not receive marks the archive incomplete so
+        finalization refuses to omit the enforced failure (review round 17).
         """
         if self._trace is None:
             return
+        before = trace_record_count(self._trace)
         try:
             self._trace.snapshot_failure(
                 class_id=class_id,
@@ -843,6 +878,8 @@ class SnapshotStore:
         except Exception as trace_exc:
             if note_on is None:
                 raise
+            if decision_record_lost(self._trace, before):
+                self._mark_lost_decision()
             note_on.add_note(f"contract trace snapshot-failure write failed: {trace_exc!r}")
 
     def _trace_commit_decision(

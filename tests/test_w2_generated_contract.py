@@ -4392,9 +4392,10 @@ def test_admit_batch_records_every_decision_before_writing_admission_state(
     ``_commit_prepared`` records every class's decision before writing
     ``_admissions``/slots, so a trace-sink failure on the second class raises
     without a partially admitted batch: the terminal ``admitted`` result
-    reports no class even though the append-only sink holds the decision it
-    accepted before the failure (spec §8.3.1 step 2). The batch is retryable
-    once the sink recovers.
+    reports no class and the ledger's rollback scope discards the decision it
+    accepted before the failure, so a ledger or archive cannot certify an
+    admission the runtime never committed (spec §8.3.1 step 2; W2 P7 review
+    round 7). The batch is retryable once the sink recovers.
     """
     root_a = tmp_path / "root_a"
     root_b = tmp_path / "root_b"
@@ -4447,12 +4448,13 @@ def test_admit_batch_records_every_decision_before_writing_admission_state(
             commit_stage="Commit", predecessor="VerifyB", binding="snapshot_handle"
         )
 
-    # No runtime admission state survived the failed batch.
+    # No runtime admission state survived the failed batch, and the ledger
+    # rolled back the decision it accepted before the failure, so the ledger
+    # cannot certify an admission the runtime did not commit.
     assert dict(enforcement.result(status="admitted").classes) == {}
-    # The append-only sink keeps only the decision it accepted before failing.
     assert ledger.calls == 2
     decisions = [r for r in ledger.records if r["kind"] == KIND_COMMIT_DECISION]
-    assert [(r["class_id"], r["outcome"]) for r in decisions] == [("alpha", "admitted")]
+    assert decisions == []
 
     # The batch is retryable once the sink recovers.
     ledger.fail_on = 0

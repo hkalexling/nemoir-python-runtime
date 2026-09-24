@@ -173,6 +173,73 @@ a redaction marker as payload. Its shape is:
 }
 ```
 
+The `nemoir.contract/v1` family is the archive projection of one run's
+execution-contract decisions (execution plan P7). Its `kind` is the contract
+record kind (for example `subject_snapshot`, `verifier_evidence`,
+`commit_decision`, `effect_descriptor`, `effect_confirmation`,
+`effect_dispatch`, `effect_result`, `publication_descriptor`,
+`publication_result`, `invalidation`), its payload is the frozen ledger record,
+and it must pass `contract-annotation.schema.json`. Contract annotations carry
+no `stage_id`/`stage_visit_id` of their own: the payload names the class,
+stage, or policy the decision belongs to. Two binding rules distinguish this
+family from an ordinary annotation:
+
+- the payload `run_id` equals `manifest.trace_id` (a publication rewrites it
+together with every other record to the derived publication id); and
+- the payload `ir_sha256` equals `workflow.ir_sha256` in the archive manifest.
+
+A `nemoir.contract/v1` payload that is only a redaction marker, or that names a
+different run or contract IR, fails archive verification. Records are written
+by `TraceRecorder.record_contract_record`/`project_contract_trace`, never
+through the generic `record_annotation` path. The dedicated payload schema
+cannot compare the annotation label with the payload it wraps, so
+`public-event.schema.json` pins a contract `annotation.kind` to a recognized
+contract kind that equals the payload `kind`; a schema-only consumer therefore
+refuses a mismatched label too. The payload schema also encodes the
+outcome-dependent rules of the shared validator (`if`/`then` constraints: a
+failed `effect_result` names its error, a dispatched `publication_result`
+names no diagnostic, an approved confirmation names its permit and no reason,
+a denied confirmation names only its reason, and so on), so a schema-only
+consumer refuses the same records the runtime validator refuses. A prepared
+`effect_descriptor` must name its `effect_id`, `profile_id`, and non-empty
+`normalized_args` and must not carry a diagnostic; a denied descriptor carries
+only its diagnostic; a denied confirmation must not carry a permit or an
+effect id; and a consumed dispatch must not carry a denial diagnostic or a
+comparison id, so no outcome can carry a field that contradicts it. The effect
+descriptor's `path`/`normalized_args.path` and the publication `destination`
+are typed as `nm1` workspace-relative paths (the inline `relative_path`
+definition), matching the shared validator, so an absolute, drive-prefixed,
+backslash, traversal, or empty-segment path is refused by both. The effect
+descriptor's `normalized_args` is a closed canonical shape: only `path`,
+`content_sha256`, `new_content_sha256`, and `replace_all` are accepted, with
+their declared types, so an unrecognized key cannot carry a raw string (for
+example an absolute path) or a non-finite number. Publication applies the
+publication-v1 path policy to those fields: they become opaque `path-N`
+references unless the reviewer explicitly opted into relative paths.
+A reader additionally requires the payload `sequence` values to be
+consecutive from 1, so a replayed, reordered, or removed decision fails
+verification; the writer
+enforces the same rule for individual records and for a projected ledger, so
+an archive that finalizes cannot fail its own verifier on a sequence gap. The
+reader recomputes the contract summary
+counts from the projected records (§5). An `effect_result` closes the external
+outcome of a consumed permit: `failed` with error `not_dispatched` means the
+handler never ran (a pre-handler failure after the permit was consumed), while
+any other `failed` error code names the handler's stable error category. The
+consumed dispatch decision is recorded before the permit store changes, so a
+failed `effect_dispatch` write leaves the permit unconsumed and no outcome is
+recorded for it; an `effect_result` for a consumed permit is therefore always
+preceded by that permit's `effect_dispatch: consumed` record. Likewise, an
+`effect_confirmation: approved` record is written before the permit is
+registered, so a failed confirmation write leaves no certified approval for a
+permit the caller never received. A suppressed decision-write failure is also
+checked against the archive ledger: when the refused write appended no record,
+the run's archive is marked incomplete and finalization refuses, so a produced
+archive never omits an enforced decision — a commit or confirmation denial the
+runtime kept authoritative, a snapshot failure, or a publication outcome —
+that its writer could not record. A host-half failure whose archive record
+already landed leaves the archive complete.
+
 `redacted_fields` contains sorted, unique RFC 6901 JSON Pointers. Removed values
 are replaced with this marker where retaining field presence is useful:
 
@@ -220,7 +287,9 @@ index. Publisher signatures are intentionally deferred.
 
 Derived `public/summary.json` is only a cache. `event_count` and
 `counts_by_kind` include every ledger line, including annotations;
-`stage_visit_count` counts unique visit IDs. A reader recomputes the summary
+`stage_visit_count` counts unique visit IDs. A contract-bearing archive also
+carries `contract_record_count` and `contract_counts_by_kind`, derived from
+the projected `nemoir.contract/v1` records. A reader recomputes the summary
 from the ledger and warns on any mismatch even when its entry hash is valid.
 
 ## 6. Workflow fingerprint and public graph
@@ -269,6 +338,7 @@ parameters and threat limits.
 | `vault-meta.schema.json` | Cleartext KDF/AEAD metadata |
 | `vault-record.schema.json` | One decrypted vault record |
 | `autoresearch-annotation.schema.json` | `nemoir.autoresearch/v1` `trial_finished` payload |
+| `contract-annotation.schema.json` | `nemoir.contract/v1` contract-record payload |
 
 The `https://nemoir.dev/...` `$id` values are stable logical identifiers during
 this internal phase; implementations bundle/register these files locally and

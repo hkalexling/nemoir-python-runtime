@@ -49,8 +49,11 @@ from nemoir_runtime.capabilities import (
 )
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
+    decision_record_lost,
     is_sha256_digest,
     require_trace_identity,
+    rollback_scope,
+    trace_record_count,
 )
 from nemoir_runtime.errors import ContractDeniedError, WorkflowValidationError
 from nemoir_runtime.subjects import Nm1Error, validate_path
@@ -180,6 +183,7 @@ class EffectMediator:
         profiles: Sequence[EffectProfile] | None = None,
         confirmations: Mapping[str, ConfirmationSpec] | None = None,
         on_denial: Callable[[ContractDeniedError], None] | None = None,
+        on_lost_decision: Callable[[], None] | None = None,
     ) -> None:
         if not run_id:
             msg = "run_id must be non-empty"
@@ -218,6 +222,17 @@ class EffectMediator:
         # trace sink raising the same public type passes through here
         # (review rounds 8-9).
         self._on_denial = on_denial
+        # The run installs this callback so a decision whose trace write is
+        # suppressed (a denial kept authoritative over a failed record write)
+        # marks the archive incomplete when the record did not land; the run
+        # then refuses finalization instead of writing an archive missing an
+        # enforced denial (W2 P7 review round 17).
+        self._on_lost_decision = on_lost_decision
+
+    def _mark_lost_decision(self) -> None:
+        """Mark the run's archive incomplete after a suppressed lost write."""
+        if self._on_lost_decision is not None:
+            self._on_lost_decision()
 
     def _denial(
         self,
@@ -328,7 +343,11 @@ class EffectMediator:
         except ContractDeniedError as exc:
             # A trace-sink failure while recording the denied descriptor must
             # not replace the denial the mediator enforced (review round 12);
-            # the lost write becomes a note on the denial.
+            # the lost write becomes a note on the denial. When the archive
+            # ledger did not receive the record, the denial is still
+            # authoritative but the archive can no longer prove the decision
+            # set, so finalization is refused (review round 17).
+            before = trace_record_count(self._trace)
             try:
                 self._trace_descriptor(
                     stage_id=stage_id,
@@ -338,27 +357,34 @@ class EffectMediator:
                     diagnostic=exc.diagnostic,
                 )
             except Exception as trace_exc:
+                if decision_record_lost(self._trace, before):
+                    self._mark_lost_decision()
                 exc.add_note(f"contract trace descriptor write failed: {trace_exc!r}")
             raise
         descriptor = prepared.descriptor
-        self._trace_descriptor(
-            stage_id=descriptor.stage_id,
-            capability=descriptor.capability,
-            policy_id=descriptor.policy_id,
-            outcome="prepared",
-            schema=descriptor.schema,
-            canonicalizer_version=prepared.profile.canonicalizer_version,
-            effect_id=descriptor.effect_id,
-            profile_id=descriptor.profile_id,
-            normalized_args=dict(descriptor.normalized_sensitive_args),
-            # Both W1 operations cover ``path`` and ``content``; use ``get`` so a
-            # future catalog operation without them records a partial descriptor
-            # instead of raising from the trace path.
-            path=_text_or_none(descriptor.normalized_sensitive_args.get("path")),
-            content_sha256=_text_or_none(
-                descriptor.normalized_sensitive_args.get("content_sha256")
-            ),
-        )
+        # The prepared decision is recorded before the descriptor is returned,
+        # inside a rollback scope: a failed write — including the host half of
+        # a composite sink — must not leave a prepared decision in the archive
+        # for a descriptor the caller never received (review round 20).
+        with rollback_scope(self._trace):
+            self._trace_descriptor(
+                stage_id=descriptor.stage_id,
+                capability=descriptor.capability,
+                policy_id=descriptor.policy_id,
+                outcome="prepared",
+                schema=descriptor.schema,
+                canonicalizer_version=prepared.profile.canonicalizer_version,
+                effect_id=descriptor.effect_id,
+                profile_id=descriptor.profile_id,
+                normalized_args=dict(descriptor.normalized_sensitive_args),
+                # Both W1 operations cover ``path`` and ``content``; use ``get`` so a
+                # future catalog operation without them records a partial descriptor
+                # instead of raising from the trace path.
+                path=_text_or_none(descriptor.normalized_sensitive_args.get("path")),
+                content_sha256=_text_or_none(
+                    descriptor.normalized_sensitive_args.get("content_sha256")
+                ),
+            )
         return prepared
 
     def _prepare(
@@ -650,39 +676,65 @@ class EffectMediator:
             policy_id=prepared.descriptor.policy_id,
             profile_id=prepared.profile.profile_id,
         )
-        self._permits[permit_id] = record
         if self._trace is not None:
-            self._trace.effect_confirmation(
-                policy_id=record.policy_id,
-                outcome="approved",
-                schema=EFFECT_SCHEMA_ID,
-                canonicalizer_version=CANONICALIZER_EW1,
-                permit_id=record.permit_id,
-                effect_id=record.effect_id,
-                stage_id=prepared.descriptor.stage_id,
-                capability=prepared.descriptor.capability,
-            )
+            # Record the approval before the permit is registered, inside a
+            # rollback scope: a failed write — including the host half of a
+            # composite sink — must not leave a certified approval in the
+            # archive for a permit the caller never received, nor an orphan
+            # permit in the store (review round 16).
+            with rollback_scope(self._trace):
+                self._trace.effect_confirmation(
+                    policy_id=record.policy_id,
+                    outcome="approved",
+                    schema=EFFECT_SCHEMA_ID,
+                    canonicalizer_version=CANONICALIZER_EW1,
+                    permit_id=record.permit_id,
+                    effect_id=record.effect_id,
+                    stage_id=prepared.descriptor.stage_id,
+                    capability=prepared.descriptor.capability,
+                )
+        self._permits[permit_id] = record
         return ApprovalPermit(permit_id=permit_id, effect_id=record.effect_id)
 
-    def confirmation_denied(self, prepared: PreparedEffect, *, reason: str) -> None:
+    def confirmation_denied(
+        self,
+        prepared: PreparedEffect,
+        *,
+        reason: str,
+        note_on: BaseException | None = None,
+    ) -> None:
         """Record that the user did not approve a prepared effect.
 
         Spec §8.7 requires the *confirmation decision* to be traceable, so a
         declined confirmation must appear in the ledger instead of leaving a
         prepared descriptor with no following decision. ``reason`` is one of
         :data:`~nemoir_runtime.contract_trace.CONFIRMATION_DENIAL_REASONS`.
+
+        ``note_on`` marks an already-authoritative policy denial: a trace-sink
+        failure then becomes a note on it instead of replacing it, and a
+        record the archive ledger did not receive marks the archive incomplete
+        so finalization refuses rather than writing an archive that omits the
+        confirmation decision (W2 P7 review round 18).
         """
         if self._trace is None:
             return
-        self._trace.effect_confirmation(
-            policy_id=prepared.descriptor.policy_id,
-            outcome="denied",
-            schema=EFFECT_SCHEMA_ID,
-            canonicalizer_version=CANONICALIZER_EW1,
-            stage_id=prepared.descriptor.stage_id,
-            capability=prepared.descriptor.capability,
-            reason=reason,
-        )
+        before = trace_record_count(self._trace)
+        try:
+            self._trace.effect_confirmation(
+                policy_id=prepared.descriptor.policy_id,
+                outcome="denied",
+                schema=EFFECT_SCHEMA_ID,
+                canonicalizer_version=CANONICALIZER_EW1,
+                stage_id=prepared.descriptor.stage_id,
+                capability=prepared.descriptor.capability,
+                reason=reason,
+            )
+        except Exception as trace_exc:
+            if decision_record_lost(self._trace, before):
+                self._mark_lost_decision()
+            if note_on is None:
+                raise
+            note_on.add_note(f"contract trace confirmation write failed: {trace_exc!r}")
 
     def deny_missing_profile(self, *, stage_id: str, capability: str, policy_id: str) -> NoReturn:
         """Deny a confirmation policy whose capability has no catalog profile.
@@ -701,7 +753,9 @@ class EffectMediator:
             diagnostic=DIAGNOSTIC_NO_EFFECT_PROFILE,
         )
         # The denial is constructed before the trace write so a sink failure
-        # cannot replace it (review round 12).
+        # cannot replace it (review round 12); a write the archive ledger did
+        # not receive still refuses finalization (review round 17).
+        before = trace_record_count(self._trace)
         try:
             self._trace_descriptor(
                 stage_id=stage_id,
@@ -711,6 +765,8 @@ class EffectMediator:
                 diagnostic=DIAGNOSTIC_NO_EFFECT_PROFILE,
             )
         except Exception as trace_exc:
+            if decision_record_lost(self._trace, before):
+                self._mark_lost_decision()
             denial.add_note(f"contract trace descriptor write failed: {trace_exc!r}")
         raise denial
 
@@ -721,12 +777,22 @@ class EffectMediator:
         between validation and the dispatch that follows it. The mediation
         decision — consumed or denied — is recorded on the optional trace
         sink; ``consumed`` does not claim the handler itself succeeded.
+
+        The consumed decision is recorded before the permit state moves,
+        inside a rollback scope: a failed write — including the host half of
+        a composite sink — rolls the provisional archive record back and
+        leaves the permit unconsumed, so a consumed permit can never lack its
+        ``effect_dispatch`` decision and no ``effect_result`` can be recorded
+        for a permit without one (review round 16).
         """
         try:
-            self._consume(permit, prepared)
+            checked_permit, record = self._check_consume(permit, prepared)
         except ContractDeniedError as exc:
             # A trace-sink failure while recording the denied dispatch must not
-            # replace the denial (review round 12).
+            # replace the denial (review round 12); a record the archive
+            # ledger did not receive still refuses finalization (review round
+            # 17).
+            before = trace_record_count(self._trace)
             try:
                 self._trace_dispatch(
                     policy_id=prepared.descriptor.policy_id,
@@ -738,17 +804,24 @@ class EffectMediator:
                     diagnostic=exc.diagnostic,
                 )
             except Exception as trace_exc:
+                if decision_record_lost(self._trace, before):
+                    self._mark_lost_decision()
                 exc.add_note(f"contract trace dispatch write failed: {trace_exc!r}")
             raise
-        self._trace_dispatch(
-            policy_id=prepared.descriptor.policy_id,
-            outcome="consumed",
-            permit_id=permit.permit_id if permit is not None else None,
-            effect_id=prepared.descriptor.effect_id,
-        )
+        with rollback_scope(self._trace):
+            self._trace_dispatch(
+                policy_id=prepared.descriptor.policy_id,
+                outcome="consumed",
+                permit_id=checked_permit.permit_id,
+                effect_id=prepared.descriptor.effect_id,
+            )
+            record.consumed = True
+            checked_permit.consumed = True
 
-    def _consume(self, permit: ApprovalPermit | None, prepared: PreparedEffect) -> None:
-        """Apply the permit checks and mark the permit consumed."""
+    def _check_consume(
+        self, permit: ApprovalPermit | None, prepared: PreparedEffect
+    ) -> tuple[ApprovalPermit, _PermitRecord]:
+        """Apply the permit checks and return the permit and record to consume."""
         if permit is None:
             self._deny("dispatch has no approval permit")
         record = self._permits.get(permit.permit_id)
@@ -787,8 +860,7 @@ class EffectMediator:
                 expected_effect_id=record.effect_id,
                 observed=expected,
             )
-        record.consumed = True
-        permit.consumed = True
+        return permit, record
 
     def dispatch_args(self, prepared: PreparedEffect, args: Mapping[str, Any]) -> dict[str, Any]:
         """Return mediated arguments in canonical dispatch form.
@@ -807,6 +879,45 @@ class EffectMediator:
         if path is not None:
             resolved["path"] = self._workspace_root / path
         return resolved
+
+    @property
+    def contract_record_count(self) -> int | None:
+        """The archive ledger's record count, or ``None`` when the sink has none.
+
+        The runtime checks this around an outcome write to distinguish an
+        archive-half failure (the record is missing and finalization must be
+        refused) from a host-half failure (the archive already holds the
+        record). ``None`` means the sink owns no archive ledger.
+        """
+        return trace_record_count(self._trace)
+
+    def record_dispatch_result(
+        self,
+        *,
+        stage_id: str,
+        policy_id: str,
+        effect_id: str,
+        permit_id: str,
+        outcome: str,
+        error: str | None = None,
+    ) -> None:
+        """Record the external outcome of a consumed permit's dispatch.
+
+        :meth:`consume` records the mediation decision (``consumed`` or
+        ``denied``); this records what the handler then did, as a separate
+        record, so an archive cannot read ``consumed`` as handler success
+        (spec §8.7). ``error`` is a stable error category, never a message.
+        """
+        if self._trace is None:
+            return
+        self._trace.effect_result(
+            stage_id=stage_id,
+            policy_id=policy_id,
+            effect_id=effect_id,
+            outcome=outcome,
+            permit_id=permit_id,
+            error=error,
+        )
 
     # ------------------------------------------------------------------
     # Trace recording

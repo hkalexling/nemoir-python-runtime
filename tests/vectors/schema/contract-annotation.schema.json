@@ -1,0 +1,1175 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nemoir.dev/schema/trace/0.1/contract-annotation.schema.json",
+  "title": "nemoir.contract/v1 contract-record annotation payload",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/subject_snapshot"
+    },
+    {
+      "$ref": "#/$defs/snapshot_failure"
+    },
+    {
+      "$ref": "#/$defs/verifier_evidence"
+    },
+    {
+      "$ref": "#/$defs/commit_decision"
+    },
+    {
+      "$ref": "#/$defs/effect_descriptor"
+    },
+    {
+      "$ref": "#/$defs/effect_confirmation"
+    },
+    {
+      "$ref": "#/$defs/effect_dispatch"
+    },
+    {
+      "$ref": "#/$defs/publication_descriptor"
+    },
+    {
+      "$ref": "#/$defs/publication_result"
+    },
+    {
+      "$ref": "#/$defs/invalidation"
+    },
+    {
+      "$ref": "#/$defs/effect_result"
+    }
+  ],
+  "$defs": {
+    "envelope": {
+      "type": "object",
+      "required": [
+        "format",
+        "kind",
+        "run_id",
+        "ir_sha256",
+        "sequence"
+      ],
+      "properties": {
+        "format": {
+          "const": "nemoir.contract-trace/0.1"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "run_id": {
+          "$ref": "common.schema.json#/$defs/trace_id"
+        },
+        "ir_sha256": {
+          "$ref": "common.schema.json#/$defs/sha256"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "relative_path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?![A-Za-z]:)(?!.*\\\\)(?!.*[\\u0000\\n\\r])(?!.*(?:^|/)\\.\\.?(?:/|$))(?!.*//)(?!.*/$).*$"
+    },
+    "subject_snapshot": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "class_id",
+            "provider_id",
+            "schema",
+            "canonicalizer_version",
+            "subject_version",
+            "entry_count",
+            "total_bytes"
+          ],
+          "properties": {
+            "kind": {
+              "const": "subject_snapshot"
+            },
+            "class_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "provider_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subject_version": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "entry_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total_bytes": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "snapshot_failure": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "class_id",
+            "diagnostic",
+            "schema",
+            "canonicalizer_version"
+          ],
+          "properties": {
+            "kind": {
+              "const": "snapshot_failure"
+            },
+            "class_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "diagnostic": {
+              "type": "string",
+              "pattern": "^NIR-EC[0-9]{3}$"
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "verifier_evidence": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "class_id",
+            "verifier_id",
+            "schema",
+            "canonicalizer_version",
+            "subject_version",
+            "result_field_digests"
+          ],
+          "properties": {
+            "kind": {
+              "const": "verifier_evidence"
+            },
+            "class_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "verifier_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subject_version": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "result_field_digests": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "$ref": "common.schema.json#/$defs/sha256"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "commit_decision": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "class_id",
+            "binding",
+            "outcome",
+            "schema",
+            "canonicalizer_version"
+          ],
+          "properties": {
+            "kind": {
+              "const": "commit_decision"
+            },
+            "class_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "binding": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "snapshot_handle",
+                    "live_admission"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "outcome": {
+              "enum": [
+                "admitted",
+                "denied",
+                "error"
+              ]
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "diagnostic": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^NIR-EC[0-9]{3}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expected_subject_version": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "observed_subject_version": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "enum": [
+                  "denied",
+                  "error"
+                ]
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "diagnostic"
+            ],
+            "properties": {
+              "diagnostic": {
+                "type": "string",
+                "pattern": "^NIR-EC[0-9]{3}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "admitted"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "diagnostic": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "effect_descriptor": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "stage_id",
+            "capability",
+            "policy_id",
+            "outcome",
+            "schema",
+            "canonicalizer_version"
+          ],
+          "properties": {
+            "kind": {
+              "const": "effect_descriptor"
+            },
+            "stage_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "capability": {
+              "type": "string",
+              "minLength": 1
+            },
+            "policy_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "outcome": {
+              "enum": [
+                "prepared",
+                "denied"
+              ]
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "effect_id": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "profile_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "normalized_args": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "minProperties": 1,
+                  "properties": {
+                    "path": {
+                      "$ref": "#/$defs/relative_path"
+                    },
+                    "content_sha256": {
+                      "$ref": "common.schema.json#/$defs/sha256"
+                    },
+                    "new_content_sha256": {
+                      "$ref": "common.schema.json#/$defs/sha256"
+                    },
+                    "replace_all": {
+                      "type": "boolean"
+                    }
+                  },
+                  "additionalProperties": false
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/relative_path"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "content_sha256": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "diagnostic": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^NIR-EC[0-9]{3}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "denied"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "diagnostic"
+            ],
+            "properties": {
+              "diagnostic": {
+                "type": "string",
+                "pattern": "^NIR-EC[0-9]{3}$"
+              },
+              "effect_id": {
+                "type": "null"
+              },
+              "profile_id": {
+                "type": "null"
+              },
+              "normalized_args": {
+                "type": "null"
+              },
+              "path": {
+                "type": "null"
+              },
+              "content_sha256": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "prepared"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "effect_id",
+              "profile_id",
+              "normalized_args"
+            ],
+            "properties": {
+              "effect_id": {
+                "$ref": "common.schema.json#/$defs/sha256"
+              },
+              "profile_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "normalized_args": {
+                "type": "object",
+                "minProperties": 1
+              },
+              "diagnostic": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "effect_confirmation": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "policy_id",
+            "outcome",
+            "schema",
+            "canonicalizer_version"
+          ],
+          "properties": {
+            "kind": {
+              "const": "effect_confirmation"
+            },
+            "policy_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "outcome": {
+              "enum": [
+                "approved",
+                "denied"
+              ]
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "permit_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "effect_id": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "stage_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "capability": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "reason": {
+              "oneOf": [
+                {
+                  "enum": [
+                    "user_declined",
+                    "invalid_result"
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "approved"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "permit_id",
+              "effect_id"
+            ],
+            "properties": {
+              "permit_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "effect_id": {
+                "$ref": "common.schema.json#/$defs/sha256"
+              },
+              "reason": {
+                "type": "null"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "denied"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "reason": {
+                "enum": [
+                  "user_declined",
+                  "invalid_result"
+                ]
+              },
+              "permit_id": {
+                "type": "null"
+              },
+              "effect_id": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "effect_dispatch": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "policy_id",
+            "outcome",
+            "schema",
+            "canonicalizer_version"
+          ],
+          "properties": {
+            "kind": {
+              "const": "effect_dispatch"
+            },
+            "policy_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "outcome": {
+              "enum": [
+                "consumed",
+                "denied"
+              ]
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "permit_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "effect_id": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "expected_effect_id": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "observed_effect_id": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "diagnostic": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^NIR-EC[0-9]{3}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "denied"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "diagnostic"
+            ],
+            "properties": {
+              "diagnostic": {
+                "type": "string",
+                "pattern": "^NIR-EC[0-9]{3}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "consumed"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "permit_id",
+              "effect_id"
+            ],
+            "properties": {
+              "permit_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "effect_id": {
+                "$ref": "common.schema.json#/$defs/sha256"
+              },
+              "diagnostic": {
+                "type": "null"
+              },
+              "expected_effect_id": {
+                "type": "null"
+              },
+              "observed_effect_id": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "publication_descriptor": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "stage_id",
+            "class_id",
+            "subject_version",
+            "destination",
+            "effect_id",
+            "schema",
+            "canonicalizer_version"
+          ],
+          "properties": {
+            "kind": {
+              "const": "publication_descriptor"
+            },
+            "stage_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "class_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subject_version": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "destination": {
+              "$ref": "#/$defs/relative_path"
+            },
+            "effect_id": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "publication_result": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "stage_id",
+            "class_id",
+            "subject_version",
+            "destination",
+            "outcome",
+            "effect_id",
+            "schema",
+            "canonicalizer_version"
+          ],
+          "properties": {
+            "kind": {
+              "const": "publication_result"
+            },
+            "stage_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "class_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "subject_version": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "destination": {
+              "$ref": "#/$defs/relative_path"
+            },
+            "outcome": {
+              "enum": [
+                "dispatched",
+                "failed"
+              ]
+            },
+            "effect_id": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            },
+            "canonicalizer_version": {
+              "type": "string",
+              "minLength": 1
+            },
+            "diagnostic": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^NIR-EC[0-9]{3}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "failed"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "diagnostic"
+            ],
+            "properties": {
+              "diagnostic": {
+                "type": "string",
+                "pattern": "^NIR-EC[0-9]{3}$"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "dispatched"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "diagnostic": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "invalidation": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "class_id"
+          ],
+          "properties": {
+            "kind": {
+              "const": "invalidation"
+            },
+            "class_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "stage_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "prior_subject_version": {
+              "oneOf": [
+                {
+                  "$ref": "common.schema.json#/$defs/sha256"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "effect_result": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/envelope"
+        },
+        {
+          "type": "object",
+          "required": [
+            "kind",
+            "stage_id",
+            "policy_id",
+            "effect_id",
+            "outcome"
+          ],
+          "properties": {
+            "kind": {
+              "const": "effect_result"
+            },
+            "stage_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "policy_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "effect_id": {
+              "$ref": "common.schema.json#/$defs/sha256"
+            },
+            "outcome": {
+              "enum": [
+                "succeeded",
+                "failed"
+              ]
+            },
+            "permit_id": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "error": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_]*$",
+                  "maxLength": 64
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "failed"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "error"
+            ],
+            "properties": {
+              "error": {
+                "type": "string",
+                "pattern": "^[a-z][a-z0-9_]*$",
+                "maxLength": 64
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "outcome"
+            ],
+            "properties": {
+              "outcome": {
+                "const": "succeeded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "error": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  }
+}

@@ -54,8 +54,10 @@ from typing import Any, Literal, NoReturn
 from nemoir_runtime.canonical import hash_record, sha256_tag
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
+    decision_record_lost,
     is_sha256_digest,
     require_trace_identity,
+    trace_record_count,
 )
 from nemoir_runtime.errors import CommitPublicationError, PublicationTraceError
 from nemoir_runtime.subjects import CANONICALIZER_NM1, Nm1Entry, Nm1Error, validate_path
@@ -312,6 +314,7 @@ class PublicationMediator:
         workspace_root: str | os.PathLike[str],
         trace: ContractEventSink | None = None,
         on_contract_error: Callable[[BaseException], None] | None = None,
+        on_lost_decision: Callable[[], None] | None = None,
     ) -> None:
         if not isinstance(run_id, str) or not run_id:  # type: ignore[reportUnnecessaryIsInstance]
             msg = "publication run_id must be a non-empty string"
@@ -339,6 +342,17 @@ class PublicationMediator:
         # run-owned origin registry. A trace-sink exception of the same public
         # type is never constructed here and never noted (review round 9).
         self._on_contract_error = on_contract_error
+        # The run installs this callback so a publication result the archive
+        # ledger did not receive marks the archive incomplete: the run then
+        # refuses finalization instead of writing a failed archive that shows
+        # a dispatched publication descriptor with no outcome (W2 P7 review
+        # round 17).
+        self._on_lost_decision = on_lost_decision
+
+    def _mark_lost_decision(self) -> None:
+        """Mark the run's archive incomplete after a lost publication result."""
+        if self._on_lost_decision is not None:
+            self._on_lost_decision()
 
     def _note_error(self, exc: BaseException) -> None:
         """Note an outcome error this mediator itself is raising."""
@@ -444,22 +458,33 @@ class PublicationMediator:
             for note in getattr(failure, "__notes__", ()):
                 error.add_note(note)
             self._note_error(error)
+            before = trace_record_count(self._trace)
             try:
                 self._trace_result(descriptor, record)
             except Exception as trace_exc:
                 # The publication failure (and its failed or dispatched record)
                 # is the error the caller must see; the trace failure is the
-                # cause chain, not a replacement.
+                # cause chain, not a replacement. When the archive ledger did
+                # not receive the outcome, the archive is incomplete and must
+                # refuse finalization (review round 17).
+                if decision_record_lost(self._trace, before):
+                    self._mark_lost_decision()
                 raise error from trace_exc
             raise error from failure
         record = self._record(descriptor, status="dispatched")
+        before = trace_record_count(self._trace)
         try:
             self._trace_result(descriptor, record)
         except Exception as trace_exc:
             # The tree is already renamed into place. A trace failure must not
             # make the caller lose the dispatched record, or the terminal
             # ``error`` result would claim no effect happened while the
-            # destination exists.
+            # destination exists. A result the archive ledger did not receive
+            # marks the archive incomplete, so finalization refuses to write a
+            # failed archive that shows the descriptor with no outcome (review
+            # round 17).
+            if decision_record_lost(self._trace, before):
+                self._mark_lost_decision()
             msg = f"publication outcome could not be recorded on the contract trace: {trace_exc}"
             trace_error = PublicationTraceError(
                 DIAGNOSTIC_COMMIT_BODY_FAILURE, msg, effect_record=record
