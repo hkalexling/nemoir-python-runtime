@@ -35,6 +35,15 @@ from nemoir_runtime.capabilities import (
     effect_profiles_for_capability,
     get_effect_profile,
 )
+from nemoir_runtime.commit import (
+    DIAGNOSTIC_COMMIT_BODY_FAILURE,
+    MEDIATOR_OPERATIONS,
+    PUBLICATION_OPERATION,
+    ClassCommitOutcome,
+    CommitResult,
+    EffectRecord,
+    PublicationMediator,
+)
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
     is_sha256_digest,
@@ -74,8 +83,10 @@ from nemoir_runtime.snapshots import (
 from nemoir_runtime.subjects import (
     CANONICALIZER_NM1,
     SUBJECT_SCHEMA_ID,
+    Nm1Error,
     SubjectProvider,
     resolve_provider_root,
+    validate_path,
     validate_provider,
 )
 from nemoir_runtime.tools import AdmittedSubject, Tool, ToolContext, ToolRegistry
@@ -485,6 +496,11 @@ class _ClassState:
     state: str = RUNTIME_CLASS_NONE
     evidence: VerifierEvidence | None = None
     verifier_id: str | None = None
+    # The subject version of the most recently invalidated evidence. A stale
+    # denial names it as the expected version so the denial and its trace
+    # record show what the commit would have needed (spec §8.4; review round
+    # 11). Cleared when a fresh verification restores the class.
+    last_subject_version: str | None = None
 
 
 @dataclass
@@ -610,8 +626,23 @@ class ContractEnforcement:
         # the immutable ``subject_version`` string is kept here: the terminal
         # ``CommitResult`` is built from this map, and the handler-visible
         # ``AdmittedSubject`` copies on the stage's ``ToolContext`` share no
-        # object with it.
+        # object with it. ``_admitted_handles`` keeps the opaque store token
+        # the commit-bound publication must write, again private to the
+        # enforcement so no workflow value can reach the publication.
         self._admissions: dict[str, str | None] = {}
+        self._admitted_handles: dict[str, object] = {}
+        # The commit stage that wrote each admission. Publication is bound to
+        # the stage that admitted the class: a second commit stage in the same
+        # run must not publish an admission it did not make, even when it
+        # declares the same class (review round 16).
+        self._admission_stages: dict[str, str] = {}
+        # Exceptions the runtime itself raised at its own boundaries, keyed by
+        # identity and holding the exception object (so a recycled ``id``
+        # cannot alias). The terminal record trusts a diagnostic or outcome
+        # effect record only from an entry here; the public contract exception
+        # types are constructible by a stage handler, so the type alone is
+        # never proof of ownership (review round 8).
+        self._runtime_origins: dict[int, tuple[BaseException, str, object | None]] = {}
         # Verifier entries that have not completed yet, keyed by class. A
         # completion must match and consume its entry, so the public boundary
         # cannot fabricate a verified class without entering the contract's
@@ -627,8 +658,16 @@ class ContractEnforcement:
         # ``SnapshotStore.__init__`` and only a successful constructor is
         # followed by any other step that can raise.
         self._effect_mediator = self._build_effect_mediator(trace)
+        # Publication is mediator-owned and absent from the ordinary tool
+        # registry, so no model stage can dispatch it (spec §8.3.1 step 4).
+        self._publication_mediator = self._build_publication_mediator(trace)
         self._store = (
-            SnapshotStore(run_id=run_id, ir_sha256=contract.ir_sha256, trace=trace)
+            SnapshotStore(
+                run_id=run_id,
+                ir_sha256=contract.ir_sha256,
+                trace=trace,
+                on_contract_error=self._note_runtime_origin,
+            )
             if self._version_bound
             else None
         )
@@ -637,6 +676,45 @@ class ContractEnforcement:
     def store(self) -> SnapshotStore | None:
         """The run's snapshot store, or ``None`` for a freshness-only artifact."""
         return self._store
+
+    # -- runtime-owned exception provenance ------------------------------
+
+    def _note_runtime_origin(self, exc: BaseException) -> None:
+        """Record an exception the runtime itself raised at its own boundary.
+
+        Called only by the ``_denial`` constructors and by the effect and
+        publication mediators' error callbacks, all of which the runtime owns;
+        no workflow value, stage handler, or trace sink can reach this method.
+        """
+        diagnostic = getattr(exc, "diagnostic", None)
+        self._runtime_origins[id(exc)] = (
+            exc,
+            diagnostic if isinstance(diagnostic, str) else "",
+            getattr(exc, "effect_record", None),
+        )
+
+    def runtime_origin(self, exc: BaseException) -> tuple[str, object | None] | None:
+        """Return the noted ``(diagnostic, effect_record)`` for ``exc``.
+
+        ``None`` when ``exc`` was not noted by runtime-owned code — a handler
+        exception of the same public type is never believed, and its own
+        attributes are never read for a terminal record.
+        """
+        entry = self._runtime_origins.get(id(exc))
+        if entry is None or entry[0] is not exc:
+            return None
+        return entry[1], entry[2]
+
+    def _denial(self, diagnostic: str, message: str, **fields: Any) -> ContractDeniedError:
+        """Construct and note a denial this enforcement itself is raising.
+
+        Noting happens at the raise site, not around a call boundary that may
+        invoke a user-supplied trace sink: a sink exception of the same public
+        type is not runtime-owned and is never certified (review round 9).
+        """
+        denial = ContractDeniedError(diagnostic, message, **fields)
+        self._note_runtime_origin(denial)
+        return denial
 
     @property
     def effect_mediator(self) -> EffectMediator | None:
@@ -647,6 +725,8 @@ class ContractEnforcement:
 
     def close(self) -> None:
         self._closed = True
+        self._admitted_handles.clear()
+        self._admission_stages.clear()
         for active in self._active_verifications.values():
             if active.session is not None:
                 active.session.close()
@@ -691,6 +771,12 @@ class ContractEnforcement:
                 )
                 raise WorkflowValidationError(msg)
             state.state = RUNTIME_CLASS_DIRTY
+            if state.evidence is not None:
+                # Remember the version the commit would have needed before the
+                # current-evidence pointer is dropped, so a stale denial can
+                # name it (spec §8.4). A second invalidation without a fresh
+                # verification keeps the remembered version.
+                state.last_subject_version = state.evidence.subject_version
             state.evidence = None
             self._cancel_active_verification(class_id)
             if self._store is not None:
@@ -753,7 +839,7 @@ class ContractEnforcement:
                     "verifier entry cannot create a snapshot"
                 )
                 diagnostic = "NIR-EC009"
-                raise ContractDeniedError(diagnostic, msg, class_id=class_id)
+                raise self._denial(diagnostic, msg, class_id=class_id)
             if self._host_config is None:  # pragma: no cover - validated in __init__
                 msg = "contract verifier entry requires trusted host configuration"
                 raise WorkflowValidationError(msg)
@@ -874,6 +960,8 @@ class ContractEnforcement:
         state.state = RUNTIME_CLASS_VERIFIED
         state.evidence = evidence
         state.verifier_id = verifier_id
+        # A fresh verification supersedes any remembered invalidated version.
+        state.last_subject_version = None
 
     def _require_declared_verifier(self, class_id: str, verifier_id: str) -> None:
         """Require the contract's declared (class, verifier) pairing."""
@@ -916,7 +1004,7 @@ class ContractEnforcement:
             )
             for class_id in stage_spec.commit_requires
         }
-        return self._commit_prepared(prepared)
+        return self._commit_prepared(prepared, commit_stage=commit_stage)
 
     def admit(
         self,
@@ -967,7 +1055,7 @@ class ContractEnforcement:
             binding=binding,
             candidate=candidate,
         )
-        return self._commit_prepared({class_id: prepared})[class_id]
+        return self._commit_prepared({class_id: prepared}, commit_stage=commit_stage)[class_id]
 
     def _require_commit_stage(self, commit_stage: str) -> ContractStageSpec:
         stage_spec = self._stages.get(commit_stage)
@@ -1028,13 +1116,15 @@ class ContractEnforcement:
                 "no current verifier evidence is accepted"
             )
             diagnostic = "NIR-EC014"
-            self._record_commit_decision(
-                class_id=class_id,
-                binding=effective_binding,
-                outcome="denied",
-                diagnostic=diagnostic,
-            )
-            raise ContractDeniedError(
+            # A stale class still names the version its last accepted evidence
+            # carried, so the denial reports the comparison the commit needed
+            # (spec §8.4; review round 11). A never-verified class has none.
+            expected_version = state.last_subject_version if state is not None and stale else None
+            # Construct the denial before recording the decision: a trace-sink
+            # failure while recording must not replace the denial the runtime
+            # decided on, or the run would terminate with no terminal record
+            # (review round 11).
+            denial = self._denial(
                 diagnostic,
                 msg,
                 class_id=class_id,
@@ -1042,7 +1132,18 @@ class ContractEnforcement:
                 provider_id=provider_id,
                 commit_edge=edge,
                 observed=state.state if state is not None else RUNTIME_CLASS_NONE,
+                expected_subject_version=expected_version,
             )
+            self._record_commit_decision(
+                class_id=class_id,
+                binding=effective_binding,
+                outcome="denied",
+                diagnostic=diagnostic,
+                expected_subject_version=expected_version,
+                observed_subject_version=None,
+                note_on=denial,
+            )
+            raise denial
         if self._store is None:
             return _PreparedAdmission(
                 class_id=class_id,
@@ -1052,13 +1153,7 @@ class ContractEnforcement:
         evidence = state.evidence
         if evidence is None:  # pragma: no cover - verified implies evidence
             diagnostic = "NIR-EC014"
-            self._record_commit_decision(
-                class_id=class_id,
-                binding=effective_binding,
-                outcome="denied",
-                diagnostic=diagnostic,
-            )
-            raise ContractDeniedError(
+            denial = self._denial(
                 diagnostic,
                 f"commit '{commit_stage}' for class '{class_id}' has no bound evidence",
                 class_id=class_id,
@@ -1066,6 +1161,14 @@ class ContractEnforcement:
                 provider_id=provider_id,
                 commit_edge=edge,
             )
+            self._record_commit_decision(
+                class_id=class_id,
+                binding=effective_binding,
+                outcome="denied",
+                diagnostic=diagnostic,
+                note_on=denial,
+            )
+            raise denial
         handle = candidate if candidate is not None else evidence.snapshot_handle
         try:
             admission = self._store.resolve_commit(class_id, handle)
@@ -1089,7 +1192,7 @@ class ContractEnforcement:
         )
 
     def _commit_prepared(
-        self, prepared: Mapping[str, _PreparedAdmission]
+        self, prepared: Mapping[str, _PreparedAdmission], *, commit_stage: str
     ) -> dict[str, AdmittedSubject]:
         """Commit a fully resolved batch and emit one admitted decision each.
 
@@ -1132,21 +1235,107 @@ class ContractEnforcement:
         slots: dict[str, AdmittedSubject] = {}
         for class_id, item in prepared.items():
             self._admissions[class_id] = item.slot.subject_version
+            # The admitting stage is part of the admission state: only this
+            # stage's declared publication may consume the slot (review round
+            # 16).
+            self._admission_stages[class_id] = commit_stage
+            if item.slot.snapshot_handle is not None:
+                # Keep the opaque token private: the publication mediator reads
+                # it from here, never from a caller-supplied value.
+                self._admitted_handles[class_id] = item.slot.snapshot_handle
             slots[class_id] = item.slot
         return slots
+
+    def publish(self, *, stage_id: str) -> EffectRecord:
+        """Execute the stage's declared ``fs.publish_snapshot`` for its class.
+
+        The destination and subject come from the artifact's own
+        ``PublishSnapshotSpec``, and the opaque handle comes from the
+        runtime's private admission record, so no workflow, model, or DSL
+        value can redirect a publication. The stage must have admitted its
+        class in this run (not merely find an admission a different commit
+        stage made); a stage without a declared publication, or one whose
+        class was not admitted by this stage, is refused rather than
+        dispatched.
+        """
+        self._require_open()
+        stage_spec = self._require_commit_stage(stage_id)
+        publish_spec = stage_spec.publish
+        if publish_spec is None:
+            msg = f"commit stage '{stage_id}' declares no fs.publish_snapshot execution"
+            raise WorkflowValidationError(msg)
+        class_id = publish_spec.subject
+        if class_id not in stage_spec.commit_requires:
+            msg = (
+                f"publish_snapshot subject '{class_id}' is not in commit_requires "
+                f"for stage '{stage_id}'"
+            )
+            raise WorkflowValidationError(msg)
+        admitting_stage = self._admission_stages.get(class_id)
+        if admitting_stage != stage_id:
+            # Admission is bound to the stage that made it. The generated run
+            # loop always admits and publishes the current stage, but the
+            # public boundary must not let a second commit stage publish an
+            # admission it did not make (review round 16).
+            msg = (
+                f"stage '{stage_id}' cannot publish class '{class_id}': the class "
+                f"was admitted by stage '{admitting_stage}'"
+            )
+            raise WorkflowValidationError(msg)
+        handle = self._admitted_handles.get(class_id)
+        if handle is None:
+            msg = (
+                f"stage '{stage_id}' cannot publish class '{class_id}': the class "
+                "has no admitted snapshot for this run"
+            )
+            raise WorkflowValidationError(msg)
+        store = self._store
+        mediator = self._publication_mediator
+        if store is None or mediator is None:  # pragma: no cover - built together
+            msg = "commit-bound publication requires the run's snapshot store and mediator"
+            raise WorkflowValidationError(msg)
+        destination = _publish_destination(publish_spec.path)
+        return mediator.publish(
+            stage_id=stage_id,
+            snapshot=store.publication_payload(handle),
+            destination=destination,
+        )
+
+    def record_commit_error(self, *, diagnostic: str, binding: str | None) -> None:
+        """Record a post-admission commit failure for every admitted class.
+
+        A failure after admission cannot be a denial: the admission decision
+        was already recorded, and spec §8.3.1 step 7 requires the terminal
+        ``error`` record to preserve the admitted classes. The error decision
+        is recorded alongside the admitted one so the trace shows both, and
+        the diagnostic (``NIR-EC021``) names the failure the ABI table has no
+        more specific code for.
+        """
+        for class_id in self._admissions:
+            self._record_commit_decision(
+                class_id=class_id,
+                binding=binding,
+                outcome="error",
+                diagnostic=diagnostic,
+            )
 
     def result(
         self,
         *,
         status: Literal["admitted", "exited", "denied", "error"],
         diagnostic: str | None = None,
+        effects: tuple[EffectRecord, ...] = (),
     ) -> CommitResult:
         """Build the terminal ``agent-workflow.commit-result/v1`` record.
 
         A plain ``@exit`` returns ``exited`` with an empty classes map; a
-        logical commit returns ``admitted`` with the admitted class's subject
-        version and verifying stage; a denied commit returns ``denied`` with
-        the identifier that caused it (spec §8.3.1 step 7).
+        logical or published commit returns ``admitted`` with each admitted
+        class's subject version and verifying stage; a denied commit returns
+        ``denied`` with the identifier that caused it; and a failure after
+        admission returns ``error`` with the admitted classes preserved and
+        the commit-bound dispatches in order (already-dispatched effects, plus
+        a failed effect record for a publication failure) in ``effects``
+        (spec §8.3.1 step 7).
 
         ``classes`` is projected from :attr:`_admissions`, the runtime's own
         record of what it admitted — immutable subject-version strings that no
@@ -1155,7 +1344,7 @@ class ContractEnforcement:
         a frozen mapping of fresh copies exposed for the commit body only.
         """
         classes: dict[str, ClassCommitOutcome] = {}
-        if status == "admitted":
+        if status in ("admitted", "error"):
             for class_id, subject_version in self._admissions.items():
                 state = self._states.get(class_id)
                 classes[class_id] = ClassCommitOutcome(
@@ -1167,6 +1356,7 @@ class ContractEnforcement:
             run_id=self.run_id,
             ir_sha256=self.contract.ir_sha256,
             classes=MappingProxyType(classes),
+            effects=effects,
             diagnostic=diagnostic,
         )
 
@@ -1179,6 +1369,7 @@ class ContractEnforcement:
         diagnostic: str | None = None,
         expected_subject_version: str | None = None,
         observed_subject_version: str | None = None,
+        note_on: BaseException | None = None,
     ) -> None:
         """Record a pre-store commit decision on the optional trace sink.
 
@@ -1190,22 +1381,34 @@ class ContractEnforcement:
         stage's declared binding as-is: a freshness-only commit has no binding,
         and tracing ``snapshot_handle`` for it would disagree with both the
         contract and the raised denial.
+
+        ``note_on`` is set when this write records a decision that is already
+        represented by a runtime-owned exception (a denial): a trace-sink
+        failure must not replace that decision and drop its terminal record,
+        so the lost write becomes a note on the exception instead of an
+        exception out of the boundary (review round 11). Without ``note_on``
+        the failure propagates and the decision is not committed.
         """
         if self._trace is None:
             return
         provider = self._providers.get(class_id)
-        self._trace.commit_decision(
-            class_id=class_id,
-            binding=binding,
-            outcome=outcome,
-            schema=SUBJECT_SCHEMA_ID,
-            canonicalizer_version=(
-                provider.canonicalizer_version if provider is not None else CANONICALIZER_NM1
-            ),
-            diagnostic=diagnostic,
-            expected_subject_version=expected_subject_version,
-            observed_subject_version=observed_subject_version,
-        )
+        try:
+            self._trace.commit_decision(
+                class_id=class_id,
+                binding=binding,
+                outcome=outcome,
+                schema=SUBJECT_SCHEMA_ID,
+                canonicalizer_version=(
+                    provider.canonicalizer_version if provider is not None else CANONICALIZER_NM1
+                ),
+                diagnostic=diagnostic,
+                expected_subject_version=expected_subject_version,
+                observed_subject_version=observed_subject_version,
+            )
+        except Exception as trace_exc:
+            if note_on is None:
+                raise
+            note_on.add_note(f"contract trace decision write failed: {trace_exc!r}")
 
     def _build_effect_mediator(self, trace: ContractEventSink | None) -> EffectMediator | None:
         """Build exact-effect mediation from the generated artifact, if any.
@@ -1238,7 +1441,48 @@ class ContractEnforcement:
             confirmations={
                 item.policy_id: item.confirmation for item in self.contract.confirmations
             },
+            on_denial=self._note_runtime_origin,
         )
+
+    def _build_publication_mediator(
+        self, trace: ContractEventSink | None
+    ) -> PublicationMediator | None:
+        """Build the atomic publication mediator when a stage publishes.
+
+        Publication normalizes its destination under the same trusted effect
+        workspace root effect canonicalization uses, so an artifact that
+        declares a publication without that host configuration is malformed
+        and refused before any run starts (execution plan §3.5).
+        """
+        if not any(stage.publish is not None for stage in self.contract.stages):
+            return None
+        if self._host_config is None or self._host_config.effect_workspace_root is None:
+            msg = "commit-bound publication requires the trusted effect workspace root"
+            raise WorkflowValidationError(msg)
+        return PublicationMediator(
+            run_id=self.run_id,
+            ir_sha256=self.contract.ir_sha256,
+            workspace_root=self._host_config.effect_workspace_root,
+            trace=trace,
+            on_contract_error=self._note_runtime_origin,
+        )
+
+
+def _publish_destination(expr: ExprSpec) -> str:
+    """Resolve a ``PublishSnapshotSpec`` destination literal.
+
+    The IR validator pins the destination to a single-line ``path`` string
+    literal; re-checking the shape here keeps a hand-built contract from
+    smuggling a non-literal destination into the mediator, which normalizes
+    and validates the value itself.
+    """
+    if expr.kind != "literal" or expr.type != "path" or not isinstance(expr.value, str):
+        msg = (
+            "NIR-EC019 publish_snapshot destination must be a single-line string "
+            "literal of type 'path'"
+        )
+        raise WorkflowValidationError(msg)
+    return expr.value
 
 
 def _contract_classes(contract: ContractSpec) -> list[str]:
@@ -1328,11 +1572,13 @@ def _validate_contract_stage_roles(contract: ContractSpec) -> None:
                 )
                 raise WorkflowValidationError(msg)
             seen_commits.add(class_id)
-        # ``live_admission`` (P9) and ``fs.publish_snapshot`` (P6) are not
-        # implemented; refusing them here means the compiler target-support
-        # flip can never silently preserve less than it claims, and a
-        # hand-built contract cannot reach them by omitting the feature list.
-        _reject_unimplemented_stage(stage_spec)
+        # ``live_admission`` (P9) is not implemented; refusing it here means
+        # the compiler target-support flip can never silently preserve less
+        # than it claims, and a hand-built contract cannot reach it by
+        # omitting the feature list. ``fs.publish_snapshot`` (P6) is
+        # implemented, but only for a version-bound protected commit whose
+        # subject is admitted.
+        _validate_stage_operation(stage_spec, version_bound=version_bound)
         # A verifier cannot invalidate the class it verifies: the transfer
         # order in the runtime applies invalidation before verification, so
         # such a declaration would silently cancel its own evidence (spec §2,
@@ -1562,16 +1808,42 @@ def _validate_contract_providers(contract: ContractSpec) -> None:
         validate_provider(provider)
 
 
+def _validate_mediator_operation_shape(manifest: WorkflowManifest) -> None:
+    """Reject a model-visible mediator operation in any manifest.
+
+    ``fs.publish_snapshot`` is dispatched by the runtime's publication
+    mediator, never by a stage handler: no stage may require it, and it must
+    never be lowered to a tool execution (spec §8.3.1 step 4, ``NIR-EC019``).
+    The check is unconditional so a non-contract artifact cannot smuggle the
+    reserved capability into the ordinary tool registry either.
+    """
+    for stage in manifest.stages:
+        if PUBLICATION_OPERATION in stage.requires:
+            msg = (
+                f"NIR-EC019 '{PUBLICATION_OPERATION}' must not appear in stage "
+                f"'{stage.id}' requires; it is a mediator operation, not a "
+                "model-visible capability"
+            )
+            raise WorkflowValidationError(msg)
+        if stage.execution.kind == "tool" and stage.execution.capability == PUBLICATION_OPERATION:
+            msg = (
+                f"NIR-EC019 mediator operation '{PUBLICATION_OPERATION}' must not "
+                f"be lowered as a tool execution on stage '{stage.id}'"
+            )
+            raise WorkflowValidationError(msg)
+
+
 def _validate_contract_roles(contract: ContractSpec, manifest: WorkflowManifest) -> None:
-    """Fail closed on contract shapes the generated runtime cannot enforce yet.
+    """Fail closed on contract shapes the generated runtime cannot enforce.
 
     Static validation rejects these artifacts, but a hand-built
     ``WorkflowRuntime`` bypasses the compiler, so the runtime re-checks the
-    roles it acts on. ``live_admission`` and ``fs.publish_snapshot`` are
-    deliberately unimplemented in P5 (P9 and P6 own them); rejecting them here
-    means the compiler target-support flip can never silently preserve less
-    than it claims. A ``version_bound_subjects/v1`` artifact must provide the
-    trusted host root for every class it names, and every
+    roles it acts on. ``live_admission`` is deliberately unimplemented (P9)
+    and rejects with ``NIR-EC011``; a declared ``fs.publish_snapshot`` must
+    carry the same mediator-operation shape the compiler emits (workflow-level
+    capability, absent from every stage's ``requires``, no tool execution). A
+    ``version_bound_subjects/v1`` artifact must provide the trusted host root
+    for every class it names, and every
     ``before ... requires user.confirm`` policy must carry the
     compiler-synthesized ``exact_descriptor`` binding (no silent fallback to
     boolean confirmation).
@@ -1589,6 +1861,41 @@ def _validate_contract_roles(contract: ContractSpec, manifest: WorkflowManifest)
             msg = (
                 f"contract names stage '{stage_spec.stage_id}' which is not in the "
                 "workflow manifest"
+            )
+            raise WorkflowValidationError(msg)
+    # Publication is a mediator operation: the compiler records it in the
+    # workflow-level capabilities list for target preservation, lowers it to
+    # the typed `publish_snapshot` form, and keeps it out of every stage's
+    # `requires`. Re-check the same shape at the boundary so a hand-built
+    # artifact cannot present a model-visible or mistyped publication
+    # (mirroring the compiler's ``NIR-EC019``).
+    for stage_spec in contract.stages:
+        if stage_spec.publish is None:
+            continue
+        stage = stages_by_id[stage_spec.stage_id]
+        if PUBLICATION_OPERATION not in manifest.capabilities:
+            msg = (
+                f"NIR-EC019 '{PUBLICATION_OPERATION}' must be recorded in the "
+                f"workflow-level capabilities list for stage '{stage.id}'"
+            )
+            raise WorkflowValidationError(msg)
+        if stage.execution.kind == "tool":
+            msg = (
+                f"NIR-EC019 mediator operation '{PUBLICATION_OPERATION}' must use the "
+                f"typed publish_snapshot execution form, not a tool execution on "
+                f"stage '{stage.id}'"
+            )
+            raise WorkflowValidationError(msg)
+        if stage.writes:
+            # Publication is a mediator-owned deterministic body: it writes
+            # the admitted snapshot and produces no stage output, so a
+            # declared write could never be materialized. The compiler
+            # refuses the shape (`NIR-EC019`); re-check it here so a
+            # hand-built artifact cannot publish and then fail output
+            # validation after the external effect (review round 11).
+            msg = (
+                f"NIR-EC019 publication stage '{stage.id}' declares outputs; "
+                "fs.publish_snapshot produces no stage output"
             )
             raise WorkflowValidationError(msg)
     if not contract.required_features:
@@ -1651,8 +1958,16 @@ def _validate_contract_roles(contract: ContractSpec, manifest: WorkflowManifest)
                 raise WorkflowValidationError(msg)
 
 
-def _reject_unimplemented_stage(stage_spec: ContractStageSpec) -> None:
-    """Fail closed on contract operations P5 does not implement."""
+def _validate_stage_operation(stage_spec: ContractStageSpec, *, version_bound: bool) -> None:
+    """Fail closed on contract operations or bindings the runtime cannot preserve.
+
+    ``live_admission`` (P9) stays refused with ``NIR-EC011``. A declared
+    ``fs.publish_snapshot`` is preserved only for a version-bound protected
+    commit whose subject is in ``commit_requires``: a freshness-only artifact
+    has no snapshot handle to publish, and a publication outside the commit's
+    subject set would publish a class the commit never admitted (mirroring
+    the compiler's ``NIR-EC019``).
+    """
     if stage_spec.commit_binding == "live_admission":
         msg = (
             "NIR-EC011 target cannot preserve commit binding 'live_admission'; "
@@ -1660,12 +1975,33 @@ def _reject_unimplemented_stage(stage_spec: ContractStageSpec) -> None:
             "binding is not implemented"
         )
         raise WorkflowValidationError(msg)
-    if stage_spec.publish is not None:
+    if stage_spec.publish is None:
+        return
+    if not version_bound:
         msg = (
-            "NIR-EC011 target cannot preserve operation 'fs.publish_snapshot'; "
-            "atomic snapshot publication is not implemented"
+            f"NIR-EC019 fs.publish_snapshot requires the '{CONTRACT_FEATURE_VERSION_BOUND}' feature"
         )
         raise WorkflowValidationError(msg)
+    if stage_spec.publish.subject not in stage_spec.commit_requires:
+        msg = (
+            f"NIR-EC019 publish_snapshot subject '{stage_spec.publish.subject}' must be "
+            f"listed in commit_requires for stage '{stage_spec.stage_id}'"
+        )
+        raise WorkflowValidationError(msg)
+    # The destination is a single-line ``path`` literal normalized under the
+    # trusted workspace root. The mediator re-checks it before writing, but a
+    # malformed intrinsic must fail closed at construction rather than after
+    # admission (review round 16): the compiler's static validation already
+    # rejects it as ``NIR-EC019``.
+    destination = _publish_destination(stage_spec.publish.path)
+    try:
+        validate_path(destination)
+    except Nm1Error as exc:
+        msg = (
+            f"NIR-EC019 publish_snapshot destination '{destination}' for stage "
+            f"'{stage_spec.stage_id}' is not a canonical nm1 path: {exc.message}"
+        )
+        raise WorkflowValidationError(msg) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -1689,41 +2025,6 @@ class WorkflowState:
     current_stage_id: str
     stage_outputs: Mapping[str, Mapping[str, Any]]
     steps: int
-
-
-COMMIT_RESULT_SCHEMA = "agent-workflow.commit-result/v1"
-
-
-@dataclass(frozen=True)
-class ClassCommitOutcome:
-    """One class entry in a :class:`CommitResult` (spec §8.3.1 step 7).
-
-    ``subject_version`` is present only for a version-bound class with current
-    evidence; a logical-only acceptance in a freshness-only artifact still
-    names the verifier that produced the accepted result.
-    """
-
-    subject_version: str | None = None
-    verifier: str | None = None
-
-
-@dataclass(frozen=True)
-class CommitResult:
-    """The ``agent-workflow.commit-result/v1`` terminal record (spec §8.3.1).
-
-    P5 emits the logical status (``exited``/``admitted``/``denied``); P6 adds
-    external publication ``effects`` and the ``error`` status. A denial
-    terminates the workflow and is reported on the raised
-    :class:`~nemoir_runtime.errors.ContractDeniedError` as well as here.
-    """
-
-    schema: str = COMMIT_RESULT_SCHEMA
-    status: Literal["admitted", "exited", "denied", "error"] = "exited"
-    run_id: str = ""
-    ir_sha256: str = ""
-    classes: Mapping[str, ClassCommitOutcome] = field(default_factory=dict)  # type: ignore[reportUnknownVariableType]
-    effects: tuple[object, ...] = ()
-    diagnostic: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1892,6 +2193,37 @@ class DeterministicStageExecutor:
 # ---------------------------------------------------------------------------
 
 
+def _set_terminal_result(exc: BaseException, result: CommitResult | None) -> None:
+    """Write the runtime-owned terminal record onto a failed run.
+
+    ``commit_result`` is a runtime-owned channel on a failed run: the runtime
+    attaches its own record when it has one and clears any attribute a
+    handler or finalization failure supplied when it does not, so an
+    untrusted value can never reach the caller. An exception type that
+    refuses the attribute could not have carried a forged one either, so a
+    refused write is ignored rather than masking the original failure
+    (review round 15).
+    """
+    with contextlib.suppress(AttributeError):
+        cast("Any", exc).commit_result = result
+
+
+def _attach_terminal_result(exc: BaseException, result: WorkflowResult | None) -> None:
+    """Attach a completed run's terminal record to a finalization failure.
+
+    ``finish_run`` runs after ``run_completed`` has been emitted; if archive
+    finalization then fails, the commit already happened and the caller must
+    still see its terminal ``CommitResult`` (spec §8.3.1 step 7). The commit
+    status stays ``admitted``: the failure is in the archive recorder, not in
+    the commit, and the contract trace already holds the admitted decision
+    and the publication result. The run's own record always wins over any
+    ``commit_result`` attribute the finalization exception carries; a run
+    whose terminal result has no contract record clears the attribute
+    instead (review rounds 8 and 15).
+    """
+    _set_terminal_result(exc, None if result is None else result.commit_result)
+
+
 class WorkflowRuntime:
     def __init__(
         self,
@@ -1937,6 +2269,7 @@ class WorkflowRuntime:
         # any supplied config must match the artifact's declarations exactly
         # (no missing or undeclared root ids). A config without a contract
         # cannot be validated, so it fails closed too.
+        _validate_mediator_operation_shape(manifest)
         if contract is None:
             if host_config is not None:
                 msg = "contract host configuration requires a contract manifest"
@@ -1957,7 +2290,21 @@ class WorkflowRuntime:
             if host_config is not None:
                 host_config.validate_for(contract)
             _validate_contract_roles(contract, manifest)
-        tools.require_capabilities(manifest.capabilities)
+        # `fs.publish_snapshot` is a mediator operation recorded in the
+        # workflow-level capabilities list for target preservation, not an
+        # ordinary tool. It is exempt from the registry requirement only when
+        # the contract actually declares a publication: a non-contract
+        # artifact (or a contract without a publication role) must still
+        # provide a registered handler like any other capability, otherwise
+        # the reserved name would silently bypass the tool requirement
+        # (review round 5).
+        publication_declared = contract is not None and any(
+            stage_spec.publish is not None for stage_spec in contract.stages
+        )
+        exempt_operations: frozenset[str] = (
+            MEDIATOR_OPERATIONS if publication_declared else frozenset()
+        )
+        tools.require_capabilities(manifest.capabilities - exempt_operations)
 
         self._stage_map: dict[str, StageSpec] = {}
         for s in manifest.stages:
@@ -2128,17 +2475,33 @@ class WorkflowRuntime:
                 "run_started",
                 metadata={"workflow_id": self._manifest.workflow_id, "entry": current_id},
             )
-        except BaseException:
+        except BaseException as exc:
             # The run-scoped enforcement owns a scratch directory from the
             # moment it is built, but the run's own try/finally starts only
             # after initialization. A failing recorder or event sink must
-            # close it here or the store leaks its scratch directory.
+            # close it here or the store leaks its scratch directory. The run
+            # never started, so it has no terminal record: a ``commit_result``
+            # attribute on the setup failure is cleared like any other
+            # untrusted value (review round 15).
+            _set_terminal_result(exc, None)
             if contract_run is not None:
                 contract_run.close()
             raise
         # Set once the success path finalizes, so a finalization failure
         # itself never triggers a second terminal event/finalization below.
         finalized = False
+        # The terminal result emitted by ``run_completed``; a recorder or
+        # archive finalization failure after that point must still carry it
+        # on the raised exception (review round 5).
+        terminal_result: WorkflowResult | None = None
+        # Per-iteration state the error handler reads: non-empty
+        # ``admitted_slots`` proves admission succeeded before a failure (so
+        # the terminal record is ``error``, not ``denied``), and
+        # ``stage_effects`` holds any commit-bound dispatch the commit body
+        # performed.
+        admitted_slots: dict[str, AdmittedSubject] = {}
+        stage_effects: tuple[EffectRecord, ...] = ()
+        contract_stage: ContractStageSpec | None = None
 
         try:
             try:
@@ -2155,7 +2518,8 @@ class WorkflowRuntime:
                     contract_stage = (
                         contract_run.stage(stage.id) if contract_run is not None else None
                     )
-                    admitted_slots: dict[str, AdmittedSubject] = {}
+                    admitted_slots = {}
+                    stage_effects = ()
                     session: VerifierSession | None = None
                     if contract_run is not None and contract_stage is not None:
                         # Admission runs before the commit body: a denied commit
@@ -2168,20 +2532,16 @@ class WorkflowRuntime:
                             # validates every required class against current
                             # evidence before writing any admitted slot, so a
                             # later stale or handle denial leaves no partial
-                            # admission (spec §8.3.1 step 2).
-                            try:
-                                admitted_slots.update(
-                                    contract_run.admit_batch(
-                                        commit_stage=stage.id,
-                                        predecessor=predecessor_id,
-                                        binding=contract_stage.commit_binding,
-                                    )
+                            # admission (spec §8.3.1 step 2). A denial is left
+                            # bare here: the run-level handler owns the terminal
+                            # record and attaches it once for every denial.
+                            admitted_slots.update(
+                                contract_run.admit_batch(
+                                    commit_stage=stage.id,
+                                    predecessor=predecessor_id,
+                                    binding=contract_stage.commit_binding,
                                 )
-                            except ContractDeniedError as exc:
-                                exc.commit_result = contract_run.result(
-                                    status="denied", diagnostic=exc.diagnostic
-                                )
-                                raise
+                            )
                         if contract_stage.verifier_for is not None:
                             session = contract_run.enter_verifier(
                                 contract_stage.verifier_for,
@@ -2220,7 +2580,19 @@ class WorkflowRuntime:
                     visit_id = rec.begin_stage_visit(stage.id)
                     await emitter.emit("stage_started", stage_id=stage.id)
                     try:
-                        if stage.execution.kind == "tool":
+                        raw_output: Mapping[str, Any]
+                        if (
+                            contract_run is not None
+                            and contract_stage is not None
+                            and contract_stage.publish is not None
+                        ):
+                            # ``fs.publish_snapshot`` is the deterministic
+                            # commit body: the mediator publishes the exact
+                            # snapshot named by the admitted slot, and no
+                            # model or tool handler runs (spec §8.3.1 step 4).
+                            stage_effects = (contract_run.publish(stage_id=stage.id),)
+                            raw_output = {}
+                        elif stage.execution.kind == "tool":
                             raw_output = await self._deterministic_executor.execute(ctx)
                         else:
                             raw_output = await self._stage_executor.execute(ctx)
@@ -2264,7 +2636,9 @@ class WorkflowRuntime:
                         commit_result = None
                         if contract_run is not None:
                             if contract_stage is not None and contract_stage.commit_requires:
-                                commit_result = contract_run.result(status="admitted")
+                                commit_result = contract_run.result(
+                                    status="admitted", effects=stage_effects
+                                )
                             else:
                                 commit_result = contract_run.result(status="exited")
                         result = WorkflowResult(
@@ -2277,6 +2651,7 @@ class WorkflowRuntime:
                             commit_result=commit_result,
                         )
                         await emitter.emit("run_completed", result=result)
+                        terminal_result = result
                         finalized = True
                         rec.finish_run("complete")
                         return result
@@ -2292,35 +2667,117 @@ class WorkflowRuntime:
                     current_id = selected.to
             except Exception as exc:
                 if finalized:
+                    # The run completed and emitted its terminal result; only
+                    # recorder/archive finalization failed. Keep the terminal
+                    # record on the exception so the caller can still see the
+                    # admitted commit and its effects.
+                    _attach_terminal_result(exc, terminal_result)
                     raise
-                if (
-                    contract_run is not None
-                    and isinstance(exc, ContractDeniedError)
-                    and exc.commit_result is None
-                ):
-                    # Every contract denial terminates the run and returns a
-                    # terminal record (spec §8.3.1 step 7). Denials the runtime
-                    # reaches before commit admission — snapshot creation or
-                    # verifier-entry failures, and effect-mediation denials —
-                    # attach the denied record here; admission denials already
-                    # attached theirs in ``admit``.
-                    exc.commit_result = contract_run.result(
-                        status="denied", diagnostic=exc.diagnostic
+                # The terminal record is always rebuilt from runtime state.
+                # A pre-existing ``commit_result`` attribute on a handler
+                # exception is never trusted: a commit body can set one, and
+                # the failed run must expose the runtime's record — or none at
+                # all on a pre-admission fall-through — instead of the forged
+                # value. Clearing first also covers a runtime without a
+                # contract, which has no terminal-record channel at all
+                # (review rounds 7 and 15).
+                _set_terminal_result(exc, None)
+                if contract_run is not None:
+                    # Only an exception the runtime noted at one of its own
+                    # boundaries may supply a terminal diagnostic or an outcome
+                    # effect record. The contract exception types are public,
+                    # so a handler can raise one of its own; the run-owned
+                    # registry entry — never the type or its attributes — is
+                    # the ownership proof (review round 8).
+                    origin = contract_run.runtime_origin(exc)
+                    if admitted_slots:
+                        # Admission already succeeded, so the failure cannot be
+                        # a denial: the terminal record is ``error`` and keeps
+                        # the admitted classes (spec §8.3.1 step 7). Already-
+                        # dispatched effects are preserved in order, and a
+                        # publication failure (or a trace failure after a
+                        # completed rename) appends the outcome effect record;
+                        # every other post-admission failure uses the frozen
+                        # commit-body code.
+                        diagnostic = (
+                            origin[0] if origin is not None else DIAGNOSTIC_COMMIT_BODY_FAILURE
+                        )
+                        terminal_effects: tuple[EffectRecord, ...] = stage_effects
+                        if origin is not None and isinstance(origin[1], EffectRecord):
+                            terminal_effects = (*stage_effects, origin[1])
+                        # Attach the terminal record before the trace write: a
+                        # sink that failed the commit body may fail the error
+                        # decision too, and the original failure must keep its
+                        # terminal record.
+                        _set_terminal_result(
+                            exc,
+                            contract_run.result(
+                                status="error", diagnostic=diagnostic, effects=terminal_effects
+                            ),
+                        )
+                        try:
+                            contract_run.record_commit_error(
+                                diagnostic=diagnostic,
+                                binding=(
+                                    contract_stage.commit_binding
+                                    if contract_stage is not None
+                                    else None
+                                ),
+                            )
+                        except Exception as trace_exc:
+                            # The trace failure is secondary; keep the original
+                            # error and its terminal record, and surface the
+                            # lost error decision as a note rather than a
+                            # replacement exception.
+                            exc.add_note(
+                                f"contract trace error-decision write failed: {trace_exc!r}"
+                            )
+                    elif isinstance(exc, ContractDeniedError) and origin is not None:
+                        # A runtime-raised denial terminates the run and
+                        # returns a terminal record (spec §8.3.1 step 7):
+                        # snapshot creation or verifier-entry failures,
+                        # effect-mediation denials, and admission denials. A
+                        # handler-raised ``ContractDeniedError`` is unmarked,
+                        # so it is never certified as a denial.
+                        _set_terminal_result(
+                            exc,
+                            contract_run.result(status="denied", diagnostic=origin[0]),
+                        )
+                try:
+                    rec.record_run_error(exc)
+                except Exception as rec_exc:
+                    # A recorder write failure must not replace the original
+                    # failure and its terminal record; surface the lost write
+                    # as a note instead (review rounds 7-8).
+                    exc.add_note(f"recorder run-error write failed: {rec_exc!r}")
+                try:
+                    await emitter.emit(
+                        "run_failed",
+                        error=str(exc),
+                        metadata={"reason": type(exc).__name__},
                     )
-                rec.record_run_error(exc)
-                await emitter.emit(
-                    "run_failed",
-                    error=str(exc),
-                    metadata={"reason": type(exc).__name__},
-                )
-                # A blocked finalization is loud: it chains onto the original error.
-                rec.finish_run("failed")
+                except Exception as emit_exc:
+                    # A failing event sink is reported as a note; the original
+                    # failure and its terminal record stay authoritative
+                    # (review round 8).
+                    exc.add_note(f"run_failed event emission failed: {emit_exc!r}")
+                try:
+                    # A blocked finalization is loud as a note, never as a
+                    # replacement that would drop the terminal record (review
+                    # round 8).
+                    rec.finish_run("failed")
+                except Exception as finalize_exc:
+                    exc.add_note(f"recorder run finalization failed: {finalize_exc!r}")
                 raise
-            except BaseException:
+            except BaseException as exc:
                 if finalized:
+                    _attach_terminal_result(exc, terminal_result)
                     raise
                 # Cancellation (or interpreter shutdown): finalize as interrupted
                 # without emitting a live event, and never mask the original.
+                # The run has no terminal record, so a handler-supplied
+                # ``commit_result`` attribute is cleared (review round 15).
+                _set_terminal_result(exc, None)
                 with contextlib.suppress(Exception):
                     rec.finish_run("interrupted")
                 raise

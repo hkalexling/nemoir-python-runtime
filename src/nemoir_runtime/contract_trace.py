@@ -51,10 +51,13 @@ KIND_COMMIT_DECISION = "commit_decision"
 KIND_EFFECT_DESCRIPTOR = "effect_descriptor"
 KIND_EFFECT_CONFIRMATION = "effect_confirmation"
 KIND_EFFECT_DISPATCH = "effect_dispatch"
+KIND_PUBLICATION_DESCRIPTOR = "publication_descriptor"
+KIND_PUBLICATION_RESULT = "publication_result"
 
-COMMIT_OUTCOMES = frozenset({"admitted", "denied"})
+COMMIT_OUTCOMES = frozenset({"admitted", "denied", "error"})
 DESCRIPTOR_OUTCOMES = frozenset({"prepared", "denied"})
 DISPATCH_OUTCOMES = frozenset({"consumed", "denied"})
+PUBLICATION_OUTCOMES = frozenset({"dispatched", "failed"})
 COMMIT_BINDINGS = frozenset({"snapshot_handle", "live_admission"})
 # A confirmation outcome is a decision, not a diagnostic: a user declining is
 # not a contract violation, so the denied form carries a `reason` instead of a
@@ -106,6 +109,29 @@ _REQUIRED_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType(
         KIND_EFFECT_DISPATCH: frozenset(
             {"policy_id", "outcome", "schema", "canonicalizer_version"}
         ),
+        KIND_PUBLICATION_DESCRIPTOR: frozenset(
+            {
+                "stage_id",
+                "class_id",
+                "subject_version",
+                "destination",
+                "effect_id",
+                "schema",
+                "canonicalizer_version",
+            }
+        ),
+        KIND_PUBLICATION_RESULT: frozenset(
+            {
+                "stage_id",
+                "class_id",
+                "subject_version",
+                "destination",
+                "outcome",
+                "effect_id",
+                "schema",
+                "canonicalizer_version",
+            }
+        ),
     }
 )
 
@@ -132,6 +158,8 @@ _OPTIONAL_FIELDS: Mapping[str, frozenset[str]] = MappingProxyType(
                 "diagnostic",
             }
         ),
+        KIND_PUBLICATION_DESCRIPTOR: frozenset(),
+        KIND_PUBLICATION_RESULT: frozenset({"diagnostic"}),
     }
 )
 
@@ -261,6 +289,32 @@ class ContractEventSink(Protocol):
         effect_id: str | None = None,
         expected_effect_id: str | None = None,
         observed_effect_id: str | None = None,
+        diagnostic: str | None = None,
+    ) -> None: ...
+
+    def publication_descriptor(
+        self,
+        *,
+        stage_id: str,
+        class_id: str,
+        subject_version: str,
+        destination: str,
+        effect_id: str,
+        schema: str,
+        canonicalizer_version: str,
+    ) -> None: ...
+
+    def publication_result(
+        self,
+        *,
+        stage_id: str,
+        class_id: str,
+        subject_version: str,
+        destination: str,
+        outcome: str,
+        effect_id: str,
+        schema: str,
+        canonicalizer_version: str,
         diagnostic: str | None = None,
     ) -> None: ...
 
@@ -513,6 +567,67 @@ class ContractTrace:
             diagnostic=diagnostic,
         )
 
+    def publication_descriptor(
+        self,
+        *,
+        stage_id: str,
+        class_id: str,
+        subject_version: str,
+        destination: str,
+        effect_id: str,
+        schema: str,
+        canonicalizer_version: str,
+    ) -> None:
+        """Record one built publication descriptor and its ``PublicationId``.
+
+        The destination is the normalized workspace-relative directory, never
+        the trusted absolute root; ``effect_id`` is exactly the descriptor's
+        ``PublicationId``, which the following result record reuses.
+        """
+        self._append(
+            KIND_PUBLICATION_DESCRIPTOR,
+            stage_id=stage_id,
+            class_id=class_id,
+            subject_version=subject_version,
+            destination=destination,
+            effect_id=effect_id,
+            schema=schema,
+            canonicalizer_version=canonicalizer_version,
+        )
+
+    def publication_result(
+        self,
+        *,
+        stage_id: str,
+        class_id: str,
+        subject_version: str,
+        destination: str,
+        outcome: str,
+        effect_id: str,
+        schema: str,
+        canonicalizer_version: str,
+        diagnostic: str | None = None,
+    ) -> None:
+        """Record the external publication outcome (dispatched or failed).
+
+        Unlike ``effect_dispatch`` (the permit-consume decision), this records
+        whether the atomic rename completed. A failed publication carries the
+        diagnostic that terminated the commit (``NIR-EC020``); the terminal
+        ``CommitResult`` holds the same effect record.
+        """
+        self._append(
+            KIND_PUBLICATION_RESULT,
+            stage_id=stage_id,
+            class_id=class_id,
+            subject_version=subject_version,
+            destination=destination,
+            outcome=outcome,
+            effect_id=effect_id,
+            schema=schema,
+            canonicalizer_version=canonicalizer_version,
+            diagnostic=diagnostic,
+        )
+
     # -- integrity and export -------------------------------------------
 
     def problems(self) -> tuple[str, ...]:
@@ -597,6 +712,7 @@ class ContractTrace:
             "stage_id",
             "policy_id",
             "capability",
+            "destination",
         ):
             value = record.get(field)
             if value is not None and (not isinstance(value, str) or not value):
@@ -627,8 +743,8 @@ class ContractTrace:
             binding = record.get("binding")
             if binding is not None and binding not in COMMIT_BINDINGS:
                 found.append(f"{where}: invalid commit binding {binding!r}")
-            if outcome == "denied" and diagnostic is None:
-                found.append(f"{where}: a denied commit must name its diagnostic")
+            if outcome in ("denied", "error") and diagnostic is None:
+                found.append(f"{where}: a denied or errored commit must name its diagnostic")
         elif kind == KIND_EFFECT_DESCRIPTOR:
             outcome = record.get("outcome")
             if outcome not in DESCRIPTOR_OUTCOMES:
@@ -681,6 +797,15 @@ class ContractTrace:
                     found.append(f"{where}: a consumed permit must name the permit")
                 if record.get("effect_id") is None:
                     found.append(f"{where}: a consumed permit must name its effect id")
+        elif kind == KIND_PUBLICATION_RESULT:
+            outcome = record.get("outcome")
+            if outcome not in PUBLICATION_OUTCOMES:
+                found.append(f"{where}: invalid publication outcome {outcome!r}")
+            elif outcome == "failed":
+                if diagnostic is None:
+                    found.append(f"{where}: a failed publication must name its diagnostic")
+            elif diagnostic is not None:
+                found.append(f"{where}: a dispatched publication must not name a diagnostic")
         elif kind == KIND_SNAPSHOT_FAILURE and diagnostic is None:
             found.append(f"{where}: a snapshot failure must name its diagnostic")
         if kind == KIND_VERIFIER_EVIDENCE:

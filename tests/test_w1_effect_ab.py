@@ -445,6 +445,69 @@ def test_missing_protected_argument_denies_before_confirmation(tmp_path: Path) -
     assert error.value.diagnostic == "NIR-EC015"
 
 
+class _FailingDescriptorSink(ContractTrace):
+    """A ledger whose ``effect_descriptor`` write raises."""
+
+    def effect_descriptor(self, **fields: Any) -> None:
+        del fields
+        msg = "sink refuses effect_descriptor"
+        raise RuntimeError(msg)
+
+
+class _FailingDispatchSink(ContractTrace):
+    """A ledger whose ``effect_dispatch`` write raises."""
+
+    def effect_dispatch(self, **fields: Any) -> None:
+        del fields
+        msg = "sink refuses effect_dispatch"
+        raise RuntimeError(msg)
+
+
+def _sink_mediator(root: Path, sink: ContractTrace) -> EffectMediator:
+    return EffectMediator(run_id="run-1", ir_sha256=IR_SHA256, workspace_root=root, trace=sink)
+
+
+def test_failing_trace_sink_cannot_replace_an_effect_denial(tmp_path: Path) -> None:
+    """A sink failure while recording a denied descriptor keeps the denial.
+
+    ``_prepare`` constructs the ``NIR-EC015`` denial before ``prepare`` traces
+    the denied descriptor, so the trace failure becomes a note (review round
+    12).
+    """
+    root = _workspace(tmp_path)
+    mediator = _sink_mediator(root, _FailingDescriptorSink(run_id="run-1", ir_sha256=IR_SHA256))
+    with pytest.raises(ContractDeniedError) as denied:
+        _prepare(mediator, path=Path("/etc/passwd"))
+    assert denied.value.diagnostic == "NIR-EC015"
+    notes = getattr(denied.value, "__notes__", [])
+    assert any("descriptor write failed" in note for note in notes), notes
+
+
+def test_failing_trace_sink_cannot_replace_a_missing_profile_denial(
+    tmp_path: Path,
+) -> None:
+    """``deny_missing_profile`` constructs the denial before tracing it."""
+    root = _workspace(tmp_path)
+    mediator = _sink_mediator(root, _FailingDescriptorSink(run_id="run-1", ir_sha256=IR_SHA256))
+    with pytest.raises(ContractDeniedError) as denied:
+        mediator.deny_missing_profile(stage_id="Apply", capability="os.shell", policy_id=POLICY_ID)
+    assert denied.value.diagnostic == "NIR-EC018"
+    notes = getattr(denied.value, "__notes__", [])
+    assert any("descriptor write failed" in note for note in notes), notes
+
+
+def test_failing_trace_sink_cannot_replace_a_dispatch_denial(tmp_path: Path) -> None:
+    """A sink failure while recording a denied dispatch keeps the denial."""
+    root = _workspace(tmp_path)
+    mediator = _sink_mediator(root, _FailingDispatchSink(run_id="run-1", ir_sha256=IR_SHA256))
+    prepared = _prepare(mediator)
+    with pytest.raises(ContractDeniedError) as denied:
+        mediator.consume(None, prepared)
+    assert denied.value.diagnostic == "NIR-EC015"
+    notes = getattr(denied.value, "__notes__", [])
+    assert any("dispatch write failed" in note for note in notes), notes
+
+
 # ---------------------------------------------------------------------------
 # 7. Confirmation display
 # ---------------------------------------------------------------------------

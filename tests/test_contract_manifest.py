@@ -99,10 +99,10 @@ def _contract_spec(ir_sha256: str, provider: SubjectProvider) -> ContractSpec:
 
 
 def _logical_contract_spec(ir_sha256: str, provider: SubjectProvider) -> ContractSpec:
-    """The frozen fixture's contract without the P6 publication operation.
+    """The frozen fixture's contract without the publication operation.
 
-    P5 enforces snapshot-bound logical commits and deliberately rejects
-    ``fs.publish_snapshot``; this is the generated shape a P5 runtime accepts.
+    P5 enforced snapshot-bound logical commits; P6 adds atomic publication,
+    so this remains the generated shape a logical-only artifact carries.
     """
     return ContractSpec(
         ir_sha256=ir_sha256,
@@ -313,18 +313,21 @@ def test_workflow_runtime_requires_host_config_for_contract_manifests(tmp_path: 
     )
     assert runtime is not None
 
-    # P5 enforces logical commits only: a publication-bearing contract is
-    # rejected in the runtime too, so a hand-built manifest cannot reach the
-    # P6 operation before it exists (spec §8.3.1 step 4; target support owns
-    # the same rejection at compile time).
-    with pytest.raises(WorkflowValidationError, match=r"fs\.publish_snapshot"):
-        WorkflowRuntime(
-            manifest=manifest,
-            tools=tools,
-            stage_executor=executor,
-            contract=_contract_spec("sha256:" + "0" * 64, provider),
-            host_config=config,
-        )
+    # P6 implements the publication operation: a publication-bearing contract
+    # is now accepted once the trusted effect workspace root is configured and
+    # the manifest carries the compiler's mediator-operation shape (the same
+    # rejection is gone from compiler target support).
+    published_manifest = dataclasses.replace(
+        manifest, capabilities=manifest.capabilities | {"fs.publish_snapshot"}
+    )
+    published = WorkflowRuntime(
+        manifest=published_manifest,
+        tools=tools,
+        stage_executor=executor,
+        contract=_contract_spec("sha256:" + "0" * 64, provider),
+        host_config=config,
+    )
+    assert published is not None
 
     # A config without a contract cannot be validated and fails closed.
     with pytest.raises(WorkflowValidationError, match="requires a contract"):

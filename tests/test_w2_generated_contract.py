@@ -3484,8 +3484,10 @@ def test_public_contract_enforcement_validates_stage_roles(tmp_path: Path) -> No
 
     ``ContractEnforcement`` is the documented public admission boundary, so a
     host cannot restate an enforcement gap by constructing it directly: an
-    unimplemented ``live_admission``/publication role or a missing/unknown
-    version-bound commit binding is refused at construction.
+    unimplemented ``live_admission`` role or a missing/unknown version-bound
+    commit binding is refused at construction. A ``fs.publish_snapshot`` role
+    is implemented (P6) and is accepted only with the trusted effect workspace
+    root publication normalizes its destination under.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -3524,7 +3526,6 @@ def test_public_contract_enforcement_validates_stage_roles(tmp_path: Path) -> No
 
     cases = (
         (_with_commit_binding("live_admission"), "live_admission"),
-        (_with_publication(), "fs.publish_snapshot"),
         (_with_commit_binding(None), "NIR-EC010"),
         (_with_commit_binding("boolean"), "NIR-EC010"),
     )
@@ -3536,6 +3537,27 @@ def test_public_contract_enforcement_validates_stage_roles(tmp_path: Path) -> No
                 run_id="run-public-roles",
                 trace=None,
             )
+    # P6: the publication role is implemented, so the boundary accepts it once
+    # the trusted effect workspace root is configured, and refuses it without
+    # that root rather than publishing against an unvalidated destination.
+    published = _with_publication()
+    with pytest.raises(WorkflowValidationError, match="effect workspace root"):
+        ContractEnforcement(
+            contract=published,
+            host_config=host_config,
+            run_id="run-public-roles",
+            trace=None,
+        )
+    enforcement = ContractEnforcement(
+        contract=published,
+        host_config=ContractHostConfig(
+            roots={"workspace": tree}, effect_workspace_root=tmp_path / "published"
+        ),
+        run_id="run-public-roles",
+        trace=None,
+    )
+    assert enforcement.stage("Accept") is not None
+    enforcement.close()
 
 
 def test_public_enforcement_rejects_duplicate_stage_ids(tmp_path: Path) -> None:
@@ -3633,6 +3655,79 @@ def test_generated_snapshot_failures_are_attributed(tmp_path: Path, monkeypatch:
     assert materialization_result is not None
     assert materialization_result.status == "denied"
     assert materialization_result.diagnostic == "NIR-EC013"
+
+
+class _FailingSnapshotSink(ContractTrace):
+    """A ledger whose ``snapshot_failure`` write raises."""
+
+    def snapshot_failure(self, **fields: Any) -> None:
+        del fields
+        msg = "sink refuses snapshot_failure"
+        raise RuntimeError(msg)
+
+
+def test_failing_trace_sink_cannot_replace_a_snapshot_denial(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A sink failure while recording a snapshot failure keeps the denial.
+
+    ``create_snapshot`` and ``materialize`` construct the ``NIR-EC013`` denial
+    before writing ``snapshot_failure``, so the run still terminates with a
+    ``denied`` terminal record and the lost write is a note (review round 12).
+    """
+    out_dir = tmp_path / "gen"
+    out_dir.mkdir()
+    _compile_nemo(VALID_SOURCE, out_dir, "p5_valid")
+    package = _load_package(out_dir, "p5_valid")
+    contract = _contract_of(package)
+
+    def factory(run_id: str) -> _FailingSnapshotSink:
+        return _FailingSnapshotSink(run_id=run_id, ir_sha256=contract.ir_sha256)
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    agent = package.Agent(
+        model=_ContentModel(),
+        tools=ToolRegistry([_shell_tool(_passing_shell)]),
+        host_config=ContractHostConfig(roots={"workspace": empty}),
+        contract_trace_factory=factory,
+    )
+    with pytest.raises(ContractDeniedError) as creation:
+        asyncio.run(agent.run(package.AgentInput(task="t")))
+    assert creation.value.diagnostic == "NIR-EC013"
+    creation_result = cast("Any", creation.value.commit_result)
+    assert creation_result is not None
+    assert creation_result.status == "denied"
+    assert creation_result.diagnostic == "NIR-EC013"
+    creation_notes = getattr(creation.value, "__notes__", [])
+    assert any("snapshot-failure write failed" in note for note in creation_notes), creation_notes
+
+    populated = tmp_path / "candidate"
+    _write_tree(populated, TREE_A)
+    materialize_agent = package.Agent(
+        model=_ContentModel(),
+        tools=ToolRegistry([_shell_tool(_passing_shell)]),
+        host_config=ContractHostConfig(roots={"workspace": populated}),
+        contract_trace_factory=factory,
+    )
+
+    def _boom(self: Any, record: Any) -> Any:
+        del self, record
+        msg = "forced materialization failure"
+        raise OSError(msg)
+
+    monkeypatch.setattr(SnapshotStore, "_materialize", _boom)
+    with pytest.raises(ContractDeniedError) as materialization:
+        asyncio.run(materialize_agent.run(package.AgentInput(task="t")))
+    denial = materialization.value
+    assert denial.diagnostic == "NIR-EC013"
+    materialization_result = cast("Any", denial.commit_result)
+    assert materialization_result is not None
+    assert materialization_result.status == "denied"
+    materialization_notes = getattr(denial, "__notes__", [])
+    assert any("snapshot-failure write failed" in note for note in materialization_notes), (
+        materialization_notes
+    )
 
 
 def test_public_admission_checks_the_declared_binding(tmp_path: Path) -> None:
@@ -3842,15 +3937,21 @@ def test_model_commit_stage_cannot_read_admitted_slots(tmp_path: Path) -> None:
     )
     with pytest.raises(DataUnavailableError, match="admitted subject slot") as failed:
         asyncio.run(runtime.run({"task": "t"}))
-    # Recorded deferral (execution plan P6): admission succeeded before the
-    # commit body failed, but a post-admission failure does not yet attach the
-    # terminal ``error`` record the ABI requires. This assertion pins the
-    # pre-P6 boundary so the P6 flip is deliberate.
-    assert not hasattr(failed.value, "commit_result")
+    # P6 flip: admission succeeded before the commit body failed, so the
+    # failure now attaches the terminal ``error`` record with the admitted
+    # class preserved, and the trace records both the admitted decision and
+    # the error decision (spec §8.3.1 step 7).
+    error_result = cast("Any", failed.value).commit_result
+    assert error_result is not None
+    assert error_result.status == "error"
+    assert error_result.diagnostic == "NIR-EC021"
+    assert error_result.classes["candidate"].subject_version is not None
+    assert error_result.effects == ()
     assert len(ledgers) == 1
     decisions = [record for record in ledgers[0].records if record["kind"] == KIND_COMMIT_DECISION]
     assert [(record["class_id"], record["outcome"]) for record in decisions] == [
-        ("candidate", "admitted")
+        ("candidate", "admitted"),
+        ("candidate", "error"),
     ]
     ledgers[0].verify()
 
@@ -4011,6 +4112,130 @@ def test_freshness_only_denial_traces_no_binding(tmp_path: Path) -> None:
     assert len(decisions) == 1
     assert decisions[0]["binding"] is None
     assert decisions[0]["outcome"] == "denied"
+
+
+def test_failing_trace_sink_cannot_replace_a_runtime_denial(tmp_path: Path) -> None:
+    """A sink failure while recording a denial must not drop the denial.
+
+    The runtime constructs the denial before recording its decision, so the
+    sink failure becomes a note on the denial instead of replacing it and the
+    run still terminates with a ``denied`` terminal record (review round 11).
+    """
+    out_dir = tmp_path / "gen"
+    out_dir.mkdir()
+    _compile_nemo(FRESHNESS_SOURCE, out_dir, "p5_freshness")
+    package = _load_package(out_dir, "p5_freshness")
+    contract = _contract_of(package)
+
+    def factory(run_id: str) -> _SinkFailure:
+        return _SinkFailure(run_id=run_id, ir_sha256=contract.ir_sha256, fail_on=1)
+
+    runtime = WorkflowRuntime(
+        manifest=replace(_manifest_of(package), entry_stage_id="Accept"),
+        tools=ToolRegistry([_shell_tool(_passing_shell)]),
+        stage_executor=_ScriptedExecutor(),
+        contract=contract,
+        contract_trace_factory=factory,
+    )
+    with pytest.raises(ContractDeniedError) as denied:
+        asyncio.run(runtime.run({"task": "t"}))
+
+    assert denied.value.diagnostic == "NIR-EC014"
+    commit_result = cast("Any", denied.value).commit_result
+    assert commit_result is not None
+    assert commit_result.status == "denied"
+    assert commit_result.diagnostic == "NIR-EC014"
+    notes = getattr(denied.value, "__notes__", [])
+    assert any("decision write failed" in note for note in notes), notes
+
+
+def test_failing_trace_sink_cannot_replace_a_store_denial(tmp_path: Path) -> None:
+    """The store's denial trace is guarded the same way (review round 11).
+
+    ``resolve_commit`` constructs the denial, then traces it; a sink failure
+    on that write must not replace the ``NIR-EC012`` denial with a raw sink
+    exception.
+    """
+    subtree = tmp_path / "candidate"
+    _write_tree(subtree, TREE_A)
+    out_dir = tmp_path / "gen"
+    out_dir.mkdir()
+    _compile_fixture("omitted_invalidation_ab.nemo", out_dir)
+    package = _load_package(out_dir, "omitted_invalidation_ab")
+    contract = _contract_of(package)
+    ledger = _SinkFailure(run_id="run-ab", ir_sha256=contract.ir_sha256, fail_on=1)
+    enforcement = ContractEnforcement(
+        contract=contract,
+        host_config=ContractHostConfig(roots={"workspace": subtree}),
+        run_id="run-ab",
+        trace=ledger,
+    )
+    _verify_candidate(enforcement)
+    (subtree / "src" / "a.py").write_bytes(b"revised\n")
+    store = enforcement.store
+    assert store is not None
+    provider = contract.subject_providers[0]
+    handle_b = store.create_snapshot("candidate", provider, subtree)
+    with pytest.raises(ContractDeniedError) as denied:
+        enforcement.admit(
+            "candidate",
+            commit_stage="Accept",
+            predecessor="Evaluate",
+            binding="snapshot_handle",
+            candidate=handle_b,
+        )
+    assert denied.value.diagnostic == "NIR-EC012"
+    notes = getattr(denied.value, "__notes__", [])
+    assert any("decision write failed" in note for note in notes), notes
+
+
+def test_stale_denial_names_the_invalidated_subject_version(tmp_path: Path) -> None:
+    """After invalidation, the denial names the version the commit needed.
+
+    Spec §8.4 requires runtime denials to name the expected ``subject_version``
+    and the observed version or handle; the trace decision records the same
+    comparison (review round 11).
+    """
+    subtree = tmp_path / "candidate"
+    _write_tree(subtree, TREE_A)
+    out_dir = tmp_path / "gen"
+    out_dir.mkdir()
+    _compile_fixture("omitted_invalidation_ab.nemo", out_dir)
+    package = _load_package(out_dir, "omitted_invalidation_ab")
+    contract = _contract_of(package)
+    ledger = _ledger_of(contract, "run-stale-version")
+    enforcement = ContractEnforcement(
+        contract=contract,
+        host_config=ContractHostConfig(roots={"workspace": subtree}),
+        run_id="run-stale-version",
+        trace=ledger,
+    )
+    _verify_candidate(enforcement)
+    store = enforcement.store
+    assert store is not None
+    evidence = store.current_evidence("candidate")
+    assert evidence is not None
+    version_a = evidence.subject_version
+
+    enforcement.invalidate(("candidate",))
+    with pytest.raises(ContractDeniedError) as denied:
+        enforcement.admit(
+            "candidate",
+            commit_stage="Accept",
+            predecessor="Evaluate",
+            binding="snapshot_handle",
+        )
+    error = denied.value
+    assert error.diagnostic == "NIR-EC014"
+    assert error.expected_subject_version == version_a
+    assert error.observed == "dirty"
+
+    ledger.verify()
+    decisions = [r for r in ledger.records if r["kind"] == KIND_COMMIT_DECISION]
+    assert len(decisions) == 1
+    assert decisions[0]["outcome"] == "denied"
+    assert decisions[0]["expected_subject_version"] == version_a
+    assert decisions[0]["observed_subject_version"] is None
 
 
 def test_multi_class_admission_is_atomic(tmp_path: Path) -> None:

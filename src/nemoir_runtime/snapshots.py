@@ -39,6 +39,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NoReturn, Self
 
 from nemoir_runtime.canonical import sha256_tag, to_canonical_bytes
+from nemoir_runtime.commit import PublishedSnapshot
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
     is_sha256_digest,
@@ -59,7 +60,7 @@ from nemoir_runtime.subjects import (
 
 if TYPE_CHECKING:
     import os
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Callable, Iterable, Mapping
 
 EVIDENCE_SCHEMA_ID = "agent-workflow.evidence/v1"
 COMMIT_BINDING_SNAPSHOT_HANDLE = "snapshot_handle"
@@ -203,6 +204,7 @@ class SnapshotStore:
         run_id: str,
         ir_sha256: str,
         trace: ContractEventSink | None = None,
+        on_contract_error: Callable[[ContractDeniedError], None] | None = None,
     ) -> None:
         if not run_id:
             msg = "run_id must be non-empty"
@@ -226,6 +228,12 @@ class SnapshotStore:
         self._records: dict[SnapshotHandle, _SnapshotRecord] = {}
         self._evidence: dict[str, VerifierEvidence] = {}
         self._closed = False
+        # The owning ``ContractEnforcement`` installs this callback so a
+        # denial this store raises is noted on the run-owned origin registry
+        # the run loop consults for a terminal record. A trace-sink exception
+        # of the same public type never passes through ``_denial`` and is
+        # never certified (review round 9).
+        self._on_contract_error = on_contract_error
 
     @property
     def run_id(self) -> str:
@@ -234,6 +242,18 @@ class SnapshotStore:
     @property
     def ir_sha256(self) -> str:
         return self._ir_sha256
+
+    def _denial(self, diagnostic: str, message: str, **fields: Any) -> ContractDeniedError:
+        """Construct and note a denial this store itself is raising.
+
+        The run loop attaches a terminal record only for a denial the runtime
+        itself raised; a trace-sink exception of the same public type is not
+        runtime-owned and never passes through here (review round 9).
+        """
+        denial = ContractDeniedError(diagnostic, message, **fields)
+        if self._on_contract_error is not None:
+            self._on_contract_error(denial)
+        return denial
 
     def create_snapshot(
         self,
@@ -253,7 +273,7 @@ class SnapshotStore:
                 f"subject provider '{provider.provider_id}' is not linked to class "
                 f"'{class_id}' (provider_id == class_id, spec §1.2)"
             )
-            raise ContractDeniedError(
+            raise self._denial(
                 _DIAGNOSTIC_PROVIDER_LINKAGE,
                 msg,
                 class_id=class_id,
@@ -263,15 +283,22 @@ class SnapshotStore:
             capture = capture_source_tree(root, provider)
             selected = select_entries(provider, capture.entries)
         except Nm1Error as exc:
-            self._record_snapshot_failure(
-                class_id, exc.diagnostic, canonicalizer_version=provider.canonicalizer_version
-            )
-            raise ContractDeniedError(
+            # Construct the denial before recording the failure: a trace-sink
+            # failure while recording must not replace the snapshot denial the
+            # store enforced (review round 12).
+            denial = self._denial(
                 exc.diagnostic,
                 exc.message,
                 class_id=class_id,
                 provider_id=provider.provider_id,
-            ) from exc
+            )
+            self._record_snapshot_failure(
+                class_id,
+                exc.diagnostic,
+                canonicalizer_version=provider.canonicalizer_version,
+                note_on=denial,
+            )
+            raise denial from exc
         contents = {entry.path: capture.contents[entry.path] for entry in selected}
         record = _SnapshotRecord(
             class_id=class_id,
@@ -283,9 +310,14 @@ class SnapshotStore:
             contents=MappingProxyType(contents),
         )
         handle = SnapshotHandle()
+        # Trace before committing store state (spec §8.3.1 step 2, review
+        # round 15): a trace-sink failure must fail the run closed before the
+        # snapshot is stored, matching the admission path's record-then-write
+        # order. The store writes below cannot fail, so a recorded trace event
+        # always names a stored snapshot.
+        self._trace_subject_snapshot(record)
         self._records[handle] = record
         self._canonicalizers[record.class_id] = record.canonicalizer_version
-        self._trace_subject_snapshot(record)
         return handle
 
     def describe(self, snapshot_handle: object) -> SnapshotInfo:
@@ -316,20 +348,44 @@ class SnapshotStore:
         try:
             return self._materialize(record)
         except OSError as exc:
-            self._record_snapshot_failure(
-                record.class_id,
-                _DIAGNOSTIC_SNAPSHOT_FAILURE,
-                canonicalizer_version=record.canonicalizer_version,
-            )
             msg = f"snapshot materialization for class '{record.class_id}' failed: {exc}"
-            raise ContractDeniedError(
+            # Construct the denial before recording the failure (review round
+            # 12): a trace-sink failure must not replace the materialization
+            # denial.
+            denial = self._denial(
                 _DIAGNOSTIC_SNAPSHOT_FAILURE,
                 msg,
                 class_id=record.class_id,
                 provider_id=record.provider_id,
                 observed=record.subject_version,
                 binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
-            ) from exc
+            )
+            self._record_snapshot_failure(
+                record.class_id,
+                _DIAGNOSTIC_SNAPSHOT_FAILURE,
+                canonicalizer_version=record.canonicalizer_version,
+                note_on=denial,
+            )
+            raise denial from exc
+
+    def publication_payload(self, snapshot_handle: object) -> PublishedSnapshot:
+        """Return the immutable payload the publication mediator may write.
+
+        The payload is the stored snapshot's canonical entries and bytes, never
+        the live tree, so a mutation after verification cannot change what is
+        published (spec §8.3). An unknown handle denies with ``NIR-EC014`` like
+        any other direct-API misuse; the publication mediator only ever passes
+        the handle named by current accepted evidence, so this denial is a
+        structural guard rather than a workflow decision.
+        """
+        self._require_open()
+        record = self._require_record(snapshot_handle)
+        return PublishedSnapshot(
+            class_id=record.class_id,
+            subject_version=record.subject_version,
+            entries=record.entries,
+            contents=record.contents,
+        )
 
     def enter_verifier(
         self,
@@ -421,13 +477,21 @@ class SnapshotStore:
         try:
             return self._admit_commit(class_id, snapshot_handle)
         except ContractDeniedError as exc:
-            self._trace_commit_decision(
-                class_id=class_id,
-                outcome="denied",
-                diagnostic=exc.diagnostic,
-                expected_subject_version=exc.expected_subject_version,
-                observed_subject_version=_digest_or_none(exc.observed),
-            )
+            # A trace-sink failure while recording the denial must not replace
+            # the denial the store enforced: the run loop attaches a terminal
+            # ``denied`` record only for the runtime's own denial, so a
+            # replacement would terminate the run with no terminal record
+            # (review round 11). The lost write becomes a note.
+            try:
+                self._trace_commit_decision(
+                    class_id=class_id,
+                    outcome="denied",
+                    diagnostic=exc.diagnostic,
+                    expected_subject_version=exc.expected_subject_version,
+                    observed_subject_version=_digest_or_none(exc.observed),
+                )
+            except Exception as trace_exc:
+                exc.add_note(f"contract trace decision write failed: {trace_exc!r}")
             raise
 
     def record_admitted(self, class_id: str, admission: CommitAdmission) -> None:
@@ -463,7 +527,7 @@ class SnapshotStore:
                     f"admission of this class (presented class '{admission.class_id}', "
                     f"binding '{admission.binding}')"
                 )
-                raise ContractDeniedError(
+                raise self._denial(
                     _DIAGNOSTIC_BAD_HANDLE,
                     msg,
                     class_id=class_id,
@@ -484,7 +548,7 @@ class SnapshotStore:
                     "current accepted evidence; a stale, replayed, or fabricated "
                     "admission cannot be recorded"
                 )
-                raise ContractDeniedError(
+                raise self._denial(
                     _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE,
                     msg,
                     class_id=class_id,
@@ -501,7 +565,7 @@ class SnapshotStore:
                 msg = (
                     f"admission for class '{class_id}' does not match this store's snapshot record"
                 )
-                raise ContractDeniedError(
+                raise self._denial(
                     _DIAGNOSTIC_BAD_HANDLE,
                     msg,
                     class_id=class_id,
@@ -518,14 +582,19 @@ class SnapshotStore:
             # caller reaches: a refused record call must leave a denied
             # decision in the ledger, not only the admitted decisions that
             # follow a successful record, and its comparison fields are
-            # attributable to this run and IR like ``resolve_commit``'s.
-            self._trace_commit_decision(
-                class_id=class_id,
-                outcome="denied",
-                diagnostic=exc.diagnostic,
-                expected_subject_version=exc.expected_subject_version,
-                observed_subject_version=_digest_or_none(exc.observed),
-            )
+            # attributable to this run and IR like ``resolve_commit``'s. A
+            # trace-sink failure must not replace the denial (review round
+            # 11); it is noted on the denial instead.
+            try:
+                self._trace_commit_decision(
+                    class_id=class_id,
+                    outcome="denied",
+                    diagnostic=exc.diagnostic,
+                    expected_subject_version=exc.expected_subject_version,
+                    observed_subject_version=_digest_or_none(exc.observed),
+                )
+            except Exception as trace_exc:
+                exc.add_note(f"contract trace decision write failed: {trace_exc!r}")
             raise
         self._trace_commit_decision(
             class_id=class_id,
@@ -542,7 +611,7 @@ class SnapshotStore:
                 f"class '{class_id}' has no current verifier evidence, so the commit "
                 "consumed no handle named by accepted evidence; commit denied"
             )
-            raise ContractDeniedError(
+            raise self._denial(
                 _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE,
                 msg,
                 class_id=class_id,
@@ -556,7 +625,7 @@ class SnapshotStore:
                 f"class '{class_id}' has evidence from run '{evidence.run_id}' and IR "
                 f"'{evidence.ir_sha256}', not the current run and IR"
             )
-            raise ContractDeniedError(
+            raise self._denial(
                 _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE,
                 msg,
                 class_id=class_id,
@@ -580,7 +649,7 @@ class SnapshotStore:
                 f"'{record.subject_version}' but accepted evidence names "
                 f"'{evidence.subject_version}'"
             )
-            raise ContractDeniedError(
+            raise self._denial(
                 _DIAGNOSTIC_SUBJECT_MISMATCH,
                 msg,
                 class_id=class_id,
@@ -593,7 +662,7 @@ class SnapshotStore:
                 f"commit for class '{class_id}' consumed a snapshot handle not named by "
                 "accepted evidence; handle identity, not version equality, gates admission"
             )
-            raise ContractDeniedError(
+            raise self._denial(
                 _DIAGNOSTIC_BAD_HANDLE,
                 msg,
                 class_id=class_id,
@@ -648,7 +717,7 @@ class SnapshotStore:
             "commit admission requires the opaque snapshot handle named by accepted "
             "evidence; received a live path, forged handle, or handle from another store"
         )
-        raise ContractDeniedError(
+        raise self._denial(
             _DIAGNOSTIC_BAD_HANDLE,
             msg,
             class_id=class_id,
@@ -713,7 +782,9 @@ class SnapshotStore:
             snapshot_handle=snapshot_handle,
             _result_field_bytes=MappingProxyType(field_bytes),
         )
-        self._evidence[record.class_id] = evidence
+        # Trace before committing evidence (spec §8.3.1 step 2, review round
+        # 15): a trace-sink failure leaves no accepted evidence for the class,
+        # matching the admission path's record-then-write order.
         if self._trace is not None:
             self._trace.verifier_evidence(
                 class_id=record.class_id,
@@ -723,6 +794,7 @@ class SnapshotStore:
                 subject_version=record.subject_version,
                 result_field_digests=dict(digests),
             )
+        self._evidence[record.class_id] = evidence
         return evidence
 
     def _trace_subject_snapshot(self, record: _SnapshotRecord) -> None:
@@ -741,21 +813,37 @@ class SnapshotStore:
         )
 
     def _record_snapshot_failure(
-        self, class_id: str, diagnostic: str, *, canonicalizer_version: str
+        self,
+        class_id: str,
+        diagnostic: str,
+        *,
+        canonicalizer_version: str,
+        note_on: BaseException | None = None,
     ) -> None:
         """Record a fail-closed snapshot or materialization failure.
 
         The canonicalizer version is recorded even though the capture failed:
         the failure is only attributable to a contract version when the ledger
         names the canonical form that was being built.
+
+        ``note_on`` is set when this write records a failure already
+        represented by a runtime-owned denial: a trace-sink failure must not
+        replace the denial and drop its terminal record, so the lost write
+        becomes a note on the denial instead (review round 12).
         """
-        if self._trace is not None:
+        if self._trace is None:
+            return
+        try:
             self._trace.snapshot_failure(
                 class_id=class_id,
                 diagnostic=diagnostic,
                 schema=SUBJECT_SCHEMA_ID,
                 canonicalizer_version=canonicalizer_version,
             )
+        except Exception as trace_exc:
+            if note_on is None:
+                raise
+            note_on.add_note(f"contract trace snapshot-failure write failed: {trace_exc!r}")
 
     def _trace_commit_decision(
         self,

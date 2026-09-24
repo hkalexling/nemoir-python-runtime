@@ -88,26 +88,6 @@ _EW1_PARAM_KINDS: Mapping[str, Mapping[str, str]] = MappingProxyType(
 )
 
 
-def _deny(
-    message: str,
-    *,
-    policy_id: str | None = None,
-    permit_id: str | None = None,
-    expected_effect_id: str | None = None,
-    observed: str | None = None,
-    diagnostic: str = DIAGNOSTIC_EFFECT_DENIED,
-) -> NoReturn:
-    raise ContractDeniedError(
-        diagnostic,
-        message,
-        binding=CONFIRMATION_BINDING_EXACT_DESCRIPTOR,
-        policy_id=policy_id,
-        permit_id=permit_id,
-        expected_effect_id=expected_effect_id,
-        observed=observed,
-    )
-
-
 @dataclass(frozen=True)
 class EffectDescriptor:
     """The canonical effect descriptor hashed into an ``EffectId`` (spec §8.5).
@@ -199,6 +179,7 @@ class EffectMediator:
         trace: ContractEventSink | None = None,
         profiles: Sequence[EffectProfile] | None = None,
         confirmations: Mapping[str, ConfirmationSpec] | None = None,
+        on_denial: Callable[[ContractDeniedError], None] | None = None,
     ) -> None:
         if not run_id:
             msg = "run_id must be non-empty"
@@ -230,6 +211,62 @@ class EffectMediator:
         self._confirmations = None if confirmations is None else dict(confirmations)
         self._permits: dict[str, _PermitRecord] = {}
         self._sequence = 0
+        # The owning ``ContractEnforcement`` installs this callback so every
+        # denial this mediator raises is recorded on the run-owned origin
+        # registry the run loop consults for a terminal record. Noting happens
+        # inside ``_deny`` at the raise site, so neither a handler nor a
+        # trace sink raising the same public type passes through here
+        # (review rounds 8-9).
+        self._on_denial = on_denial
+
+    def _denial(
+        self,
+        message: str,
+        *,
+        policy_id: str | None = None,
+        permit_id: str | None = None,
+        expected_effect_id: str | None = None,
+        observed: str | None = None,
+        diagnostic: str = DIAGNOSTIC_EFFECT_DENIED,
+    ) -> ContractDeniedError:
+        """Construct and note a denial this mediator itself is raising.
+
+        Noting happens at the raise site, not around a call boundary that may
+        invoke a user-supplied trace sink: a sink exception of the same public
+        type is not runtime-owned and is never certified (review round 9).
+        """
+        denial = ContractDeniedError(
+            diagnostic,
+            message,
+            binding=CONFIRMATION_BINDING_EXACT_DESCRIPTOR,
+            policy_id=policy_id,
+            permit_id=permit_id,
+            expected_effect_id=expected_effect_id,
+            observed=observed,
+        )
+        if self._on_denial is not None:
+            self._on_denial(denial)
+        return denial
+
+    def _deny(
+        self,
+        message: str,
+        *,
+        policy_id: str | None = None,
+        permit_id: str | None = None,
+        expected_effect_id: str | None = None,
+        observed: str | None = None,
+        diagnostic: str = DIAGNOSTIC_EFFECT_DENIED,
+    ) -> NoReturn:
+        """Construct, note, and raise a denial this mediator itself raised."""
+        raise self._denial(
+            message,
+            policy_id=policy_id,
+            permit_id=permit_id,
+            expected_effect_id=expected_effect_id,
+            observed=observed,
+            diagnostic=diagnostic,
+        )
 
     def capability_has_profile(self, capability: str) -> bool:
         """Whether this mediator's catalog covers ``capability``.
@@ -289,13 +326,19 @@ class EffectMediator:
                 profile=profile,
             )
         except ContractDeniedError as exc:
-            self._trace_descriptor(
-                stage_id=stage_id,
-                capability=capability,
-                policy_id=policy_id,
-                outcome="denied",
-                diagnostic=exc.diagnostic,
-            )
+            # A trace-sink failure while recording the denied descriptor must
+            # not replace the denial the mediator enforced (review round 12);
+            # the lost write becomes a note on the denial.
+            try:
+                self._trace_descriptor(
+                    stage_id=stage_id,
+                    capability=capability,
+                    policy_id=policy_id,
+                    outcome="denied",
+                    diagnostic=exc.diagnostic,
+                )
+            except Exception as trace_exc:
+                exc.add_note(f"contract trace descriptor write failed: {trace_exc!r}")
             raise
         descriptor = prepared.descriptor
         self._trace_descriptor(
@@ -341,7 +384,7 @@ class EffectMediator:
             )
         )
         if resolved.capability != capability:
-            _deny(
+            self._deny(
                 f"effect profile '{resolved.profile_id}' covers capability "
                 f"'{resolved.capability}', not '{capability}'"
             )
@@ -349,19 +392,21 @@ class EffectMediator:
         if profile is not None:
             self._require_operation_match(resolved, tool_id=tool_id, tool_params=tool_params)
         if resolved.canonicalizer_version != CANONICALIZER_EW1:
-            _deny(
+            self._deny(
                 f"effect profile '{resolved.profile_id}' requires "
                 f"canonicalizer '{resolved.canonicalizer_version}', not '{CANONICALIZER_EW1}'"
             )
         kinds = _EW1_PARAM_KINDS.get(resolved.profile_id)
         if kinds is None:
-            _deny(f"effect profile '{resolved.profile_id}' has no W1 canonicalizer")
+            self._deny(f"effect profile '{resolved.profile_id}' has no W1 canonicalizer")
         effective = self._apply_tool_defaults(args, resolved.protected_params, tool_defaults)
         missing = sorted(
             param for param in resolved.protected_params if effective.get(param) is None
         )
         if missing:
-            _deny(f"'{capability}' call is missing protected parameter(s): {', '.join(missing)}")
+            self._deny(
+                f"'{capability}' call is missing protected parameter(s): {', '.join(missing)}"
+            )
         # ``_require_operation_match`` proves the operation covers the tool's
         # declared parameters; this proves the concrete call supplies nothing
         # else. An unbound parameter would otherwise be forwarded to the
@@ -369,7 +414,7 @@ class EffectMediator:
         # (spec §8.5).
         unexpected = sorted(set(effective) - set(resolved.protected_params))
         if unexpected:
-            _deny(
+            self._deny(
                 f"'{capability}' call passes parameter(s) that operation "
                 f"'{resolved.profile_id}' does not bind: {', '.join(unexpected)}"
             )
@@ -433,25 +478,25 @@ class EffectMediator:
         """
         catalog = self._profiles_for_capability(capability)
         if not catalog:
-            _deny(f"capability '{capability}' has no catalog effect profile")
+            self._deny(f"capability '{capability}' has no catalog effect profile")
         if tool_id is None:
-            _deny(
+            self._deny(
                 f"capability '{capability}' cannot be descriptor-bound without the "
                 "dispatching tool identity"
             )
         candidates = [item for item in catalog if item.tool_id == tool_id]
         if not candidates:
-            _deny(
+            self._deny(
                 f"tool '{tool_id}' has no catalog effect operation for capability "
                 f"'{capability}', so its dispatch cannot be descriptor-bound"
             )
         if len(candidates) > 1:  # pragma: no cover - catalog invariant
-            _deny(
+            self._deny(
                 f"tool '{tool_id}' matches more than one catalog effect operation for "
                 f"capability '{capability}'"
             )
         resolved = candidates[0]
-        EffectMediator._require_operation_match(resolved, tool_id=tool_id, tool_params=tool_params)
+        self._require_operation_match(resolved, tool_id=tool_id, tool_params=tool_params)
         return resolved
 
     def _require_confirmation_covers(self, policy_id: str, resolved: EffectProfile) -> None:
@@ -467,29 +512,28 @@ class EffectMediator:
             return
         confirmation = self._confirmations.get(policy_id)
         if confirmation is None:
-            _deny(
+            self._deny(
                 f"policy '{policy_id}' has no compiler-synthesized confirmation binding",
                 policy_id=policy_id,
             )
         if resolved.profile_id not in confirmation.profile_ids:
-            _deny(
+            self._deny(
                 f"operation '{resolved.profile_id}' is not in the confirmed closed set for "
                 f"policy '{policy_id}'",
                 policy_id=policy_id,
             )
 
-    @staticmethod
     def _require_operation_match(
-        resolved: EffectProfile, *, tool_id: str | None, tool_params: Sequence[str] | None
+        self, resolved: EffectProfile, *, tool_id: str | None, tool_params: Sequence[str] | None
     ) -> None:
         """Fail closed unless the dispatch is exactly the resolved operation."""
         if tool_id is not None and resolved.tool_id != tool_id:
-            _deny(
+            self._deny(
                 f"effect profile '{resolved.profile_id}' dispatches tool "
                 f"'{resolved.tool_id}', not '{tool_id}'"
             )
         if tool_params is None:
-            _deny(
+            self._deny(
                 f"operation '{resolved.profile_id}' cannot be descriptor-bound without "
                 "the dispatching tool's declared parameter set"
             )
@@ -497,13 +541,13 @@ class EffectMediator:
         protected = set(resolved.protected_params)
         uncovered = sorted(declared - protected)
         if uncovered:
-            _deny(
+            self._deny(
                 f"tool '{resolved.tool_id}' declares parameter(s) that operation "
                 f"'{resolved.profile_id}' does not bind: {', '.join(uncovered)}"
             )
         unbound = sorted(protected - declared)
         if unbound:
-            _deny(
+            self._deny(
                 f"tool '{resolved.tool_id}' does not declare protected parameter(s) of "
                 f"operation '{resolved.profile_id}': {', '.join(unbound)}"
             )
@@ -524,7 +568,7 @@ class EffectMediator:
             else:
                 value = args.get(name)
                 if not isinstance(value, bool):
-                    _deny(f"fs.write parameter '{name}' must be a boolean")
+                    self._deny(f"fs.write parameter '{name}' must be a boolean")
                 normalized[name] = value
         return normalized, "; ".join(summaries)
 
@@ -544,26 +588,25 @@ class EffectMediator:
             text = raw
             absolute = text.startswith("/")
         else:
-            _deny("fs.write path must be a string or Path")
+            self._deny("fs.write path must be a string or Path")
         if absolute:
             try:
                 text = Path(text).relative_to(self._workspace_root).as_posix()
             except ValueError:
-                _deny("fs.write path is not inside the trusted workspace root")
+                self._deny("fs.write path is not inside the trusted workspace root")
         try:
             validate_path(text)
         except Nm1Error as exc:
-            _deny(f"fs.write path is not a canonical ew1 workspace path: {exc.message}")
+            self._deny(f"fs.write path is not a canonical ew1 workspace path: {exc.message}")
         return text
 
-    @staticmethod
-    def _content_digest(name: str, raw: object) -> tuple[str, str]:
+    def _content_digest(self, name: str, raw: object) -> tuple[str, str]:
         if isinstance(raw, str):
             data = raw.encode("utf-8")
         elif isinstance(raw, (bytes, bytearray)):
             data = bytes(raw)
         else:
-            _deny("fs.write content must be a string or bytes")
+            self._deny("fs.write content must be a string or bytes")
         digest = sha256_tag(data)
         first_line = data.decode("utf-8", errors="replace").split("\n", 1)[0]
         preview = (
@@ -651,19 +694,25 @@ class EffectMediator:
         this denial covers a host that configures an effect contract directly,
         where boolean confirmation would otherwise be a silent fail-open.
         """
-        self._trace_descriptor(
-            stage_id=stage_id,
-            capability=capability,
-            policy_id=policy_id,
-            outcome="denied",
-            diagnostic=DIAGNOSTIC_NO_EFFECT_PROFILE,
-        )
-        _deny(
+        denial = self._denial(
             f"capability '{capability}' has no catalog effect profile, so its "
             "confirmation cannot be descriptor-bound (spec §8.5)",
             policy_id=policy_id,
             diagnostic=DIAGNOSTIC_NO_EFFECT_PROFILE,
         )
+        # The denial is constructed before the trace write so a sink failure
+        # cannot replace it (review round 12).
+        try:
+            self._trace_descriptor(
+                stage_id=stage_id,
+                capability=capability,
+                policy_id=policy_id,
+                outcome="denied",
+                diagnostic=DIAGNOSTIC_NO_EFFECT_PROFILE,
+            )
+        except Exception as trace_exc:
+            denial.add_note(f"contract trace descriptor write failed: {trace_exc!r}")
+        raise denial
 
     def consume(self, permit: ApprovalPermit | None, prepared: PreparedEffect) -> None:
         """Bind ``permit`` to the descriptor being dispatched, then consume it.
@@ -676,15 +725,20 @@ class EffectMediator:
         try:
             self._consume(permit, prepared)
         except ContractDeniedError as exc:
-            self._trace_dispatch(
-                policy_id=prepared.descriptor.policy_id,
-                outcome="denied",
-                permit_id=permit.permit_id if permit is not None else None,
-                effect_id=prepared.descriptor.effect_id,
-                expected_effect_id=exc.expected_effect_id,
-                observed_effect_id=_digest_or_none(exc.observed),
-                diagnostic=exc.diagnostic,
-            )
+            # A trace-sink failure while recording the denied dispatch must not
+            # replace the denial (review round 12).
+            try:
+                self._trace_dispatch(
+                    policy_id=prepared.descriptor.policy_id,
+                    outcome="denied",
+                    permit_id=permit.permit_id if permit is not None else None,
+                    effect_id=prepared.descriptor.effect_id,
+                    expected_effect_id=exc.expected_effect_id,
+                    observed_effect_id=_digest_or_none(exc.observed),
+                    diagnostic=exc.diagnostic,
+                )
+            except Exception as trace_exc:
+                exc.add_note(f"contract trace dispatch write failed: {trace_exc!r}")
             raise
         self._trace_dispatch(
             policy_id=prepared.descriptor.policy_id,
@@ -696,21 +750,21 @@ class EffectMediator:
     def _consume(self, permit: ApprovalPermit | None, prepared: PreparedEffect) -> None:
         """Apply the permit checks and mark the permit consumed."""
         if permit is None:
-            _deny("dispatch has no approval permit")
+            self._deny("dispatch has no approval permit")
         record = self._permits.get(permit.permit_id)
         if record is None:
-            _deny(
+            self._deny(
                 f"approval permit '{permit.permit_id}' was not issued by this mediator",
                 permit_id=permit.permit_id,
             )
         if record.consumed or permit.consumed:
-            _deny(
+            self._deny(
                 f"approval permit '{permit.permit_id}' was already consumed",
                 permit_id=permit.permit_id,
             )
         expected = prepared.descriptor.effect_id
         if permit.effect_id != expected or record.effect_id != expected:
-            _deny(
+            self._deny(
                 "confirmed effect descriptor does not match the dispatched effect descriptor",
                 policy_id=prepared.descriptor.policy_id,
                 permit_id=permit.permit_id,
@@ -718,7 +772,7 @@ class EffectMediator:
                 observed=expected,
             )
         if record.policy_id != prepared.descriptor.policy_id:
-            _deny(
+            self._deny(
                 f"approval permit '{permit.permit_id}' was issued for another policy",
                 policy_id=prepared.descriptor.policy_id,
                 permit_id=permit.permit_id,
@@ -726,7 +780,7 @@ class EffectMediator:
                 observed=expected,
             )
         if record.profile_id != prepared.profile.profile_id:
-            _deny(
+            self._deny(
                 f"approval permit '{permit.permit_id}' was issued for another effect profile",
                 policy_id=prepared.descriptor.policy_id,
                 permit_id=permit.permit_id,

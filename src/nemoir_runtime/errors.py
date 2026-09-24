@@ -143,6 +143,63 @@ class ContractDeniedError(NemoIRRuntimeError):
         return self
 
 
+class CommitPublicationError(NemoIRRuntimeError):
+    """Commit-bound snapshot publication failed after a successful admission.
+
+    Named ``CommitPublicationError`` rather than ``PublicationError`` to keep
+    it distinct from :class:`nemoir_runtime.publication.PublicationError`,
+    which is NemoTrace archive/export code (execution plan §3.7).
+
+    ``NIR-EC020`` is the frozen diagnostic for a `fs.publish_snapshot`
+    dispatch that failed at runtime (I/O, destination conflict, or a
+    malformed destination); ``NIR-EC021`` covers any other post-admission
+    commit-stage failure that terminates the workflow with status ``error``
+    (spec §8.3.1 step 7). The failed :class:`EffectRecord` and the terminal
+    ``CommitResult`` are attached by the publication mediator and the run
+    loop respectively; both are typed as ``object`` because this module
+    cannot import the runtime types that define them.
+    """
+
+    def __init__(
+        self,
+        diagnostic: str,
+        message: str,
+        *,
+        effect_record: object | None = None,
+    ) -> None:
+        super().__init__(f"{diagnostic} {message}")
+        self.diagnostic = diagnostic
+        self.message = message
+        self.effect_record = effect_record
+        # Set by ``WorkflowRuntime`` when the failure terminates a
+        # contract-bearing run: the terminal ``error`` record (spec §8.3.1
+        # step 7). Callers read it as ``nemoir_runtime.commit.CommitResult``.
+        self.commit_result: object | None = None
+
+
+class PublicationTraceError(NemoIRRuntimeError):
+    """The contract trace could not record a publication outcome.
+
+    Raised by :class:`nemoir_runtime.commit.PublicationMediator` after the
+    atomic rename when writing the dispatched ``EffectRecord`` to the trace
+    sink fails. The publication itself completed, so ``effect_record``
+    carries the dispatched record and the run terminates with ``NIR-EC021``
+    (a post-admission non-publication failure) instead of a terminal record
+    that falsely reports a failed, absent effect. The terminal ``CommitResult``
+    is attached by ``WorkflowRuntime`` when the failure terminates a
+    contract-bearing run; ``effect_record`` and ``commit_result`` are typed
+    as ``object`` because this module cannot import the runtime types that
+    define them.
+    """
+
+    def __init__(self, diagnostic: str, message: str, *, effect_record: object) -> None:
+        super().__init__(f"{diagnostic} {message}")
+        self.diagnostic = diagnostic
+        self.message = message
+        self.effect_record = effect_record
+        self.commit_result: object | None = None
+
+
 class ModelProviderError(NemoIRRuntimeError):
     pass
 
