@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest  # type: ignore[import-untyped]
 
-from nemoir_runtime import Tool, ToolContext, ToolRegistry
+from nemoir_runtime import ContractHostConfig, Tool, ToolContext, ToolRegistry
 from nemoir_runtime.errors import PolicyDeniedError
 from nemoir_runtime.models import ModelResponse, ModelStreamChunk, ModelToolCall
 
@@ -51,7 +51,7 @@ pytestmark: Any = pytest.mark.skipif(  # type: ignore[reportUnknownMemberType,re
 _SCRIPTED_OUTPUTS: dict[str, dict[str, Any]] = {
     "Triage": {"summary": "Analyzed the task"},
     "Clarify": {"answers": []},
-    "Plan": {"plan": "do the thing"},  # skip Verify by omitting verification_plan
+    "Plan": {"plan": "do the thing", "verification_plan": "run the tests"},
     "Propose": {"ok": True},  # ok=True branches to Apply
     "Apply": {"summary": "applied changes"},
     "Verify": {"ok": True, "summary": "verified"},
@@ -71,6 +71,36 @@ class _ScriptedExecutor:
             msg = f"unhandled stage {ctx.stage.id}"
             raise RuntimeError(msg)
         return dict(_SCRIPTED_OUTPUTS[ctx.stage.id])
+
+
+def _verifier_tool() -> Tool:
+    """Stub for the demo-local deterministic verifier (`{ok, summary}`)."""
+
+    async def verifier_fn(*, command: str, ctx: ToolContext) -> dict[str, Any]:
+        return {"ok": True, "summary": "tests passed"}
+
+    return Tool(
+        name="run_verifier_tests",
+        capability="os.shell",
+        description="stub deterministic verifier",
+        input_schema={"command": str},
+        handler=verifier_fn,
+        output_schema={"ok": bool, "summary": str},
+    )
+
+
+def _workspace(tmp_path: Path) -> Path:
+    """A minimal non-empty subject root for the coding-agent contract."""
+    ws = tmp_path / "workspace"
+    ws.mkdir(parents=True, exist_ok=True)
+    (ws / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    return ws
+
+
+def _host_config(tmp_path: Path) -> ContractHostConfig:
+    """Trusted host config: the logical `workspace` root resolves to a temp repo."""
+    ws = _workspace(tmp_path)
+    return ContractHostConfig(roots={"workspace": ws}, effect_workspace_root=ws)
 
 
 def _make_tools() -> ToolRegistry:
@@ -124,7 +154,9 @@ def _make_tools() -> ToolRegistry:
         input_schema={"question": str},
         handler=elicit_fn,
     )
-    return ToolRegistry([read_tool, write_tool, confirm_tool, shell_tool, elicit_tool])
+    return ToolRegistry(
+        [read_tool, write_tool, confirm_tool, shell_tool, elicit_tool, _verifier_tool()]
+    )
 
 
 def _generate_package(out_dir: Path) -> None:
@@ -178,7 +210,9 @@ def test_generated_package_runs_through_phase2_runtime(tmp_path: Path) -> None:
         {"fs.read", "fs.write", "os.shell", "user.elicit", "user.confirm"}
     )
 
-    agent = coding_agent.Agent(model="bogus-for-phase-3", tools=_make_tools())
+    agent = coding_agent.Agent(
+        model="bogus-for-phase-3", tools=_make_tools(), host_config=_host_config(tmp_path)
+    )
     executor = _ScriptedExecutor()
     result = asyncio.run(
         agent._run_with_executor(  # noqa: SLF001 - the test exercises the backdoor
@@ -222,7 +256,9 @@ def test_generated_package_run_with_fake_adapter_succeeds(tmp_path: Path) -> Non
             self.calls: list[Any] = []
             self._responses: dict[str, ModelResponse] = {
                 "Triage": ModelResponse(content='{"summary": "triage-done"}'),
-                "Plan": ModelResponse(content='{"plan": "the plan"}'),
+                "Plan": ModelResponse(
+                    content='{"plan": "the plan", "verification_plan": "run the tests"}'
+                ),
                 "Propose": ModelResponse(content='{"ok": true}'),
                 "Apply": ModelResponse(content='{"summary": "apply-done"}'),
                 "Fin": ModelResponse(content='{"summary": "fin-done"}'),
@@ -234,7 +270,7 @@ def test_generated_package_run_with_fake_adapter_succeeds(tmp_path: Path) -> Non
             return self._responses.get(stage_id, ModelResponse(content='{"summary": "unknown"}'))
 
     fake = StageAwareAdapter()
-    agent = coding_agent.Agent(model=fake, tools=_make_tools())
+    agent = coding_agent.Agent(model=fake, tools=_make_tools(), host_config=_host_config(tmp_path))
     result = asyncio.run(agent.run(coding_agent.AgentInput(task="t", cwd=Path("/tmp"))))
 
     assert isinstance(result, coding_agent.AgentResult)
@@ -261,7 +297,7 @@ def test_generated_package_run_with_model_router(tmp_path: Path) -> None:
             self.calls.append(request)
             responses: dict[str, str] = {
                 "Triage": '{"summary": "triage"}',
-                "Plan": '{"plan": "the plan"}',
+                "Plan": '{"plan": "the plan", "verification_plan": "run the tests"}',
                 "Propose": '{"ok": true}',
                 "Apply": '{"summary": "apply"}',
                 "Fin": '{"summary": "router-done"}',
@@ -271,7 +307,9 @@ def test_generated_package_run_with_model_router(tmp_path: Path) -> None:
     mock_default = StageAwareAdapter()
     mock_plan = StageAwareAdapter()
     router = ModelRouter(default=mock_default, stages={"Plan": mock_plan})
-    agent = coding_agent.Agent(model=router, tools=_make_tools())
+    agent = coding_agent.Agent(
+        model=router, tools=_make_tools(), host_config=_host_config(tmp_path)
+    )
     result = asyncio.run(agent.run(coding_agent.AgentInput(task="t", cwd=Path("/tmp"))))
     assert result.output.summary == "router-done"
     assert len(mock_default.calls) > 0
@@ -292,7 +330,7 @@ class _TriageEmptyArrayExecutor:
         if ctx.stage.id == "Triage":
             return {"summary": "clear", "unclear_points": []}
         if ctx.stage.id == "Plan":
-            return {"plan": "the plan"}
+            return {"plan": "the plan", "verification_plan": "run the tests"}
         if ctx.stage.id == "Propose":
             return {"ok": True}
         if ctx.stage.id == "Apply":
@@ -317,7 +355,9 @@ def test_empty_optional_array_skips_clarify(tmp_path: Path) -> None:
     coding_agent = _import_generated_package(out_dir)
 
     executor = _TriageEmptyArrayExecutor()
-    agent = coding_agent.Agent(model="bogus", tools=_make_tools())
+    agent = coding_agent.Agent(
+        model="bogus", tools=_make_tools(), host_config=_host_config(tmp_path)
+    )
     result = asyncio.run(
         agent._run_with_executor(  # noqa: SLF001
             coding_agent.AgentInput(task="t", cwd=Path("/tmp")),
@@ -339,7 +379,9 @@ def test_generated_package_run_with_executor_backdoor_still_works(tmp_path: Path
     coding_agent = _import_generated_package(out_dir)
 
     executor = _ScriptedExecutor()
-    agent = coding_agent.Agent(model="bogus", tools=_make_tools())
+    agent = coding_agent.Agent(
+        model="bogus", tools=_make_tools(), host_config=_host_config(tmp_path)
+    )
     result = asyncio.run(
         agent._run_with_executor(  # noqa: SLF001
             coding_agent.AgentInput(task="t", cwd=Path("/tmp")),
@@ -351,27 +393,30 @@ def test_generated_package_run_with_executor_backdoor_still_works(tmp_path: Path
 
 
 class _PolicyExercisingExecutor:
-    """Walks Triage -> Plan -> Propose(ok=True) -> Apply(fs.write) -> Fin.
+    """Walks Triage -> Plan -> Propose(ok=True) -> Apply(fs.write) -> Verify -> Fin.
 
     Apply's ``fs.write`` call triggers the
     ``before fs.write(path) requires fs.read(path), user.confirm`` policy
-    chain, exercising all three policy-gated capabilities in one stage.
+    chain, exercising all three policy-gated capabilities in one stage. All
+    paths stay inside the trusted workspace root so the exact-effect
+    mediator can canonicalize them.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: Path) -> None:
+        self.workspace = workspace
         self.stages_seen: list[str] = []
 
     async def execute(self, ctx: Any) -> dict[str, Any]:
         self.stages_seen.append(ctx.stage.id)
         if ctx.stage.id == "Triage":
-            # fs.read with cwd=/tmp and path=/tmp/README.md is inside cwd,
-            # so the deny policy should allow the call.
-            await ctx.call_tool("fs.read", {"path": Path("/tmp/README.md")})
+            # The read path is inside the workspace, so the deny policy
+            # `not cwd.contains(path)` allows the call.
+            await ctx.call_tool("fs.read", {"path": self.workspace / "README.md"})
             return {"summary": "triaged"}
         if ctx.stage.id == "Plan":
-            # No verification_plan -> Apply's `missing` guard fires and we
-            # skip Verify (returns directly to Fin through Apply).
-            return {"plan": "do the thing"}
+            # verification_plan is required, so Apply always falls through to
+            # the deterministic verifier.
+            return {"plan": "do the thing", "verification_plan": "run the tests"}
         if ctx.stage.id == "Propose":
             # ok=True branches to Apply.
             return {"ok": True}
@@ -382,7 +427,7 @@ class _PolicyExercisingExecutor:
             # fs.write proper. All three happen inside this single tool call.
             await ctx.call_tool(
                 "fs.write",
-                {"path": Path("/tmp/changes.txt"), "content": "diff"},
+                {"path": self.workspace / "changes.txt", "content": "diff"},
             )
             return {"summary": "applied"}
         if ctx.stage.id == "Fin":
@@ -432,7 +477,7 @@ def test_generated_package_policy_gated_tool_calls_succeed(tmp_path: Path) -> No
                 handler=read_recorder,
             ),
             Tool(
-                name="write",
+                name="write_file",
                 capability="fs.write",
                 description="w",
                 input_schema={"path": Path, "content": str},
@@ -459,14 +504,17 @@ def test_generated_package_policy_gated_tool_calls_succeed(tmp_path: Path) -> No
                 input_schema={"command": str},
                 handler=shell_recorder,
             ),
+            _verifier_tool(),
         ]
     )
 
-    agent = coding_agent.Agent(model="bogus", tools=tools)
-    executor = _PolicyExercisingExecutor()
+    ws = _workspace(tmp_path)
+    host_config = ContractHostConfig(roots={"workspace": ws}, effect_workspace_root=ws)
+    agent = coding_agent.Agent(model="bogus", tools=tools, host_config=host_config)
+    executor = _PolicyExercisingExecutor(ws)
     result = asyncio.run(
         agent._run_with_executor(  # noqa: SLF001 - tests the backdoor
-            coding_agent.AgentInput(task="t", cwd=Path("/tmp")),
+            coding_agent.AgentInput(task="t", cwd=ws),
             executor=executor,
         )
     )
@@ -476,12 +524,12 @@ def test_generated_package_policy_gated_tool_calls_succeed(tmp_path: Path) -> No
 
     # Triage: 1x fs.read (Triage's own call).
     # Apply: 3x fs.write-policy chain (fs.read, user.confirm, fs.write proper).
-    assert tool_calls[0] == ("fs.read", {"path": "/tmp/README.md"})
-    assert tool_calls[1] == ("fs.read", {"path": "/tmp/changes.txt"})  # before: fs.read
+    assert tool_calls[0] == ("fs.read", {"path": str(ws / "README.md")})
+    assert tool_calls[1] == ("fs.read", {"path": str(ws / "changes.txt")})  # before: fs.read
     assert tool_calls[2][0] == "user.confirm"  # before: user.confirm
     assert tool_calls[3] == (
         "fs.write",
-        {"path": "/tmp/changes.txt", "content": "diff"},
+        {"path": str(ws / "changes.txt"), "content": "diff"},
     )
 
 
@@ -503,7 +551,8 @@ def test_generated_package_agent_run_policy_gated_tool_calls(tmp_path: Path) -> 
     class PolicyChainAdapter:
         """Returns tool calls for Triage/Apply, else stage-appropriate JSON."""
 
-        def __init__(self) -> None:
+        def __init__(self, workspace: Path) -> None:
+            self.workspace = workspace
             self.calls: list[Any] = []
             self._tool_call_made: set[str] = set()
 
@@ -519,7 +568,7 @@ def test_generated_package_agent_run_policy_gated_tool_calls(tmp_path: Path) -> 
                         ModelToolCall(
                             id="call_t1",
                             name="read",
-                            arguments={"path": "/tmp/README.md"},
+                            arguments={"path": str(self.workspace / "README.md")},
                         ),
                     ),
                 )
@@ -531,14 +580,17 @@ def test_generated_package_agent_run_policy_gated_tool_calls(tmp_path: Path) -> 
                         ModelToolCall(
                             id="call_a1",
                             name="write_file",
-                            arguments={"path": "/tmp/changes.txt", "content": "diff"},
+                            arguments={
+                                "path": str(self.workspace / "changes.txt"),
+                                "content": "diff",
+                            },
                         ),
                     ),
                 )
 
             outputs: dict[str, str] = {
                 "Triage": '{"summary": "triaged"}',
-                "Plan": '{"plan": "do the thing"}',
+                "Plan": '{"plan": "do the thing", "verification_plan": "run the tests"}',
                 "Propose": '{"ok": true}',
                 "Apply": '{"summary": "applied"}',
                 "Fin": '{"summary": "done"}',
@@ -601,11 +653,14 @@ def test_generated_package_agent_run_policy_gated_tool_calls(tmp_path: Path) -> 
                 input_schema={"command": str},
                 handler=shell_recorder,
             ),
+            _verifier_tool(),
         ]
     )
 
-    agent = coding_agent.Agent(model=PolicyChainAdapter(), tools=tools)
-    result = asyncio.run(agent.run(coding_agent.AgentInput(task="t", cwd=Path("/tmp"))))
+    ws = _workspace(tmp_path)
+    host_config = ContractHostConfig(roots={"workspace": ws}, effect_workspace_root=ws)
+    agent = coding_agent.Agent(model=PolicyChainAdapter(ws), tools=tools, host_config=host_config)
+    result = asyncio.run(agent.run(coding_agent.AgentInput(task="t", cwd=ws)))
 
     assert isinstance(result, coding_agent.AgentResult)
     assert isinstance(result.output, coding_agent.AgentOutput)
@@ -613,12 +668,12 @@ def test_generated_package_agent_run_policy_gated_tool_calls(tmp_path: Path) -> 
 
     # Triage: 1x fs.read (model-requested).
     # Apply: before-policy chain (fs.read + user.confirm) then fs.write.
-    assert tool_calls_log[0] == ("fs.read", {"path": "/tmp/README.md"})
-    assert tool_calls_log[1] == ("fs.read", {"path": "/tmp/changes.txt"})
+    assert tool_calls_log[0] == ("fs.read", {"path": str(ws / "README.md")})
+    assert tool_calls_log[1] == ("fs.read", {"path": str(ws / "changes.txt")})
     assert tool_calls_log[2][0] == "user.confirm"
     assert tool_calls_log[3] == (
         "fs.write",
-        {"path": "/tmp/changes.txt", "content": "diff"},
+        {"path": str(ws / "changes.txt"), "content": "diff"},
     )
     assert len(tool_calls_log) == 4
 
@@ -635,7 +690,7 @@ class _StreamingFakeAdapter:
         self.calls: list[Any] = []
         self._responses = stage_responses or {
             "Triage": '{"summary": "triaged"}',
-            "Plan": '{"plan": "the plan"}',
+            "Plan": '{"plan": "the plan", "verification_plan": "run the tests"}',
             "Propose": '{"ok": true}',
             "Apply": '{"summary": "applied"}',
             "Fin": '{"summary": "streaming-done"}',
@@ -660,7 +715,8 @@ class _StreamingFakeAdapter:
 class _ToolCallStreamingAdapter:
     """Streaming adapter that returns tool calls for Triage + Apply."""
 
-    def __init__(self) -> None:
+    def __init__(self, workspace: Path) -> None:
+        self.workspace = workspace
         self.calls: list[Any] = []
         self._tool_call_made: set[str] = set()
 
@@ -680,7 +736,11 @@ class _ToolCallStreamingAdapter:
             return ModelResponse(
                 content=None,
                 tool_calls=(
-                    ModelToolCall(id="call_s1", name="read", arguments={"path": "/tmp/README.md"}),
+                    ModelToolCall(
+                        id="call_s1",
+                        name="read",
+                        arguments={"path": str(self.workspace / "README.md")},
+                    ),
                 ),
             )
         if stage_id == "Apply" and "Apply" not in self._tool_call_made:
@@ -691,13 +751,16 @@ class _ToolCallStreamingAdapter:
                     ModelToolCall(
                         id="call_s2",
                         name="write_file",
-                        arguments={"path": "/tmp/changes.txt", "content": "diff"},
+                        arguments={
+                            "path": str(self.workspace / "changes.txt"),
+                            "content": "diff",
+                        },
                     ),
                 ),
             )
         outputs: dict[str, str] = {
             "Triage": '{"summary": "triaged"}',
-            "Plan": '{"plan": "do the thing"}',
+            "Plan": '{"plan": "do the thing", "verification_plan": "run the tests"}',
             "Propose": '{"ok": true}',
             "Apply": '{"summary": "applied"}',
             "Fin": '{"summary": "s-done"}',
@@ -713,7 +776,9 @@ def test_generated_package_stream_yields_events(tmp_path: Path) -> None:
     coding_agent = _import_generated_package(out_dir)
 
     adapter = _StreamingFakeAdapter()
-    agent = coding_agent.Agent(model=adapter, tools=_make_tools())
+    agent = coding_agent.Agent(
+        model=adapter, tools=_make_tools(), host_config=_host_config(tmp_path)
+    )
 
     events: list[Any] = []  # WorkflowEvent — dynamic import, typed as Any
 
@@ -808,16 +873,19 @@ def test_generated_package_stream_policy_required_tool_events(tmp_path: Path) ->
                 input_schema={"command": str},
                 handler=shell_recorder,
             ),
+            _verifier_tool(),
         ]
     )
 
-    adapter = _ToolCallStreamingAdapter()
-    agent = coding_agent.Agent(model=adapter, tools=tools)
+    ws = _workspace(tmp_path)
+    host_config = ContractHostConfig(roots={"workspace": ws}, effect_workspace_root=ws)
+    adapter = _ToolCallStreamingAdapter(ws)
+    agent = coding_agent.Agent(model=adapter, tools=tools, host_config=host_config)
 
     events: list[Any] = []  # WorkflowEvent — dynamic import, typed as Any
 
     async def collect() -> None:
-        async for event in agent.stream(coding_agent.AgentInput(task="t", cwd=Path("/tmp"))):
+        async for event in agent.stream(coding_agent.AgentInput(task="t", cwd=ws)):
             events.append(event)
 
     asyncio.run(collect())
@@ -825,12 +893,12 @@ def test_generated_package_stream_policy_required_tool_events(tmp_path: Path) ->
     # Triage: 1x fs.read (model-requested via tool_calls).
     # Apply: policy-required chain (fs.read + user.confirm) then fs.write proper.
     assert len(tool_calls_log) == 4
-    assert tool_calls_log[0] == ("fs.read", {"path": "/tmp/README.md"})
-    assert tool_calls_log[1] == ("fs.read", {"path": "/tmp/changes.txt"})
+    assert tool_calls_log[0] == ("fs.read", {"path": str(ws / "README.md")})
+    assert tool_calls_log[1] == ("fs.read", {"path": str(ws / "changes.txt")})
     assert tool_calls_log[2][0] == "user.confirm"
     assert tool_calls_log[3] == (
         "fs.write",
-        {"path": "/tmp/changes.txt", "content": "diff"},
+        {"path": str(ws / "changes.txt"), "content": "diff"},
     )
 
     # Check that policy-required tool_call_started events are in the stream.
@@ -884,7 +952,7 @@ def test_generated_package_run_with_official_tools(tmp_path: Path) -> None:
     )
 
     official_tools = ToolRegistry(
-        [read_file, write_file, edit_file, run_shell, ask_user, confirm_user]
+        [read_file, write_file, edit_file, run_shell, ask_user, confirm_user, _verifier_tool()]
     )
 
     class StageAwareAdapter:
@@ -894,7 +962,7 @@ def test_generated_package_run_with_official_tools(tmp_path: Path) -> None:
         def _output_for(self, stage_id: str) -> str:
             outputs: dict[str, str] = {
                 "Triage": '{"summary": "triaged"}',
-                "Plan": '{"plan": "do the thing"}',
+                "Plan": '{"plan": "do the thing", "verification_plan": "run the tests"}',
                 "Propose": '{"ok": true}',
                 "Apply": '{"summary": "applied"}',
                 "Fin": '{"summary": "official-tools-done"}',
@@ -906,7 +974,7 @@ def test_generated_package_run_with_official_tools(tmp_path: Path) -> None:
             return ModelResponse(content=self._output_for(request.stage_id))
 
     fake = StageAwareAdapter()
-    agent = coding_agent.Agent(model=fake, tools=official_tools)
+    agent = coding_agent.Agent(model=fake, tools=official_tools, host_config=_host_config(tmp_path))
     result = asyncio.run(agent.run(coding_agent.AgentInput(task="t", cwd=Path("/tmp"))))
     assert isinstance(result, coding_agent.AgentResult)
     assert isinstance(result.output, coding_agent.AgentOutput)
@@ -933,12 +1001,12 @@ def test_generated_package_stream_with_official_tools(tmp_path: Path) -> None:
     )
 
     official_tools = ToolRegistry(
-        [read_file, write_file, edit_file, run_shell, ask_user, confirm_user]
+        [read_file, write_file, edit_file, run_shell, ask_user, confirm_user, _verifier_tool()]
     )
 
     stage_responses = {
         "Triage": '{"summary": "triaged"}',
-        "Plan": '{"plan": "do the thing"}',
+        "Plan": '{"plan": "do the thing", "verification_plan": "run the tests"}',
         "Propose": '{"ok": true}',
         "Apply": '{"summary": "applied"}',
         "Fin": '{"summary": "official-stream-done"}',
@@ -960,7 +1028,9 @@ def test_generated_package_stream_with_official_tools(tmp_path: Path) -> None:
             yield ModelStreamChunk(kind="completed", response=ModelResponse(content=content))
 
     adapter = StreamingAdapter()
-    agent = coding_agent.Agent(model=adapter, tools=official_tools)
+    agent = coding_agent.Agent(
+        model=adapter, tools=official_tools, host_config=_host_config(tmp_path)
+    )
 
     events: list[Any] = []
 
@@ -994,7 +1064,7 @@ def test_generated_package_stream_reasoning_channel(tmp_path: Path) -> None:
 
     stage_responses = {
         "Triage": '{"summary": "triaged"}',
-        "Plan": '{"plan": "do the thing"}',
+        "Plan": '{"plan": "do the thing", "verification_plan": "run the tests"}',
         "Propose": '{"ok": true}',
         "Apply": '{"summary": "applied"}',
         "Fin": '{"summary": "reasoning-stream-done"}',
@@ -1071,9 +1141,10 @@ def test_generated_package_stream_reasoning_channel(tmp_path: Path) -> None:
                 input_schema={"command": str},
                 handler=fake_shell,
             ),
+            _verifier_tool(),
         ]
     )
-    agent = coding_agent.Agent(model=adapter, tools=tools)
+    agent = coding_agent.Agent(model=adapter, tools=tools, host_config=_host_config(tmp_path))
 
     events: list[Any] = []
 
@@ -1526,7 +1597,7 @@ def test_generated_package_run_produces_audit_trace(tmp_path: Path) -> None:
     async def scripted_complete(request: Any) -> ModelResponse:
         bodies = {
             "Triage": '{"summary": "triage-done"}',
-            "Plan": '{"plan": "the plan"}',
+            "Plan": '{"plan": "the plan", "verification_plan": "run the tests"}',
             "Propose": '{"ok": true}',
             "Apply": '{"summary": "apply-done"}',
             "Fin": '{"summary": "fin-done"}',
@@ -1545,6 +1616,7 @@ def test_generated_package_run_produces_audit_trace(tmp_path: Path) -> None:
     agent = coding_agent.Agent(
         model=FakeAdapter(),
         tools=_make_tools(),
+        host_config=_host_config(tmp_path),
         trace=TraceConfig(path=trace_path, path_aliases={"$workspace": tmp_path}),
     )
     first = asyncio.run(agent.run(coding_agent.AgentInput(task="t", cwd=tmp_path)))
@@ -1573,6 +1645,7 @@ def test_generated_package_run_produces_audit_trace(tmp_path: Path) -> None:
     agent2 = coding_agent.Agent(
         model=FakeAdapter(),
         tools=_make_tools(),
+        host_config=_host_config(tmp_path),
         trace=TraceConfig(path=second_path, path_aliases={"$workspace": tmp_path}),
     )
     asyncio.run(agent2.run(coding_agent.AgentInput(task="t", cwd=tmp_path)))
@@ -1614,9 +1687,33 @@ def test_generated_package_embeds_the_canonical_ir_sha256(tmp_path: Path) -> Non
     assert canonical != sha256_tag(workflow_text.encode("utf-8"))
     assert verify_ir_sha256(contract, workflow_text) == canonical
 
-    # Legacy artifacts carry an empty contract and no contract enforcement.
-    assert contract.required_features == ()
-    assert contract.subject_providers == ()
-    assert contract.effect_profiles == ()
-    assert contract.stages == ()
-    assert contract.confirmations == ()
+    # The workload carries the W2 execution contract (workload-contract-map §2).
+    assert contract.required_features == (
+        "obligation_freshness/v1",
+        "version_bound_subjects/v1",
+    )
+    assert len(contract.subject_providers) == 1
+    provider = contract.subject_providers[0]
+    assert provider.provider_id == "workspace"
+    assert provider.kind == "source_tree"
+    assert provider.root_id == "workspace"
+    assert provider.include == ("**",)
+    assert provider.exclude == (
+        ".git/**",
+        "**/__pycache__/**",
+        "**/*.pyc",
+        ".pytest_cache/**",
+    )
+    assert provider.canonicalizer_version == "nm1"
+
+    stages = {stage.stage_id: stage for stage in contract.stages}
+    assert set(stages) == {"Triage", "Apply", "Verify", "Fin"}
+    assert stages["Triage"].invalidates == ("workspace",)
+    assert stages["Apply"].invalidates == ("workspace",)
+    assert stages["Verify"].verifier_for == "workspace"
+    assert stages["Fin"].commit_requires == ("workspace",)
+    assert stages["Fin"].commit_binding == "snapshot_handle"
+    assert stages["Fin"].publish is None
+    # The frozen `before fs.write` policy synthesizes the exact-effect
+    # confirmation binding.
+    assert len(contract.confirmations) == 1
