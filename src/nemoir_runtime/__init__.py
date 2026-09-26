@@ -173,9 +173,11 @@ from nemoir_runtime.runtime import (
     verify_ir_sha256,
 )
 from nemoir_runtime.snapshots import (
+    COMMIT_BINDING_LIVE_ADMISSION,
     COMMIT_BINDING_SNAPSHOT_HANDLE,
     EVIDENCE_SCHEMA_ID,
     CommitAdmission,
+    LiveSubject,
     SnapshotHandle,
     SnapshotInfo,
     SnapshotStore,
@@ -229,6 +231,7 @@ __all__ = [
     "CANONICALIZER_EW1",
     "CANONICALIZER_NM1",
     "CAPABILITY_CATALOG",
+    "COMMIT_BINDING_LIVE_ADMISSION",
     "COMMIT_BINDING_SNAPSHOT_HANDLE",
     "COMMIT_RESULT_SCHEMA",
     "CONFIRMATION_BINDING_BOOLEAN",
@@ -285,6 +288,7 @@ __all__ = [
     "HostProvenance",
     "InputSpec",
     "LiteLLMModelAdapter",
+    "LiveSubject",
     "MaxStepsExceededError",
     "MissingCapabilityError",
     "ModelAdapter",

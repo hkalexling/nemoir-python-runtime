@@ -19,9 +19,13 @@ The module owns four runtime objects and nothing else:
   has been materialized.
 
 Scope and non-claims (spec §6.3, §8.6): admission is declaration-independent —
-it never reads ``invalidates``. ``commit_binding: live_admission``, atomic
-``fs.publish_snapshot`` publication, and generated-workflow threading are
-later W1/W2 work and are deliberately absent here. An optional
+it never reads ``invalidates``. The store implements both admission modes:
+the exact ``snapshot_handle`` mode and the explicitly weaker
+``live_admission`` compatibility mode, which recomputes the live subject
+version immediately before entry and requires equality with the accepted
+evidence version. Live admission is an admission-time equality check, never
+exact committed-object identity; a mutation between the check and the
+external effect is outside the claim (spec §8.3). An optional
 :class:`~nemoir_runtime.contract_trace.ContractEventSink` receives the
 store's own decisions (snapshot creation or failure, evidence creation, and
 commit admission/denial) as redacted records for the W1 P6 proof; W2 projects
@@ -57,6 +61,7 @@ from nemoir_runtime.subjects import (
     SubjectProvider,
     canonical_manifest_bytes,
     capture_source_tree,
+    scan_source_tree,
     select_entries,
     subject_version,
 )
@@ -67,12 +72,15 @@ if TYPE_CHECKING:
 
 EVIDENCE_SCHEMA_ID = "agent-workflow.evidence/v1"
 COMMIT_BINDING_SNAPSHOT_HANDLE = "snapshot_handle"
+COMMIT_BINDING_LIVE_ADMISSION = "live_admission"
+COMMIT_BINDINGS = frozenset({COMMIT_BINDING_SNAPSHOT_HANDLE, COMMIT_BINDING_LIVE_ADMISSION})
 
 _DIAGNOSTIC_PROVIDER_LINKAGE = "NIR-EC009"
 _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE = "NIR-EC014"
 _DIAGNOSTIC_SUBJECT_MISMATCH = "NIR-EC012"
 _DIAGNOSTIC_SNAPSHOT_FAILURE = "NIR-EC013"
 _DIAGNOSTIC_BAD_HANDLE = "NIR-EC014"
+_DIAGNOSTIC_LIVE_CHANGED = "NIR-EC016"
 
 
 def _refuse_serialization() -> NoReturn:
@@ -183,13 +191,37 @@ class CommitAdmission:
     evidence: VerifierEvidence
 
 
+@dataclass(frozen=True)
+class LiveSubject:
+    """Trusted live-subject binding for one class: provider plus host root.
+
+    ``live_admission`` recomputes the live subject version from exactly this
+    root. The binding is store construction input — trusted host configuration
+    — so there is no per-call root override: a direct store caller cannot
+    point the live equality check at a decoy root while the configured
+    trusted root has changed (W2 P9 review round 2).
+    """
+
+    provider: SubjectProvider
+    root: Path
+
+    def __post_init__(self) -> None:
+        # Host configuration is supplied by the caller; coerce the path so a
+        # plain string cannot smuggle a non-``Path`` root into the scan.
+        object.__setattr__(self, "root", Path(self.root))
+
+
 class SnapshotStore:
     """Run-scoped immutable snapshot store and commit-admission authority.
 
     One store belongs to one run and one contract-bearing IR hash; evidence and
     handles are never valid across stores (spec §8.2, §8.3.1). The ``root``
     passed to :meth:`create_snapshot` is resolved by trusted host
-    configuration and is deliberately not part of the subject digest.
+    configuration and is deliberately not part of the subject digest. Live
+    admission scans only the trusted root bound for each class at construction
+    (:class:`LiveSubject`); there is no per-call root override, so a direct
+    caller cannot redirect the equality check away from the configured
+    trusted root.
 
     An optional ``trace`` sink receives the decisions the store actually
     enforced: snapshot creation or failure, evidence creation, and every
@@ -209,6 +241,7 @@ class SnapshotStore:
         trace: ContractEventSink | None = None,
         on_contract_error: Callable[[ContractDeniedError], None] | None = None,
         on_lost_decision: Callable[[], None] | None = None,
+        live_subjects: Mapping[str, LiveSubject] | None = None,
     ) -> None:
         if not run_id:
             msg = "run_id must be non-empty"
@@ -216,6 +249,38 @@ class SnapshotStore:
         if not _is_sha256_tag(ir_sha256):
             msg = f"ir_sha256 must be 'sha256:' plus 64 lowercase hex digits, got {ir_sha256!r}"
             raise ValueError(msg)
+        # The trusted live subjects are construction input, validated here so
+        # a malformed binding cannot reach a live scan: the class key must
+        # match the provider's own id (spec §1.2) and the root must be
+        # absolute. The mapping is frozen so a later mutation cannot redirect
+        # a root that was already validated (mirrors ``ContractHostConfig``).
+        bound: dict[str, LiveSubject] = {}
+        if live_subjects is not None:
+            for class_id, subject in live_subjects.items():
+                if not isinstance(class_id, str) or not class_id:  # type: ignore[reportUnnecessaryIsInstance]
+                    msg = "live subject class ids must be non-empty strings"
+                    raise ValueError(msg)
+                if not isinstance(subject, LiveSubject):  # type: ignore[reportUnnecessaryIsInstance]
+                    msg = (
+                        f"live subject for class '{class_id}' must be a LiveSubject, "
+                        f"got {type(subject).__name__}"
+                    )
+                    raise TypeError(msg)
+                if subject.provider.provider_id != class_id:
+                    msg = (
+                        f"live subject for class '{class_id}' is bound to provider "
+                        f"'{subject.provider.provider_id}' (provider_id == class_id, "
+                        "spec §1.2)"
+                    )
+                    raise ValueError(msg)
+                if not subject.root.is_absolute():
+                    msg = (
+                        f"trusted live root for class '{class_id}' must be an "
+                        f"absolute path, got {str(subject.root)!r}"
+                    )
+                    raise ValueError(msg)
+                bound[class_id] = subject
+        self._live_subjects: Mapping[str, LiveSubject] = MappingProxyType(bound)
         self._run_id = run_id
         self._ir_sha256 = ir_sha256
         # A sink stamps its own identity on every record, so a foreign sink
@@ -231,6 +296,13 @@ class SnapshotStore:
         self._scratch_root = Path(tempfile.mkdtemp(prefix="nemoir-snapshots-"))
         self._records: dict[SnapshotHandle, _SnapshotRecord] = {}
         self._evidence: dict[str, VerifierEvidence] = {}
+        # Admissions this store itself issued through ``resolve_commit``/
+        # ``resolve_live_commit``, keyed by identity. ``record_admitted`` only
+        # accepts a token from this map and consumes it on success, so a
+        # caller-constructed ``CommitAdmission`` cannot record an admitted
+        # decision without the store's own resolve (and, for live admission,
+        # the live equality check) having run (W2 P9 review round 1).
+        self._issued_admissions: dict[int, tuple[CommitAdmission, str]] = {}
         self._closed = False
         # The owning ``ContractEnforcement`` installs this callback so a
         # denial this store raises is noted on the run-owned origin registry
@@ -506,6 +578,48 @@ class SnapshotStore:
             try:
                 self._trace_commit_decision(
                     class_id=class_id,
+                    binding=exc.binding or COMMIT_BINDING_SNAPSHOT_HANDLE,
+                    outcome="denied",
+                    diagnostic=exc.diagnostic,
+                    expected_subject_version=exc.expected_subject_version,
+                    observed_subject_version=_digest_or_none(exc.observed),
+                )
+            except Exception as trace_exc:
+                if decision_record_lost(self._trace, before):
+                    self._mark_lost_decision()
+                exc.add_note(f"contract trace decision write failed: {trace_exc!r}")
+            raise
+
+    def resolve_live_commit(self, class_id: str) -> CommitAdmission:
+        """Validate a ``live_admission`` commit against the bound live subject.
+
+        Live admission is the explicitly weaker compatibility mode (spec §8.3):
+        the store recomputes the current live subject version from the trusted
+        root bound for the class at construction (:class:`LiveSubject`) and
+        requires equality with the accepted evidence version. The root is not
+        a parameter — there is no per-call override — so the live check always
+        scans the run's configured trusted root. It detects many mutations,
+        including declared-invalidation omissions, but it does not prevent a
+        mutation between this check and the external effect, and it attaches
+        no exact committed-object identity claim. The admitted object is still
+        the evidence-named immutable snapshot; only the admission-time gate is
+        weaker.
+
+        A class with no bound live subject is refused (``NIR-EC009``); a live
+        scan that cannot produce a version (a missing root, a symlink, a
+        special file, or an unreadable directory) fails closed with the scan's
+        own diagnostic (``NIR-EC009``/``NIR-EC013``) rather than becoming a
+        mismatch; no evidence or admission is created.
+        """
+        self._require_open()
+        try:
+            return self._admit_live_commit(class_id)
+        except ContractDeniedError as exc:
+            before = trace_record_count(self._trace)
+            try:
+                self._trace_commit_decision(
+                    class_id=class_id,
+                    binding=exc.binding or COMMIT_BINDING_LIVE_ADMISSION,
                     outcome="denied",
                     diagnostic=exc.diagnostic,
                     expected_subject_version=exc.expected_subject_version,
@@ -520,15 +634,21 @@ class SnapshotStore:
     def record_admitted(self, class_id: str, admission: CommitAdmission) -> None:
         """Record the admitted decision for an admission already resolved.
 
-        The admission is revalidated against the store's *current* accepted
-        evidence: it must be the exact evidence object the store currently
-        holds for the class, name the same snapshot handle and subject version,
-        and carry this store's run and contract IR. A token resolved before an
-        invalidation or re-verification, a token replayed from another run or
-        store, and a fabricated :class:`CommitAdmission` that merely carries a
-        local handle are all denied, so the ``resolve_commit``/``record_admitted``
-        split cannot record a stale admission. Like every other store
-        operation it refuses after ``close``.
+        Only an admission this store issued through :meth:`resolve_commit` or
+        :meth:`resolve_live_commit` can be recorded, and a successful record
+        consumes the token: a caller-constructed ``CommitAdmission`` carrying
+        the current evidence object is refused rather than recorded, and a
+        recorded admission cannot be replayed to emit a second admitted
+        decision. The admission is revalidated against the store's *current*
+        accepted evidence: it must be the exact evidence object the store
+        currently holds for the class, name the same snapshot handle and
+        subject version, and carry this store's run and contract IR. A token
+        resolved before an invalidation or re-verification, a token replayed
+        from another run or store, and a fabricated :class:`CommitAdmission`
+        that merely carries a local handle are all denied, so the
+        ``resolve_commit``/``record_admitted`` split cannot record a stale or
+        fabricated admission. Like every other store operation it refuses
+        after ``close``.
         """
         self._require_open()
 
@@ -541,12 +661,24 @@ class SnapshotStore:
             # re-verification (A replayed after B) must not read as though the
             # store expected A and observed B.
             expected_version = current.subject_version if current is not None else None
-            if (
-                admission.class_id != class_id
-                or admission.binding != COMMIT_BINDING_SNAPSHOT_HANDLE
-            ):
+            entry = self._issued_admissions.get(id(admission))
+            if entry is None or entry[0] is not admission:
                 msg = (
-                    f"admission for class '{class_id}' does not describe a snapshot-bound "
+                    f"admission for class '{class_id}' was not issued by this "
+                    "store's resolve path; a fabricated or foreign admission "
+                    "cannot be recorded"
+                )
+                raise self._denial(
+                    _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE,
+                    msg,
+                    class_id=class_id,
+                    expected_subject_version=expected_version,
+                    observed=admission.subject_version,
+                    binding=admission.binding,
+                )
+            if admission.class_id != class_id or admission.binding not in COMMIT_BINDINGS:
+                msg = (
+                    f"admission for class '{class_id}' does not describe a bound "
                     f"admission of this class (presented class '{admission.class_id}', "
                     f"binding '{admission.binding}')"
                 )
@@ -577,12 +709,13 @@ class SnapshotStore:
                     class_id=class_id,
                     expected_subject_version=expected_version,
                     observed=admission.subject_version,
-                    binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+                    binding=admission.binding,
                 )
             record = self._require_record(
                 admission.snapshot_handle,
                 class_id=class_id,
                 expected_subject_version=admission.subject_version,
+                binding=admission.binding,
             )
             if record.class_id != class_id or record.subject_version != admission.subject_version:
                 msg = (
@@ -594,7 +727,7 @@ class SnapshotStore:
                     class_id=class_id,
                     expected_subject_version=record.subject_version,
                     observed=admission.subject_version,
-                    binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+                    binding=admission.binding,
                 )
 
         try:
@@ -613,6 +746,7 @@ class SnapshotStore:
             try:
                 self._trace_commit_decision(
                     class_id=class_id,
+                    binding=exc.binding or admission.binding,
                     outcome="denied",
                     diagnostic=exc.diagnostic,
                     expected_subject_version=exc.expected_subject_version,
@@ -625,13 +759,23 @@ class SnapshotStore:
             raise
         self._trace_commit_decision(
             class_id=class_id,
+            binding=admission.binding,
             outcome="admitted",
             expected_subject_version=admission.subject_version,
             observed_subject_version=admission.subject_version,
         )
+        # One-shot: a recorded admission cannot be replayed to emit a second
+        # admitted decision. A failed record (the trace write above raising)
+        # leaves the token issued, so a direct caller can retry it.
+        self._issued_admissions.pop(id(admission), None)
 
-    def _admit_commit(self, class_id: str, snapshot_handle: object) -> CommitAdmission:
-        """Apply the fixed admission order and return the admission."""
+    def _require_evidence(self, class_id: str, *, binding: str) -> VerifierEvidence:
+        """Return current bound evidence for ``class_id`` or deny.
+
+        Evidence belongs to one run and one contract-bearing IR hash. The store
+        creates evidence itself, so this is a structural invariant guard, but
+        it keeps the binding explicit if evidence ever becomes injectable.
+        """
         evidence = self._evidence.get(class_id)
         if evidence is None:
             msg = (
@@ -642,11 +786,8 @@ class SnapshotStore:
                 _DIAGNOSTIC_NO_ACCEPTED_EVIDENCE,
                 msg,
                 class_id=class_id,
-                binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+                binding=binding,
             )
-        # Evidence belongs to one run and one contract-bearing IR hash. The store
-        # creates evidence itself, so this is a structural invariant guard, but
-        # it keeps the binding explicit if evidence ever becomes injectable.
         if evidence.ir_sha256 != self._ir_sha256 or evidence.run_id != self._run_id:
             msg = (
                 f"class '{class_id}' has evidence from run '{evidence.run_id}' and IR "
@@ -658,8 +799,75 @@ class SnapshotStore:
                 class_id=class_id,
                 expected_subject_version=evidence.subject_version,
                 observed=f"{evidence.ir_sha256} run '{evidence.run_id}'",
-                binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+                binding=binding,
             )
+        return evidence
+
+    def _admit_live_commit(self, class_id: str) -> CommitAdmission:
+        """Recompute the bound live version and require equality with the evidence."""
+        subject = self._live_subjects.get(class_id)
+        if subject is None:
+            # The store is the admission authority, so its live check must
+            # scan the trusted root it was constructed with. A class without a
+            # bound live subject has no trusted root to check and is refused
+            # rather than accepting a caller-supplied one (review round 2).
+            msg = (
+                f"class '{class_id}' has no trusted live subject bound in this "
+                "store; live admission requires trusted host configuration"
+            )
+            raise self._denial(
+                _DIAGNOSTIC_PROVIDER_LINKAGE,
+                msg,
+                class_id=class_id,
+                binding=COMMIT_BINDING_LIVE_ADMISSION,
+            )
+        evidence = self._require_evidence(class_id, binding=COMMIT_BINDING_LIVE_ADMISSION)
+        try:
+            entries = scan_source_tree(subject.root, subject.provider)
+            live_version = subject_version(subject.provider, entries)
+        except Nm1Error as exc:
+            # A live scan that cannot produce a version is a snapshot/scan
+            # failure (the scan's own ``NIR-EC009``/``NIR-EC013``), not a
+            # version mismatch: the runtime cannot establish the live version
+            # at all. No evidence or admission is created.
+            raise self._denial(
+                exc.diagnostic,
+                f"live admission for class '{class_id}' cannot recompute the live "
+                f"subject version: {exc.message}",
+                class_id=class_id,
+                expected_subject_version=evidence.subject_version,
+                observed=f"live scan failed: {exc.message}",
+                binding=COMMIT_BINDING_LIVE_ADMISSION,
+            ) from None
+        if live_version != evidence.subject_version:
+            raise self._denial(
+                _DIAGNOSTIC_LIVE_CHANGED,
+                f"live admission for class '{class_id}': the recomputed live subject "
+                f"version '{live_version}' does not match accepted evidence "
+                f"'{evidence.subject_version}'; live state changed between "
+                "verification and admission",
+                class_id=class_id,
+                expected_subject_version=evidence.subject_version,
+                observed=live_version,
+                binding=COMMIT_BINDING_LIVE_ADMISSION,
+            )
+        # The admitted object is still the evidence-named immutable snapshot:
+        # live admission adds the admission-time equality gate, it does not
+        # weaken what the commit consumes or what a publication publishes
+        # (spec §8.3, §8.3.1 step 2).
+        return self._issue_admission(
+            CommitAdmission(
+                class_id=class_id,
+                subject_version=evidence.subject_version,
+                binding=COMMIT_BINDING_LIVE_ADMISSION,
+                snapshot_handle=evidence.snapshot_handle,
+                evidence=evidence,
+            )
+        )
+
+    def _admit_commit(self, class_id: str, snapshot_handle: object) -> CommitAdmission:
+        """Apply the fixed admission order and return the admission."""
+        evidence = self._require_evidence(class_id, binding=COMMIT_BINDING_SNAPSHOT_HANDLE)
         # Admission order is fixed: membership, then subject-version equality,
         # then handle identity. A valid B handle is both version-mismatched and
         # unbound, and is reported as NIR-EC012; a same-version second snapshot
@@ -697,13 +905,24 @@ class SnapshotStore:
                 observed=record.subject_version,
                 binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
             )
-        return CommitAdmission(
-            class_id=class_id,
-            subject_version=evidence.subject_version,
-            binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
-            snapshot_handle=evidence.snapshot_handle,
-            evidence=evidence,
+        return self._issue_admission(
+            CommitAdmission(
+                class_id=class_id,
+                subject_version=evidence.subject_version,
+                binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+                snapshot_handle=evidence.snapshot_handle,
+                evidence=evidence,
+            )
         )
+
+    def _issue_admission(self, admission: CommitAdmission) -> CommitAdmission:
+        """Register an admission this store resolved and return it.
+
+        Identity-keyed with the object retained in the value, so a recycled
+        ``id`` cannot alias a different admission.
+        """
+        self._issued_admissions[id(admission)] = (admission, admission.class_id)
+        return admission
 
     def close(self) -> None:
         """End the run: discard sandboxes, records, and evidence.
@@ -716,6 +935,7 @@ class SnapshotStore:
         self._closed = True
         self._records.clear()
         self._evidence.clear()
+        self._issued_admissions.clear()
         shutil.rmtree(self._scratch_root, ignore_errors=True)
 
     def __enter__(self) -> Self:
@@ -735,6 +955,7 @@ class SnapshotStore:
         *,
         class_id: str | None = None,
         expected_subject_version: str | None = None,
+        binding: str = COMMIT_BINDING_SNAPSHOT_HANDLE,
     ) -> _SnapshotRecord:
         if isinstance(snapshot_handle, SnapshotHandle):
             record = self._records.get(snapshot_handle)
@@ -750,7 +971,7 @@ class SnapshotStore:
             class_id=class_id,
             expected_subject_version=expected_subject_version,
             observed=_describe_candidate(snapshot_handle),
-            binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+            binding=binding,
         )
 
     def _materialize(self, record: _SnapshotRecord) -> Path:
@@ -886,6 +1107,7 @@ class SnapshotStore:
         self,
         *,
         class_id: str,
+        binding: str,
         outcome: str,
         diagnostic: str | None = None,
         expected_subject_version: str | None = None,
@@ -896,7 +1118,7 @@ class SnapshotStore:
             return
         self._trace.commit_decision(
             class_id=class_id,
-            binding=COMMIT_BINDING_SNAPSHOT_HANDLE,
+            binding=binding,
             outcome=outcome,
             schema=SUBJECT_SCHEMA_ID,
             canonicalizer_version=self._canonicalizers.get(class_id, CANONICALIZER_NM1),

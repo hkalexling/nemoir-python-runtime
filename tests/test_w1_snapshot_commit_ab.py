@@ -205,9 +205,12 @@ def test_record_admitted_rejects_stale_or_fabricated_admissions(tmp_path: Path) 
         assert replayed.value.expected_subject_version == version_again
         assert replayed.value.observed == version
 
-        # A token whose evidence object is not the current one is fabricated.
+        # A token whose evidence object is not the current one is fabricated;
+        # it was never issued by this store's resolve path.
         unrelated = replace(stale, evidence=replace(evidence, verifier_id="OtherVerifier"))
-        with pytest.raises(ContractDeniedError, match="current accepted evidence") as fabricated:
+        with pytest.raises(
+            ContractDeniedError, match="was not issued by this store's resolve path"
+        ) as fabricated:
             store.record_admitted("candidate", unrelated)
         assert fabricated.value.expected_subject_version == version_again
         assert fabricated.value.observed == version
@@ -217,18 +220,24 @@ def test_record_admitted_rejects_stale_or_fabricated_admissions(tmp_path: Path) 
             stale, evidence=replace(evidence, run_id="other-run", ir_sha256=OTHER_IR_SHA256)
         )
         with pytest.raises(
-            ContractDeniedError, match="current accepted evidence"
+            ContractDeniedError, match="was not issued by this store's resolve path"
         ) as foreign_denied:
             store.record_admitted("candidate", foreign)
         assert foreign_denied.value.expected_subject_version == version_again
         assert foreign_denied.value.observed == version
 
-        # The genuine, freshly resolved token still records.
+        # The genuine, freshly resolved token still records, and recording it
+        # consumes the one-shot token: a replay is refused rather than
+        # emitting a second admitted decision.
         fresh = store.resolve_commit("candidate", handle_again)
         store.record_admitted("candidate", fresh)
         assert isinstance(fresh, CommitAdmission)
+        with pytest.raises(
+            ContractDeniedError, match="was not issued by this store's resolve path"
+        ):
+            store.record_admitted("candidate", fresh)
 
-    # Each refused record call left a denied decision: four denials, then the
+    # Each refused record call left a denied decision: five denials, then the
     # one admitted decision from the genuine token.
     decisions = [record for record in ledger.records if record["kind"] == KIND_COMMIT_DECISION]
     assert [record["outcome"] for record in decisions] == [
@@ -237,16 +246,24 @@ def test_record_admitted_rejects_stale_or_fabricated_admissions(tmp_path: Path) 
         "denied",
         "denied",
         "admitted",
+        "denied",
     ]
     denials = [record for record in decisions if record["outcome"] == "denied"]
     assert all(record["diagnostic"] == "NIR-EC014" for record in denials)
     # The invalidated class has no current evidence (no expected version); the
     # later denials report the current re-verified version as expected and the
-    # stale token's version as observed, the same convention as resolve_commit.
+    # presented token's version as observed, the same convention as
+    # resolve_commit. The final replay denial is the consumed fresh token, so
+    # its observed version is the current one.
     assert denials[0]["expected_subject_version"] is None
     assert denials[0]["observed_subject_version"] == version
     assert all(record["expected_subject_version"] == version_again for record in denials[1:])
-    assert all(record["observed_subject_version"] == version for record in denials[1:])
+    assert [record["observed_subject_version"] for record in denials[1:]] == [
+        version,
+        version,
+        version,
+        version_again,
+    ]
 
 
 @pytest.mark.parametrize("declared", [True, False], ids=["declared", "omitted"])

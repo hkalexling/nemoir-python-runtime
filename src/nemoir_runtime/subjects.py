@@ -15,10 +15,19 @@ reproduce the frozen vectors in
 Snapshot capture (:func:`capture_source_tree`) reads each file once with
 ``O_NOFOLLOW`` and keeps the exact bytes it hashed, so the subject version and
 the materialized verifier sandbox cannot diverge through a replacement-symlink
-file read or a later live-tree mutation. A parent-directory swap between the
-``scandir`` walk and the open remains a trusted-host assumption for W2
-``openat`` hardening, not a W1 claim, and platforms without ``O_NOFOLLOW`` fail
-closed.
+file read or a later live-tree mutation. Traversal itself is
+directory-descriptor based (``scandir(fd)`` plus ``openat``-style opens with
+``dir_fd``), so a parent-directory swap cannot redirect a read: every entry
+below the trusted root is opened relative to the descriptor of the directory
+that was actually listed. After the walk, each scanned directory's path is
+re-resolved and its identity compared with the descriptor that was read, so a
+parent-directory swap that lands during the scan fails closed (``NIR-EC013``)
+instead of being accepted under the old mapping. File reads use
+``O_NONBLOCK`` so a regular file replaced by a FIFO between the listing and
+the open is rejected by the descriptor-type check instead of blocking.
+Platforms without ``O_NOFOLLOW``/``O_NONBLOCK``/``O_DIRECTORY`` and
+directory-fd support fail closed rather than silently falling back to a
+path-based scan.
 
 Deliberate W1 limits (spec §8.1): only the ``source_tree`` provider kind is
 implemented (``file`` is optional W1 work), ``symlinks`` must be ``reject``
@@ -58,6 +67,13 @@ _DIGEST_PREFIX_LENGTH = len(_DIGEST_PREFIX)
 _DIGEST_HEX_LENGTH = 64
 _CONTENT_DIGEST_LENGTH = _DIGEST_PREFIX_LENGTH + _DIGEST_HEX_LENGTH
 _READ_CHUNK = 1 << 20
+
+# Directory-fd primitives captured at import: the capability check below keys
+# into ``os.supports_dir_fd``/``os.supports_fd``, whose membership is by these
+# exact function objects. Capturing them keeps the platform check honest even
+# when a test patches ``os.scandir``/``os.open`` to inject a race.
+_OPEN = os.open
+_SCANDIR = os.scandir
 
 # Serialized IR `subject_providers[]` fields (spec §1.2). `path` may be null
 # (or omitted by serde) for `source_tree`; every other field is required.
@@ -514,23 +530,47 @@ def read_regular_file_nofollow(
 ) -> tuple[bytes, int]:
     """Read a regular file without following a final-component symlink.
 
-    The scan inspects each entry with ``scandir`` before opening it, but that
-    check alone leaves a replacement window in which the entry can become a
-    symlink. Snapshot creation is in the TCB, so the read itself refuses to
-    follow a symlink (``O_NOFOLLOW``) and re-checks the opened descriptor's
-    type with ``fstat``. Only the final path component is covered; a swap of an
-    ancestor directory before the open is a trusted-host assumption (W2
-    ``openat`` hardening). Returns the bytes and the descriptor's ``st_mode``.
+    The scan inspects each entry before opening it, but that check alone
+    leaves a replacement window in which the entry can become a symlink.
+    Snapshot creation is in the TCB, so the read itself refuses to follow a
+    symlink (``O_NOFOLLOW``) and re-checks the opened descriptor's type with
+    ``fstat``. The scan's own traversal anchors every read to the directory
+    descriptor it listed (``_read_regular_file_at``); this path-based entry is
+    the public single-file helper. Returns the bytes and the descriptor's
+    ``st_mode``.
 
     Raises :class:`Nm1Error` with ``NIR-EC013`` when the platform cannot
     provide a no-follow read, the entry cannot be opened, or the opened
     descriptor is not a regular file.
     """
-    if not hasattr(os, "O_NOFOLLOW"):
-        _scan(f"platform does not provide O_NOFOLLOW; cannot read '{relative}' fail-closed")
-    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW
+    return _read_regular_file_at(str(path), dir_fd=None, relative=relative, display=str(path))
+
+
+def _read_regular_file_at(
+    name: str,
+    *,
+    dir_fd: int | None,
+    relative: str,
+    display: str,
+) -> tuple[bytes, int]:
+    """Read one regular file, anchored to ``dir_fd`` when the scan has one.
+
+    A non-``None`` ``dir_fd`` resolves ``name`` relative to the directory
+    descriptor the traversal already holds, so a swap of an ancestor path
+    cannot redirect the read; ``display`` is the path used in errors for the
+    public helper. Only the final component is covered: a swap of the trusted
+    root itself is host configuration, not a scanned entry.
+    """
+    if not hasattr(os, "O_NOFOLLOW") or not hasattr(os, "O_NONBLOCK"):
+        _scan(
+            f"platform does not provide O_NOFOLLOW/O_NONBLOCK; cannot read '{relative}' fail-closed"
+        )
+    # ``O_NONBLOCK`` keeps a regular file that was replaced by a FIFO between
+    # the listing and this open from blocking the scanner; the descriptor-type
+    # check below then rejects it. It has no effect on regular-file reads.
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
-        descriptor = os.open(path, flags)
+        descriptor = os.open(name if dir_fd is not None else display, flags, dir_fd=dir_fd)
     except OSError as exc:
         _scan(f"cannot open file '{relative}': {exc}")
     try:
@@ -556,12 +596,13 @@ def capture_source_tree(
 ) -> SourceTreeCapture:
     """Scan a resolved root once and capture the bytes of every regular file.
 
-    Fails closed on any symlink, special file, encoding failure, or unreadable
-    directory. The scan does not follow symlinks and does not prune
-    directories by pattern: everything under the root is inspected so that an
-    unsupported entry is reported instead of silently skipped. The caller
-    selects paths with :func:`select_entries`; the captured bytes are the same
-    bytes that were hashed, with no second read.
+    Fails closed on any symlink, special file, encoding failure, unreadable
+    directory, or a directory whose path mapping changed during the scan. The
+    scan does not follow symlinks and does not prune directories by pattern:
+    everything under the root is inspected so that an unsupported entry is
+    reported instead of silently skipped. The caller selects paths with
+    :func:`select_entries`; the captured bytes are the same bytes that were
+    hashed, with no second read.
 
     The root path itself is resolved by trusted host configuration; ``nm1``
     rejects symlinks among the scanned entries, not a root that the host
@@ -580,7 +621,8 @@ def scan_source_tree(root: str | os.PathLike[str], provider: SubjectProvider) ->
 
     Content is read once (see :func:`read_regular_file_nofollow`) and only the
     entries are returned; use :func:`capture_source_tree` when the bytes are
-    needed for an immutable snapshot.
+    needed for an immutable snapshot. Like capture, the scan fails closed when
+    a directory's path mapping changed during the walk.
     """
     entries, _ = _scan_tree(root, provider, capture=False)
     return entries
@@ -593,23 +635,121 @@ def _scan_tree(
     capture: bool,
 ) -> tuple[list[Nm1Entry], dict[str, bytes] | None]:
     validate_provider(provider)
+    _require_directory_fd_traversal()
     root_path = Path(root)
-    if not root_path.is_dir():
-        _scan(f"root '{root_path}' cannot be resolved as a directory")
-    entries: list[Nm1Entry] = []
-    contents: dict[str, bytes] | None = {} if capture else None
-    _walk(root_path, "", entries, contents)
+    root_fd = _open_root_directory(root_path)
+    directories: dict[str, tuple[int, int]] = {}
+    try:
+        entries: list[Nm1Entry] = []
+        contents: dict[str, bytes] | None = {} if capture else None
+        _walk(root_fd, "", entries, contents, directories)
+    finally:
+        os.close(root_fd)
+    _verify_directory_stability(root_path, directories)
     return entries, contents
 
 
+def _verify_directory_stability(root: Path, directories: Mapping[str, tuple[int, int]]) -> None:
+    """Fail closed if a scanned directory's path no longer resolves to it.
+
+    The descriptor walk reads a coherent tree even when a parent directory is
+    swapped mid-scan, but a version computed from a directory that is no
+    longer reachable at the scanned path must not be accepted: the walk
+    records every directory's ``(st_dev, st_ino)`` from the descriptor it
+    opened, and this check re-resolves each path afterwards and refuses a
+    changed or missing mapping (``NIR-EC013``). The trusted root may be a
+    symlink the host deliberately resolves, so its identity is compared
+    through the path; scanned entries are compared without following a final
+    symlink.
+
+    The check is a bounded detection, not an atomic guarantee: a swap that
+    lands after this verification is the mutation between the check and the
+    external effect that the live-admission mode explicitly disclaims
+    (spec §8.3), and a byte mutation that preserves every path mapping is not
+    observable here. It closes the mid-scan parent-directory swap the
+    descriptor walk alone would accept under the old mapping.
+    """
+    for relative in sorted(directories):
+        path = root if not relative else root / relative
+        try:
+            info = path.stat(follow_symlinks=not relative)
+        except OSError as exc:
+            _scan(
+                f"directory '{relative or '.'}' is no longer reachable at its scanned path: {exc}"
+            )
+        if (info.st_dev, info.st_ino) != directories[relative]:
+            _scan(
+                f"directory '{relative or '.'}' was replaced during the scan; "
+                "refusing a capture whose path mapping changed"
+            )
+
+
+def _require_directory_fd_traversal() -> None:
+    """Fail closed where the parent-swap-resistant primitives are unavailable.
+
+    The W2 traversal opens every directory relative to its parent's descriptor
+    (``dir_fd``) and refuses to follow a final symlink (``O_NOFOLLOW``), so a
+    path swap cannot redirect a read. A platform without those primitives
+    cannot make the guarantee; it fails closed rather than silently scanning
+    by path (execution plan P9). The support-set membership is checked against
+    the primitives captured at import time, because the support sets are keyed
+    by those exact objects.
+    """
+    if (
+        os.name != "posix"
+        or not hasattr(os, "O_NOFOLLOW")
+        or not hasattr(os, "O_NONBLOCK")
+        or not hasattr(os, "O_DIRECTORY")
+        or _OPEN not in os.supports_dir_fd
+        or _SCANDIR not in os.supports_fd
+    ):
+        _scan(
+            "platform does not provide directory-fd traversal "
+            "(O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY, dir_fd, scandir(fd)); cannot "
+            "scan fail-closed"
+        )
+
+
+def _open_root_directory(root: Path) -> int:
+    """Open the trusted root as a directory descriptor.
+
+    The root itself is resolved by trusted host configuration and may be a
+    symlink the host deliberately resolves to a directory; ``nm1`` rejects
+    symlinks among the scanned entries, not the root. Every entry below the
+    root is opened relative to this descriptor.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_DIRECTORY
+    try:
+        return os.open(root, flags)
+    except OSError as exc:
+        _scan(f"root '{root}' cannot be resolved as a directory: {exc}")
+
+
+def _open_directory_nofollow(name: str, *, dir_fd: int, relative: str) -> int:
+    """Open one scanned directory relative to its parent's descriptor.
+
+    ``O_NOFOLLOW`` refuses a directory entry that became a symlink after the
+    listing, so a swap fails closed instead of redirecting the walk.
+    """
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        return os.open(name, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        _scan(f"cannot open directory '{relative}': {exc}")
+
+
 def _walk(
-    directory: Path,
+    directory_fd: int,
     prefix: str,
     entries: list[Nm1Entry],
     capture: dict[str, bytes] | None = None,
+    directories: dict[str, tuple[int, int]] | None = None,
 ) -> None:
+    if directories is not None:
+        info = os.fstat(directory_fd)
+        directories[prefix] = (info.st_dev, info.st_ino)
     try:
-        iterator = os.scandir(directory)
+        iterator = os.scandir(directory_fd)
     except OSError as exc:
         _scan(f"cannot read directory '{prefix or '.'}': {exc}")
     with iterator:
@@ -637,12 +777,20 @@ def _walk(
             if is_symlink:
                 _scan(f"symlink entry rejected by nm1: '{relative}'")
             if is_directory:
-                _walk(Path(item.path), relative, entries, capture)
+                child_fd = _open_directory_nofollow(
+                    item.name, dir_fd=directory_fd, relative=relative
+                )
+                try:
+                    _walk(child_fd, relative, entries, capture, directories)
+                finally:
+                    os.close(child_fd)
                 continue
             if not is_file:
                 _scan(f"unsupported filesystem entry rejected by nm1: '{relative}'")
             _scan_path(relative)
-            content, mode = read_regular_file_nofollow(item.path, relative)
+            content, mode = _read_regular_file_at(
+                item.name, dir_fd=directory_fd, relative=relative, display=item.name
+            )
             if capture is not None:
                 capture[relative] = content
             entries.append(

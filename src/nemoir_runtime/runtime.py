@@ -81,8 +81,10 @@ from nemoir_runtime.errors import (
 )
 from nemoir_runtime.events import WorkflowEvent, WorkflowEventEmitter, WorkflowEventSink
 from nemoir_runtime.snapshots import (
+    COMMIT_BINDING_LIVE_ADMISSION,
     COMMIT_BINDING_SNAPSHOT_HANDLE,
     CommitAdmission,
+    LiveSubject,
     SnapshotHandle,
     SnapshotStore,
     VerifierEvidence,
@@ -755,7 +757,7 @@ class ContractEnforcement:
 
     ``WorkflowRuntime`` builds one per run and discards it when the run
     terminates. It is public because it is the admission boundary the runtime
-    enforces at: tests (and the P9 live-state binding) drive the same
+    enforces at: tests (and the live-state binding) drive the same
     ``enter_verifier``/``complete_verifier``/``admit`` path the generated
     commit uses, rather than restating the contract by hand. Construction
     re-validates the artifact's feature set, stage roles, providers, and
@@ -892,6 +894,23 @@ class ContractEnforcement:
         # Publication is mediator-owned and absent from the ordinary tool
         # registry, so no model stage can dispatch it (spec §8.3.1 step 4).
         self._publication_mediator = self._build_publication_mediator(trace)
+        # The store's live-admission authority is bound to the run's trusted
+        # host configuration at construction: every provider root is resolved
+        # once from the validated host config, and ``resolve_live_commit`` has
+        # no per-call root override, so the live equality check can never be
+        # pointed at a decoy root while the configured trusted root changed
+        # (W2 P9 review round 2).
+        live_subjects = (
+            {
+                provider.provider_id: LiveSubject(
+                    provider=provider,
+                    root=resolve_provider_root(provider, self._host_config.roots),
+                )
+                for provider in contract.subject_providers
+            }
+            if self._host_config is not None
+            else {}
+        )
         self._store = (
             SnapshotStore(
                 run_id=run_id,
@@ -899,6 +918,7 @@ class ContractEnforcement:
                 trace=trace,
                 on_contract_error=self._note_runtime_origin,
                 on_lost_decision=on_lost_decision,
+                live_subjects=live_subjects,
             )
             if self._version_bound
             else None
@@ -1293,9 +1313,11 @@ class ContractEnforcement:
         generated commit path passes no ``candidate``: the handle always comes
         from current accepted evidence, so no workflow, model, or DSL value can
         reach admission (execution-plan P5 stop condition). ``candidate`` is
-        the runtime's own presentation point — the substitution denial is
-        proven by presenting a different snapshot handle, and the P9 live-state
-        binding presents a live-derived candidate through the same comparison.
+        the runtime's own presentation point for the snapshot binding: the
+        substitution denial is proven by presenting a different snapshot
+        handle. A ``live_admission`` commit refuses any presented candidate,
+        because the runtime recomputes the live version from trusted host
+        configuration rather than accepting one.
         """
         self._require_open()
         stage_spec = self._require_commit_stage(commit_stage)
@@ -1439,17 +1461,52 @@ class ContractEnforcement:
                 note_on=denial,
             )
             raise denial
-        handle = candidate if candidate is not None else evidence.snapshot_handle
-        try:
-            admission = self._store.resolve_commit(class_id, handle)
-        except ContractDeniedError as exc:
-            raise exc.with_commit_context(
-                class_id=class_id,
-                provider_id=provider_id,
-                expected_subject_version=evidence.subject_version,
-                commit_edge=edge,
-                binding=effective_binding,
-            ) from None
+        if effective_binding == COMMIT_BINDING_LIVE_ADMISSION:
+            # Live admission is the explicitly weaker compatibility mode: the
+            # runtime recomputes the live subject version from the trusted root
+            # immediately before entry and requires equality with the accepted
+            # evidence version (spec §8.3). A workflow or model value is never
+            # an input: the root mapping is trusted host configuration, so a
+            # presented candidate is refused rather than ignored.
+            if candidate is not None:
+                msg = (
+                    f"commit stage '{commit_stage}' declares the live_admission "
+                    "binding; the runtime recomputes the live subject version from "
+                    "trusted host configuration, so no candidate input is accepted"
+                )
+                raise WorkflowValidationError(msg)
+            provider = self._providers.get(class_id)
+            if provider is None:
+                msg = (
+                    f"NIR-EC017 class '{class_id}' has no subject provider; live "
+                    "admission cannot recompute the live subject version"
+                )
+                raise WorkflowValidationError(msg)
+            if self._host_config is None:  # pragma: no cover - providers imply host config
+                msg = "live admission requires trusted host configuration"
+                raise WorkflowValidationError(msg)
+            try:
+                admission = self._store.resolve_live_commit(class_id)
+            except ContractDeniedError as exc:
+                raise exc.with_commit_context(
+                    class_id=class_id,
+                    provider_id=provider_id,
+                    expected_subject_version=evidence.subject_version,
+                    commit_edge=edge,
+                    binding=effective_binding,
+                ) from None
+        else:
+            handle = candidate if candidate is not None else evidence.snapshot_handle
+            try:
+                admission = self._store.resolve_commit(class_id, handle)
+            except ContractDeniedError as exc:
+                raise exc.with_commit_context(
+                    class_id=class_id,
+                    provider_id=provider_id,
+                    expected_subject_version=evidence.subject_version,
+                    commit_edge=edge,
+                    binding=effective_binding,
+                ) from None
         return _PreparedAdmission(
             class_id=class_id,
             binding=effective_binding,
@@ -1914,12 +1971,13 @@ def _validate_contract_stage_roles(contract: ContractSpec) -> None:
                 )
                 raise WorkflowValidationError(msg)
             seen_commits.add(class_id)
-        # ``live_admission`` (P9) is not implemented; refusing it here means
-        # the compiler target-support flip can never silently preserve less
-        # than it claims, and a hand-built contract cannot reach it by
-        # omitting the feature list. ``fs.publish_snapshot`` (P6) is
-        # implemented, but only for a version-bound protected commit whose
-        # subject is admitted.
+        # Both released admission bindings are implemented (P9):
+        # ``snapshot_handle`` commits the exact evidence-named snapshot and
+        # ``live_admission`` adds the weaker admission-time equality gate.
+        # A hand-built contract cannot reach an unknown binding by omitting
+        # the feature list, and ``fs.publish_snapshot`` (P6) is implemented,
+        # but only for a version-bound protected commit whose subject is
+        # admitted.
         _validate_stage_operation(stage_spec, version_bound=version_bound)
         # A verifier cannot invalidate the class it verifies: the transfer
         # order in the runtime applies invalidation before verification, so
@@ -1976,13 +2034,16 @@ def _validate_contract_stage_roles(contract: ContractSpec) -> None:
                         f"a commit binding requires the '{CONTRACT_FEATURE_VERSION_BOUND}' feature"
                     )
                     raise WorkflowValidationError(msg)
-            elif stage_spec.commit_binding != COMMIT_BINDING_SNAPSHOT_HANDLE:
+            elif stage_spec.commit_binding not in (
+                COMMIT_BINDING_SNAPSHOT_HANDLE,
+                COMMIT_BINDING_LIVE_ADMISSION,
+            ):
                 # A missing or unknown binding must deny rather than fall
-                # through to snapshot admission (spec §8.4, NIR-EC010);
-                # ``live_admission`` is already rejected above as NIR-EC011.
+                # through to snapshot admission (spec §8.4, NIR-EC010).
                 msg = (
                     f"NIR-EC010: version-bound commit stage '{stage_spec.stage_id}' "
-                    f"must bind '{COMMIT_BINDING_SNAPSHOT_HANDLE}', got "
+                    f"must bind '{COMMIT_BINDING_SNAPSHOT_HANDLE}' or "
+                    f"'{COMMIT_BINDING_LIVE_ADMISSION}', got "
                     f"{stage_spec.commit_binding!r}; a missing or unknown commit "
                     "binding would silently fall back to snapshot admission"
                 )
@@ -2180,8 +2241,9 @@ def _validate_contract_roles(contract: ContractSpec, manifest: WorkflowManifest)
 
     Static validation rejects these artifacts, but a hand-built
     ``WorkflowRuntime`` bypasses the compiler, so the runtime re-checks the
-    roles it acts on. ``live_admission`` is deliberately unimplemented (P9)
-    and rejects with ``NIR-EC011``; a declared ``fs.publish_snapshot`` must
+    roles it acts on. Both released admission bindings (``snapshot_handle``
+    and the weaker ``live_admission`` equality check) are implemented; a
+    declared ``fs.publish_snapshot`` must
     carry the same mediator-operation shape the compiler emits (workflow-level
     capability, absent from every stage's ``requires``, no tool execution). A
     ``version_bound_subjects/v1`` artifact must provide the trusted host root
@@ -2303,20 +2365,15 @@ def _validate_contract_roles(contract: ContractSpec, manifest: WorkflowManifest)
 def _validate_stage_operation(stage_spec: ContractStageSpec, *, version_bound: bool) -> None:
     """Fail closed on contract operations or bindings the runtime cannot preserve.
 
-    ``live_admission`` (P9) stays refused with ``NIR-EC011``. A declared
+    Both released admission bindings are implemented: ``snapshot_handle``
+    commits the exact evidence-named snapshot, and ``live_admission`` adds the
+    weaker admission-time live-version equality gate (spec §8.3). A declared
     ``fs.publish_snapshot`` is preserved only for a version-bound protected
     commit whose subject is in ``commit_requires``: a freshness-only artifact
     has no snapshot handle to publish, and a publication outside the commit's
     subject set would publish a class the commit never admitted (mirroring
     the compiler's ``NIR-EC019``).
     """
-    if stage_spec.commit_binding == "live_admission":
-        msg = (
-            "NIR-EC011 target cannot preserve commit binding 'live_admission'; "
-            "the exact-identity claim ends at admission and the compatibility "
-            "binding is not implemented"
-        )
-        raise WorkflowValidationError(msg)
     if stage_spec.publish is None:
         return
     if not version_bound:

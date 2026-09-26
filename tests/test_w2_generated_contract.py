@@ -3326,12 +3326,15 @@ def test_hand_built_unsorted_effect_profiles_are_rejected(tmp_path: Path) -> Non
         )
 
 
-def test_vbs_commit_binding_must_be_the_snapshot_handle(tmp_path: Path) -> None:
-    """A version-bound commit must name the exact-snapshot binding.
+def test_vbs_commit_binding_must_be_a_released_binding(tmp_path: Path) -> None:
+    """A version-bound commit must name one of the released bindings.
 
     ``None`` or an unknown binding would otherwise reach snapshot admission
-    as if it were the frozen binding (spec §8.4, ``NIR-EC010``); a binding on
+    as if it were a declared binding (spec §8.4, ``NIR-EC010``); a binding on
     a stage without ``commit_requires`` is malformed for the same reason.
+    Both released bindings themselves are accepted and pinned by
+    ``test_public_contract_enforcement_validates_stage_roles`` and the
+    compiler target-support test.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -3483,11 +3486,12 @@ def test_public_contract_enforcement_validates_stage_roles(tmp_path: Path) -> No
     """Direct construction must not accept roles ``WorkflowRuntime`` refuses.
 
     ``ContractEnforcement`` is the documented public admission boundary, so a
-    host cannot restate an enforcement gap by constructing it directly: an
-    unimplemented ``live_admission`` role or a missing/unknown version-bound
-    commit binding is refused at construction. A ``fs.publish_snapshot`` role
-    is implemented (P6) and is accepted only with the trusted effect workspace
-    root publication normalizes its destination under.
+    host cannot restate an enforcement gap by constructing it directly: a
+    missing/unknown version-bound commit binding is refused at construction.
+    Both released admission bindings are implemented (P9): ``snapshot_handle``
+    and the weaker ``live_admission`` equality check. A ``fs.publish_snapshot``
+    role is implemented (P6) and is accepted only with the trusted effect
+    workspace root publication normalizes its destination under.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -3525,7 +3529,6 @@ def test_public_contract_enforcement_validates_stage_roles(tmp_path: Path) -> No
         )
 
     cases = (
-        (_with_commit_binding("live_admission"), "live_admission"),
         (_with_commit_binding(None), "NIR-EC010"),
         (_with_commit_binding("boolean"), "NIR-EC010"),
     )
@@ -3537,6 +3540,20 @@ def test_public_contract_enforcement_validates_stage_roles(tmp_path: Path) -> No
                 run_id="run-public-roles",
                 trace=None,
             )
+    # P9: ``live_admission`` is implemented, so the boundary accepts it and the
+    # run's admission recomputes the live subject version from trusted host
+    # configuration (spec §8.3).
+    live = _with_commit_binding("live_admission")
+    live_enforcement = ContractEnforcement(
+        contract=live,
+        host_config=host_config,
+        run_id="run-public-roles-live",
+        trace=None,
+    )
+    live_stage = live_enforcement.stage("Accept")
+    assert live_stage is not None
+    assert live_stage.commit_binding == "live_admission"
+    live_enforcement.close()
     # P6: the publication role is implemented, so the boundary accepts it once
     # the trusted effect workspace root is configured, and refuses it without
     # that root rather than publishing against an unvalidated destination.
