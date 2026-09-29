@@ -768,6 +768,49 @@ def test_live_tree_swap_after_verification_cannot_change_the_admitted_snapshot(
     assert (tree / "src" / "a.py").read_bytes() == b"revised\n"
 
 
+def test_omitted_invalidation_live_swap_commits_the_evidence_named_snapshot(
+    tmp_path: Path,
+) -> None:
+    """W3-R-OMIT-02: binding commits A when the invalidation is undeclared.
+
+    The static freshness analysis accepts this workflow (the author omitted
+    the ``invalidates`` declaration), so the declaration cannot be what stops
+    the swap. The verifier handler replaces the live tree with candidate B
+    after snapshot capture; the protected commit consumes the evidence-named
+    immutable snapshot, so the admitted subject version is still A and B is
+    never committed as verified (stale-but-verified, spec §6.3).
+    """
+    out_dir = tmp_path / "gen"
+    out_dir.mkdir()
+    _compile_fixture("omitted_invalidation_ab.nemo", out_dir)
+    package = _load_package(out_dir, "omitted_invalidation_ab")
+
+    tree = tmp_path / "candidate"
+    _write_tree(tree, TREE_A)
+    contract = _contract_of(package)
+    version_a = _expected_version(tree, contract)
+
+    async def shell_fn(*, command: str, ctx: ToolContext) -> dict[str, Any]:
+        # Undeclared out-of-band replacement of candidate A with candidate B
+        # after the runtime captured snapshot A.
+        (tree / "src" / "a.py").write_bytes(b"revised\n")
+        return {"passed": True}
+
+    agent = package.Agent(
+        model=_ContentModel(),
+        tools=ToolRegistry([_shell_tool(shell_fn)]),
+        host_config=ContractHostConfig(roots={"workspace": tree}),
+    )
+    result = asyncio.run(agent.run(package.AgentInput(task="t")))
+
+    assert result.commit_result is not None
+    assert result.commit_result.status == "admitted"
+    assert result.commit_result.classes["candidate"].subject_version == version_a
+    version_b = _expected_version(tree, contract)
+    assert version_b != version_a
+    assert (tree / "src" / "a.py").read_bytes() == b"revised\n"
+
+
 # ---------------------------------------------------------------------------
 # Shipped official tools under verifier isolation
 # ---------------------------------------------------------------------------
