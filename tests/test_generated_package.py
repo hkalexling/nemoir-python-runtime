@@ -1,12 +1,17 @@
 """Phase 3 cross-language end-to-end test.
 
-Generates the ``coding_agent`` Python package from ``coding-agent.nemo`` via
-``nemo compile --target python``, then imports it against the shared
-``nemoir-runtime`` and runs the workflow to completion with a scripted
-``StageExecutor`` that never touches an LLM.
+Generates the ``coding_agent`` Python package from the frozen
+``tests/fixtures/legacy-coding-agent.nemo`` via ``nemo compile --target
+python``, then imports it against the shared ``nemoir-runtime`` and runs the
+workflow to completion with a scripted ``StageExecutor`` that never touches an
+LLM.
 
 This proves the generated ``_manifest.py`` is consumable by Phase 2's
-``WorkflowRuntime`` end-to-end.
+``WorkflowRuntime`` end-to-end. The fixture intentionally exercises the
+output-bearing ``@exit @commit(workspace) Fin`` ABI (W3 P7): it is the
+pre-publication coding-agent shape, kept inside the runtime tests so this
+cross-language contract no longer tracks the live demo's W3 P1 publication
+change (``PublishWorkspace`` / empty ``AgentOutput``).
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ from nemoir_runtime.models import ModelResponse, ModelStreamChunk, ModelToolCall
 
 REPO_ROOT = Path(__file__).parents[3]
 NEMO_BIN = REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
-CODING_AGENT_NEMO = REPO_ROOT / "demos" / "coding-agent" / "coding-agent.nemo"
+CODING_AGENT_NEMO = Path(__file__).parent / "fixtures" / "legacy-coding-agent.nemo"
 RUNTIME_SRC = REPO_ROOT / "python" / "nemoir-runtime" / "src"
 
 
