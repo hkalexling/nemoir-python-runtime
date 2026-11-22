@@ -807,3 +807,25 @@ def _scan_path(relative: str) -> None:
         validate_path(relative)
     except Nm1Error as exc:
         _scan(exc.message)
+
+
+def live_subject_digest(root: str | os.PathLike[str], provider: SubjectProvider) -> str:
+    """Canonical digest of a class's live subject, for the ``preserves:`` check.
+
+    Equal to :func:`subject_version` of the files the provider selects under
+    ``root`` whenever that selection is non-empty, so the value is the same
+    ``subject_version`` a snapshot of the same bytes would carry. Two states a
+    snapshot refuses are given their own fixed digests instead of failing,
+    because a stage may legitimately run before its subject exists: a missing
+    root, and a root whose selection is empty. Any other scan failure (a
+    symlink, a special file, an unreadable entry) raises :class:`Nm1Error`
+    exactly as snapshot capture would.
+    """
+    root_path = Path(root)
+    if not os.path.lexists(root_path):
+        return hash_record(SUBJECT_SCHEMA_ID, {"preserves_state": "missing_root"})
+    entries = scan_source_tree(root_path, provider)
+    selected = [e for e in entries if is_selected(provider.include, provider.exclude, e.path)]
+    if not selected:
+        return hash_record(SUBJECT_SCHEMA_ID, {"preserves_state": "empty_selection"})
+    return subject_version(provider, selected)

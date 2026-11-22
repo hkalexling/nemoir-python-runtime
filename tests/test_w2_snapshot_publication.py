@@ -88,7 +88,10 @@ from nemoir_runtime.subjects import Nm1Entry
 from nemoir_runtime.trace import NoOpTraceRecorder
 
 REPO_ROOT = Path(__file__).parents[3]
-NEMO_BIN = REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+# ``NEMOIR_NEMO_BIN`` lets a worker test a compiler built in its own target dir.
+NEMO_BIN = Path(
+    os.environ.get("NEMOIR_NEMO_BIN") or REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+)
 
 # Local runs skip the generated-path tests when the compiler binary has not
 # been built; the meta CI job sets this variable so a clean checkout that
@@ -207,6 +210,7 @@ workflow p6_exec_commit {
   stage @exit @commit(candidate) Accept {
     binding: snapshot_handle
     exec: os.shell(command: "./commit")
+    unbound_effect: os.shell
   }
 
   stage @exit Reject {

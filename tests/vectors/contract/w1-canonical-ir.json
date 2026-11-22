@@ -3,6 +3,7 @@
   "kind": "workflow_ir",
   "required_features": [
     "obligation_freshness/v1",
+    "obligation_verdicts/v1",
     "version_bound_subjects/v1"
   ],
   "source": {
@@ -130,7 +131,9 @@
           "capability": "fs.write"
         }
       ],
-      "invalidates": [],
+      "invalidates": [
+        "candidate"
+      ],
       "verifier_for": null,
       "commit_requires": [],
       "commit_binding": null,
@@ -194,6 +197,7 @@
       "verifier_for": "candidate",
       "commit_requires": [],
       "commit_binding": null,
+      "verdict": "passed",
       "transitions": [
         {
           "to": "Accept",

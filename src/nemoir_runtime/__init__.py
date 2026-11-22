@@ -170,7 +170,10 @@ from nemoir_runtime.runtime import (
     WorkflowRuntime,
     WorkflowState,
     WriteSpec,
+    manifest_from_ir,
+    verify_contract_matches_ir,
     verify_ir_sha256,
+    verify_manifest_matches_ir,
 )
 from nemoir_runtime.snapshots import (
     COMMIT_BINDING_LIVE_ADMISSION,
@@ -383,6 +386,7 @@ __all__ = [
     "is_sha256_digest",
     "load_attestation",
     "load_generated_provenance",
+    "manifest_from_ir",
     "parse_gist_ref",
     "parse_json_strict",
     "plan_publication",
@@ -407,7 +411,9 @@ __all__ = [
     "tool",
     "unlock_archive",
     "verify_archive",
+    "verify_contract_matches_ir",
     "verify_ir_sha256",
+    "verify_manifest_matches_ir",
     "verify_published",
     "write_attestation",
     "write_publication_report",

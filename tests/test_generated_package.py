@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -32,7 +33,10 @@ from nemoir_runtime.errors import PolicyDeniedError
 from nemoir_runtime.models import ModelResponse, ModelStreamChunk, ModelToolCall
 
 REPO_ROOT = Path(__file__).parents[3]
-NEMO_BIN = REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+# ``NEMOIR_NEMO_BIN`` lets a worker test a compiler built in its own target dir.
+NEMO_BIN = Path(
+    os.environ.get("NEMOIR_NEMO_BIN") or REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+)
 CODING_AGENT_NEMO = Path(__file__).parent / "fixtures" / "legacy-coding-agent.nemo"
 RUNTIME_SRC = REPO_ROOT / "python" / "nemoir-runtime" / "src"
 
@@ -1695,6 +1699,7 @@ def test_generated_package_embeds_the_canonical_ir_sha256(tmp_path: Path) -> Non
     # The workload carries the W2 execution contract (workload-contract-map §2).
     assert contract.required_features == (
         "obligation_freshness/v1",
+        "obligation_verdicts/v1",
         "version_bound_subjects/v1",
     )
     assert len(contract.subject_providers) == 1

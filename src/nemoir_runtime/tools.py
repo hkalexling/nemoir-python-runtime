@@ -57,6 +57,12 @@ class ToolContext:
     # workflow value (execution plan §3.5); ``repr`` is suppressed so a
     # copied context never prints an opaque handle or a trusted absolute root.
     verifier_root: Path | None = field(default=None, repr=False)
+    # Set by the runtime when the calling stage is a contract ``@verifier``.
+    # The official tools then never take their working directory from the
+    # workflow input ``cwd`` (an adversary-supplied value under the threat
+    # model): they use ``verifier_root`` when the runtime provides a snapshot,
+    # and otherwise the host process working directory (review 2, N3/B2).
+    verifier_stage: bool = field(default=False, repr=False)
     admitted: Mapping[str, AdmittedSubject] = field(
         default_factory=dict[str, AdmittedSubject],
         repr=False,

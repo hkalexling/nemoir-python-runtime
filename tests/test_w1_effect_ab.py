@@ -70,7 +70,7 @@ if TYPE_CHECKING:
 
     from nemoir_runtime.events import WorkflowEvent
 
-IR_SHA256 = "sha256:7ef690a58ec7136c141f8b40dc6246f4e961dda48368ec576ed71ee9b76d1782"
+IR_SHA256 = "sha256:6482cad8cae4b894fbed3a917729acdbf66cf145c754e8a9e37d727e77aa8923"
 POLICY_ID = "before fs.write(path, content) requires user.confirm"
 OTHER_POLICY_ID = "before fs.write(path, content) requires user.confirm (second)"
 WRITE_TOOL_ID = "write_file"

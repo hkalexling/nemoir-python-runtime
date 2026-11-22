@@ -72,7 +72,7 @@ def _contract_spec(ir_sha256: str, provider: SubjectProvider) -> ContractSpec:
         effect_profiles=(FS_WRITE_EDIT_EXACT_DESCRIPTOR, FS_WRITE_EXACT_DESCRIPTOR),
         stages=(
             ContractStageSpec(stage_id="Apply", invalidates=("candidate",)),
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(
                 stage_id="Accept",
                 commit_requires=("candidate",),
@@ -111,7 +111,7 @@ def _logical_contract_spec(ir_sha256: str, provider: SubjectProvider) -> Contrac
         effect_profiles=(FS_WRITE_EDIT_EXACT_DESCRIPTOR, FS_WRITE_EXACT_DESCRIPTOR),
         stages=(
             ContractStageSpec(stage_id="Apply", invalidates=("candidate",)),
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(
                 stage_id="Accept",
                 commit_requires=("candidate",),

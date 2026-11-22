@@ -73,7 +73,7 @@ VECTOR_FIXTURE = CONTRACT_DIR / "w1-proof-vectors.json"
 VECTOR_FORMAT = "nemoir.w1-proof-vectors/0.1"
 UPDATE_ENV = "NEMOIR_UPDATE_W1_VECTORS"
 
-IR_SHA256 = "sha256:7ef690a58ec7136c141f8b40dc6246f4e961dda48368ec576ed71ee9b76d1782"
+IR_SHA256 = "sha256:6482cad8cae4b894fbed3a917729acdbf66cf145c754e8a9e37d727e77aa8923"
 RUN_ID = "w1-proof"
 CLASS_ID = "candidate"
 VERIFIER_ID = "Evaluate"
@@ -129,7 +129,11 @@ def _load_contract_fixture() -> tuple[dict[str, Any], SubjectProvider]:
     """
     ir: dict[str, Any] = json.loads(IR_FIXTURE.read_text(encoding="utf-8"))
     assert ir["ir_version"] == "0.2"
-    assert ir["required_features"] == ["obligation_freshness/v1", "version_bound_subjects/v1"]
+    assert ir["required_features"] == [
+        "obligation_freshness/v1",
+        "obligation_verdicts/v1",
+        "version_bound_subjects/v1",
+    ]
     assert sha256_tag(to_canonical_bytes(ir)) == IR_SHA256
 
     providers = cast("list[Any]", ir["subject_providers"])

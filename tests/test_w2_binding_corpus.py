@@ -62,7 +62,10 @@ from nemoir_runtime.models import ModelResponse
 from nemoir_runtime.subjects import capture_source_tree, scan_source_tree, subject_version
 
 REPO_ROOT = Path(__file__).parents[3]
-NEMO_BIN = REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+# ``NEMOIR_NEMO_BIN`` lets a worker test a compiler built in its own target dir.
+NEMO_BIN = Path(
+    os.environ.get("NEMOIR_NEMO_BIN") or REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+)
 
 # Local runs skip when the compiler binary has not been built; the meta CI job
 # sets this variable so a clean checkout that forgot to build `nemo` fails
@@ -222,7 +225,7 @@ def _live_contract(
         subject_providers=(provider,),
         stages=(
             ContractStageSpec(stage_id="Apply", invalidates=("candidate",)),
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(
                 stage_id="Accept",
                 commit_requires=("candidate",),
@@ -489,7 +492,7 @@ def test_live_admission_requires_version_bound(tmp_path: Path) -> None:
         ir_sha256="sha256:" + "3" * 64,
         required_features=("obligation_freshness/v1",),
         stages=(
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(
                 stage_id="Accept",
                 commit_requires=("candidate",),
@@ -683,8 +686,8 @@ def test_live_admission_multi_class_batch_is_atomic(tmp_path: Path) -> None:
             SubjectProvider(provider_id="beta", root_id="root_b", include=("**",)),
         ),
         stages=(
-            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha"),
-            ContractStageSpec(stage_id="VerifyB", verifier_for="beta"),
+            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha", verdict="passed"),
+            ContractStageSpec(stage_id="VerifyB", verifier_for="beta", verdict="passed"),
             ContractStageSpec(
                 stage_id="Commit",
                 commit_requires=("alpha", "beta"),

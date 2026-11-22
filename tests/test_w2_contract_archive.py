@@ -95,7 +95,10 @@ from nemoir_runtime.trace import (
 )
 
 REPO_ROOT = Path(__file__).parents[3]
-NEMO_BIN = REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+# ``NEMOIR_NEMO_BIN`` lets a worker test a compiler built in its own target dir.
+NEMO_BIN = Path(
+    os.environ.get("NEMOIR_NEMO_BIN") or REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+)
 FROZEN_CONTRACT_FIXTURES = (
     REPO_ROOT / "compiler" / "crates" / "nemoir-dsl-fe" / "tests" / "fixtures" / "contract"
 )
@@ -292,6 +295,9 @@ workflow p7_two_class_error {
 
   stage @verifier(beta) VerifyB {
     exec: os.shell(command: "./verify-b")
+    // Review-1 fix U1: a verifier holding os.shell is inferred to invalidate
+    // the other classes; ./verify-b only reads beta/**.
+    preserves: alpha
     output: { passed: bool }
     transition if VerifyA.passed and VerifyB.passed => Commit
     transition else => Reject
@@ -300,6 +306,7 @@ workflow p7_two_class_error {
   stage @exit @commit(alpha, beta) Commit {
     binding: snapshot_handle
     exec: os.shell(command: "./commit")
+    unbound_effect: os.shell
   }
 
   stage @exit Reject {
@@ -1861,8 +1868,8 @@ def test_reentrant_admission_decision_is_refused_and_leaves_no_record(tmp_path: 
             SubjectProvider(provider_id="beta", root_id="root_b", include=("**",)),
         ),
         stages=(
-            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha"),
-            ContractStageSpec(stage_id="VerifyB", verifier_for="beta"),
+            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha", verdict="passed_a"),
+            ContractStageSpec(stage_id="VerifyB", verifier_for="beta", verdict="passed_b"),
             ContractStageSpec(
                 stage_id="Commit",
                 commit_requires=("alpha", "beta"),
@@ -1947,8 +1954,8 @@ def test_reentrant_invalidation_is_refused_before_it_takes_effect(tmp_path: Path
             SubjectProvider(provider_id="beta", root_id="root_b", include=("**",)),
         ),
         stages=(
-            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha"),
-            ContractStageSpec(stage_id="VerifyB", verifier_for="beta"),
+            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha", verdict="passed_a"),
+            ContractStageSpec(stage_id="VerifyB", verifier_for="beta", verdict="passed_b"),
             ContractStageSpec(
                 stage_id="Commit",
                 commit_requires=("alpha", "beta"),

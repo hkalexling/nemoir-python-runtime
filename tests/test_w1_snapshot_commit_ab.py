@@ -42,7 +42,7 @@ from nemoir_runtime.snapshots import (
 )
 from nemoir_runtime.subjects import CANONICALIZER_NM1, SUBJECT_SCHEMA_ID, SubjectProvider
 
-IR_SHA256 = "sha256:7ef690a58ec7136c141f8b40dc6246f4e961dda48368ec576ed71ee9b76d1782"
+IR_SHA256 = "sha256:6482cad8cae4b894fbed3a917729acdbf66cf145c754e8a9e37d727e77aa8923"
 OTHER_IR_SHA256 = "sha256:" + "0" * 64
 CONTRACT_FIXTURE = Path(__file__).resolve().parent / "vectors" / "contract" / "w1-canonical-ir.json"
 

@@ -101,7 +101,10 @@ from nemoir_runtime.official_tools import read_file, run_shell
 from nemoir_runtime.subjects import capture_source_tree, select_entries, subject_version
 
 REPO_ROOT = Path(__file__).parents[3]
-NEMO_BIN = REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+# ``NEMOIR_NEMO_BIN`` lets a worker test a compiler built in its own target dir.
+NEMO_BIN = Path(
+    os.environ.get("NEMOIR_NEMO_BIN") or REPO_ROOT / "compiler" / "target" / "debug" / "nemo"
+)
 FROZEN_CONTRACT_FIXTURES = (
     REPO_ROOT / "compiler" / "crates" / "nemoir-dsl-fe" / "tests" / "fixtures" / "contract"
 )
@@ -467,7 +470,11 @@ workflow p5_official_fs {
     transition else => Accept
   }
 
-  stage @exit @commit(candidate) Accept {
+  // Revision Change A: the shipped tool yields no required bool verdict, so
+  // this verifier cannot protect a commit (it was previously admitted with no
+  // passing verdict at all; now NIR-EC024). These fixtures test verifier
+  // isolation only, so the exit records evidence without a commit.
+  stage @exit Accept {
     prompt: "Accept."
   }
 
@@ -502,7 +509,11 @@ workflow p5_official_shell {
     transition else => Accept
   }
 
-  stage @exit @commit(candidate) Accept {
+  // Revision Change A: the shipped tool yields no required bool verdict, so
+  // this verifier cannot protect a commit (it was previously admitted with no
+  // passing verdict at all; now NIR-EC024). These fixtures test verifier
+  // isolation only, so the exit records evidence without a commit.
+  stage @exit Accept {
     prompt: "Accept."
   }
 
@@ -539,7 +550,8 @@ workflow p5_official_escape {{
     transition else => Accept
   }}
 
-  stage @exit @commit(candidate) Accept {{
+  // Revision Change A: no required bool verdict, so no commit (see above).
+  stage @exit Accept {{
     prompt: "Accept."
   }}
 
@@ -866,7 +878,7 @@ def test_generated_official_read_file_reads_the_snapshot(tmp_path: Path, monkeyp
     result = asyncio.run(agent.run(package.AgentInput(task="t")))
 
     assert result.commit_result is not None
-    assert result.commit_result.status == "admitted"
+    assert result.commit_result.status == "exited"
     assert _verifier_evidence_digest(ledgers, "content", "snapshot")
 
 
@@ -896,7 +908,7 @@ def test_generated_official_run_shell_uses_the_snapshot_as_cwd(
     result = asyncio.run(agent.run(package.AgentInput(task="t")))
 
     assert result.commit_result is not None
-    assert result.commit_result.status == "admitted"
+    assert result.commit_result.status == "exited"
     assert _verifier_evidence_digest(ledgers, "stdout", "snapshot")
 
 
@@ -1633,7 +1645,7 @@ def _hand_built_vbs(provider: SubjectProvider) -> ContractSpec:
         required_features=("obligation_freshness/v1", "version_bound_subjects/v1"),
         subject_providers=(provider,),
         stages=(
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(
                 stage_id="Accept",
                 commit_requires=("candidate",),
@@ -1710,8 +1722,8 @@ def test_hand_built_duplicate_verifier_for_class_is_rejected(tmp_path: Path) -> 
             SubjectProvider(provider_id="candidate", root_id="workspace", include=("**",))
         ),
         stages=(
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
-            ContractStageSpec(stage_id="EvaluateAgain", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
+            ContractStageSpec(stage_id="EvaluateAgain", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(
                 stage_id="Accept",
                 commit_requires=("candidate",),
@@ -1743,7 +1755,7 @@ def test_hand_built_duplicate_role_classes_are_rejected(tmp_path: Path) -> None:
     duplicate_commit = replace(
         base,
         stages=(
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(
                 stage_id="Accept",
                 commit_requires=("candidate", "candidate"),
@@ -1762,7 +1774,7 @@ def test_hand_built_duplicate_role_classes_are_rejected(tmp_path: Path) -> None:
     duplicate_invalidates = replace(
         base,
         stages=(
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(stage_id="Apply", invalidates=("candidate", "candidate")),
             ContractStageSpec(
                 stage_id="Accept",
@@ -2058,7 +2070,7 @@ def test_public_enforcement_rejects_a_malformed_ir_digest() -> None:
         ir_sha256="not-a-digest",
         required_features=("obligation_freshness/v1",),
         stages=(
-            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate"),
+            ContractStageSpec(stage_id="Evaluate", verifier_for="candidate", verdict="passed"),
             ContractStageSpec(
                 stage_id="Accept",
                 commit_requires=("candidate",),
@@ -2793,7 +2805,7 @@ def test_freshness_only_artifact_tracks_invalidation_and_verification(
     _compile_nemo(FRESHNESS_SOURCE, out_dir, "p5_freshness")
     package = _load_package(out_dir, "p5_freshness")
     contract = _contract_of(package)
-    assert contract.required_features == ("obligation_freshness/v1",)
+    assert contract.required_features == ("obligation_freshness/v1", "obligation_verdicts/v1")
     assert contract.subject_providers == ()
 
     stages: list[str] = []
@@ -3190,7 +3202,7 @@ def test_public_enforcement_rejects_orphan_providers_and_malformed_confirmations
 
     orphaned = replace(
         contract,
-        stages=tuple(replace(stage, verifier_for=None) for stage in contract.stages),
+        stages=tuple(replace(stage, verifier_for=None, verdict=None) for stage in contract.stages),
     )
     with pytest.raises(WorkflowValidationError, match="names no verification class"):
         ContractEnforcement(
@@ -3869,6 +3881,7 @@ workflow p5_model_commit {
   stage @exit @commit(candidate) Accept {
     prompt: "Accept the verified candidate."
     requires: os.shell
+    unbound_effect: os.shell
   }
 
   stage @exit Reject {
@@ -3902,6 +3915,7 @@ workflow p5_exec_commit {
 
   stage @exit @commit(candidate) Accept {
     exec: os.shell(command: "./publish")
+    unbound_effect: os.shell
   }
 
   stage @exit Reject {
@@ -4319,8 +4333,8 @@ def test_multi_class_admission_is_atomic(tmp_path: Path) -> None:
             SubjectProvider(provider_id="beta", root_id="root_b", include=("**",)),
         ),
         stages=(
-            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha"),
-            ContractStageSpec(stage_id="VerifyB", verifier_for="beta"),
+            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha", verdict="passed_a"),
+            ContractStageSpec(stage_id="VerifyB", verifier_for="beta", verdict="passed_b"),
             ContractStageSpec(
                 stage_id="Commit",
                 commit_requires=("alpha", "beta"),
@@ -4469,8 +4483,8 @@ def test_admit_batch_records_every_decision_before_writing_admission_state(
             SubjectProvider(provider_id="beta", root_id="root_b", include=("**",)),
         ),
         stages=(
-            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha"),
-            ContractStageSpec(stage_id="VerifyB", verifier_for="beta"),
+            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha", verdict="passed_a"),
+            ContractStageSpec(stage_id="VerifyB", verifier_for="beta", verdict="passed_b"),
             ContractStageSpec(
                 stage_id="Commit",
                 commit_requires=("alpha", "beta"),
@@ -4545,8 +4559,8 @@ def test_admit_batch_is_atomic_and_revalidated(tmp_path: Path) -> None:
             SubjectProvider(provider_id="beta", root_id="root_b", include=("**",)),
         ),
         stages=(
-            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha"),
-            ContractStageSpec(stage_id="VerifyB", verifier_for="beta"),
+            ContractStageSpec(stage_id="VerifyA", verifier_for="alpha", verdict="passed_a"),
+            ContractStageSpec(stage_id="VerifyB", verifier_for="beta", verdict="passed_b"),
             ContractStageSpec(
                 stage_id="Commit",
                 commit_requires=("alpha", "beta"),

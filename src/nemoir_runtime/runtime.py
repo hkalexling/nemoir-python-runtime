@@ -95,6 +95,7 @@ from nemoir_runtime.subjects import (
     SUBJECT_SCHEMA_ID,
     Nm1Error,
     SubjectProvider,
+    live_subject_digest,
     resolve_provider_root,
     validate_path,
     validate_provider,
@@ -276,6 +277,18 @@ class ContractStageSpec:
     commit_requires: tuple[str, ...] = ()
     commit_binding: Literal["snapshot_handle", "live_admission"] | None = None
     publish: PublishSnapshotSpec | None = None
+    # Designated verdict of a ``@verifier`` stage: the declared ``bool``
+    # output that must be literally ``True`` in the current evidence at every
+    # admission of the class (revision Change A, ``NIR-EC027``). The compiler
+    # always emits it for a verifier; a verifier spec without one is refused.
+    verdict: str | None = None
+    # Classes the stage asserts it does not change (`preserves:`), copied from
+    # the hashed IR. In a version-bound artifact the run loop digests each
+    # class's live subject immediately before and after the stage body and
+    # stops the run with ``NIR-EC030`` if it changed (preserves check). In a
+    # freshness-only artifact there is no subject to digest and the assertion
+    # stays trusted.
+    preserves: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -306,12 +319,24 @@ class ContractSpec:
     confirmations: tuple[ContractPolicySpec, ...] = ()
 
 
+# A stage that asserts ``preserves: c`` changed c's live subject during its
+# body (version-bound artifacts; the preserves check, assumption A6).
+DIAGNOSTIC_PRESERVES_VIOLATED = "NIR-EC030"
+
 CONTRACT_FEATURE_FRESHNESS = "obligation_freshness/v1"
 CONTRACT_FEATURE_VERSION_BOUND = "version_bound_subjects/v1"
+# Revision semantics: capability-inferred invalidation and designated verdicts,
+# materialized in the hashed IR (normal form). The runtime enforces designated
+# verdicts for every committed class whether or not this feature is declared
+# (fail closed); the feature exists so ``ir_sha256`` names the semantics and a
+# runtime that predates it refuses the artifact with ``NIR-EC011``.
+CONTRACT_FEATURE_VERDICTS = "obligation_verdicts/v1"
 # The features this runtime enforces. ``required_features`` is the enforcement
 # gate, so an unrecognized name must deny rather than run with less enforcement
 # than the artifact declares.
-RUNTIME_SUPPORTED_FEATURES = frozenset({CONTRACT_FEATURE_FRESHNESS, CONTRACT_FEATURE_VERSION_BOUND})
+RUNTIME_SUPPORTED_FEATURES = frozenset(
+    {CONTRACT_FEATURE_FRESHNESS, CONTRACT_FEATURE_VERDICTS, CONTRACT_FEATURE_VERSION_BOUND}
+)
 # The provider kinds the Python target's ``nm1`` canonicalizer implements. The
 # compiler's ``python_target_support()`` lists exactly ``source_tree``; the
 # runtime re-checks a hand-built artifact's providers at construction because
@@ -472,6 +497,109 @@ def verify_ir_sha256(contract: ContractSpec, workflow_json_text: str) -> str:
     return actual
 
 
+def _ir_stage_roles(node: Mapping[str, Any]) -> tuple[Any, ...] | None:
+    """The contract role tuple a hashed IR node declares, or ``None``."""
+    invalidates = tuple(cast("list[Any]", node.get("invalidates") or []))
+    verifier_for = node.get("verifier_for")
+    verdict = node.get("verdict")
+    commit_requires = tuple(cast("list[Any]", node.get("commit_requires") or []))
+    commit_binding = node.get("commit_binding")
+    execution: object = node.get("execution") or {}
+    publish: tuple[Any, ...] | None = None
+    if isinstance(execution, Mapping):
+        execution = cast("Mapping[str, Any]", execution)
+        if execution.get("kind") == "publish_snapshot":
+            path: object = execution.get("path") or {}
+            publish = (
+                execution.get("subject"),
+                cast("Mapping[str, Any]", path).get("value") if isinstance(path, Mapping) else None,
+            )
+    preserves = tuple(cast("list[Any]", node.get("preserves") or []))
+    if not (
+        invalidates or verifier_for or commit_requires or commit_binding or publish or preserves
+    ):
+        return None
+    return (invalidates, verifier_for, verdict, commit_requires, commit_binding, publish, preserves)
+
+
+def _spec_stage_roles(spec: ContractStageSpec) -> tuple[Any, ...]:
+    publish: tuple[Any, ...] | None = None
+    if spec.publish is not None:
+        publish = (spec.publish.subject, spec.publish.path.value)
+    return (
+        tuple(spec.invalidates),
+        spec.verifier_for,
+        spec.verdict,
+        tuple(spec.commit_requires),
+        spec.commit_binding,
+        publish,
+        _normalized_preserves(spec),
+    )
+
+
+def verify_contract_matches_ir(contract: ContractSpec, workflow_json_text: str) -> None:
+    """Require the manifest's contract roles to equal the hashed IR's roles.
+
+    ``verify_ir_sha256`` binds ``workflow.json`` to ``ir_sha256``; this check
+    binds the enforced ``ContractSpec`` to ``workflow.json``. Together they
+    make the runtime enforce exactly the roles named by the hash. Under
+    ``obligation_verdicts/v1`` the compiler emits the IR in normal form (the
+    capability-inferred invalidation set and the resolved designated verdict
+    are materialized), so this is a field-by-field comparison and the runtime
+    does not restate the inference rule. Compared: ``required_features`` and,
+    per stage, ``invalidates`` (order included), ``verifier_for``,
+    ``verdict``, ``commit_requires``, ``commit_binding``, the publication
+    subject and destination, and ``preserves`` (the classes the run loop's
+    preserves check digests, so a manifest with the check stripped is
+    refused). Raises :class:`WorkflowValidationError` on any
+    difference. A contract without ``obligation_verdicts/v1`` is refused,
+    because its hashed IR does not carry the effective roles.
+    """
+    try:
+        value = parse_json_strict(workflow_json_text)
+    except ValueError as exc:
+        msg = f"workflow.json is not strict JSON: {exc}"
+        raise WorkflowValidationError(msg) from exc
+    if not isinstance(value, Mapping):
+        msg = "workflow.json is not a workflow IR object"
+        raise WorkflowValidationError(msg)
+    value = cast("Mapping[str, Any]", value)
+    features = tuple(cast("list[Any]", value.get("required_features") or []))
+    if features != tuple(contract.required_features):
+        msg = (
+            f"contract required_features {tuple(contract.required_features)!r} do not match "
+            f"the hashed IR {features!r}"
+        )
+        raise WorkflowValidationError(msg)
+    if features and CONTRACT_FEATURE_VERDICTS not in features:
+        msg = (
+            f"NIR-EC011 contract-bearing IR without '{CONTRACT_FEATURE_VERDICTS}' does not "
+            "carry its effective invalidation sets and designated verdicts; recompile it"
+        )
+        raise WorkflowValidationError(msg)
+    nodes = cast("list[object]", value.get("nodes") or [])
+    expected: dict[str, tuple[Any, ...]] = {}
+    for raw_node in nodes:
+        if not isinstance(raw_node, Mapping):
+            msg = "workflow.json node is not an object"
+            raise WorkflowValidationError(msg)
+        node = cast("Mapping[str, Any]", raw_node)
+        roles = _ir_stage_roles(node)
+        if roles is not None:
+            expected[str(node.get("id"))] = roles
+    actual = {spec.stage_id: _spec_stage_roles(spec) for spec in contract.stages}
+    if len(actual) != len(contract.stages):
+        msg = "contract declares a duplicate stage id"
+        raise WorkflowValidationError(msg)
+    for stage_id in sorted(set(expected) | set(actual)):
+        if expected.get(stage_id) != actual.get(stage_id):
+            msg = (
+                f"contract roles for stage '{stage_id}' {actual.get(stage_id)!r} do not "
+                f"match the hashed IR {expected.get(stage_id)!r}"
+            )
+            raise WorkflowValidationError(msg)
+
+
 # ---------------------------------------------------------------------------
 # Run-scoped contract enforcement
 # ---------------------------------------------------------------------------
@@ -492,6 +620,17 @@ def _commit_edge(predecessor: str | None, commit_stage: str) -> str:
     return f"{predecessor or '<entry>'} -> {commit_stage}"
 
 
+@dataclass(frozen=True)
+class _Undigestable:
+    """A preserved class whose live subject could not be digested."""
+
+    class_id: str
+    reason: str
+    provider_id: str | None
+    # ``"before"`` or ``"after"`` the stage body.
+    when: str
+
+
 @dataclass
 class _ClassState:
     """Run-scoped mirror of one class's declared freshness boundary.
@@ -507,6 +646,11 @@ class _ClassState:
     state: str = RUNTIME_CLASS_NONE
     evidence: VerifierEvidence | None = None
     verifier_id: str | None = None
+    # The designated verdict value recorded with the current evidence. For a
+    # version-bound class it is read back from the store's canonical evidence
+    # record at admission; this copy serves freshness-only artifacts, which
+    # have no store. Cleared by invalidation.
+    verdict_value: object = None
     # The subject version of the most recently invalidated evidence. A stale
     # denial names it as the expected version so the denial and its trace
     # record show what the commit would have needed (spec §8.4; review round
@@ -840,6 +984,11 @@ class ContractEnforcement:
         self._stages: dict[str, ContractStageSpec] = {
             stage.stage_id: stage for stage in contract.stages
         }
+        # The validated, normalised ``preserves`` of every stage: the only
+        # value the preserves check reads (review F5).
+        self._preserves: dict[str, tuple[str, ...]] = {
+            stage.stage_id: _normalized_preserves(stage) for stage in contract.stages
+        }
         self._classes = _contract_classes(contract)
         self._states: dict[str, _ClassState] = {
             class_id: _ClassState() for class_id in self._classes
@@ -870,6 +1019,10 @@ class ContractEnforcement:
         # cannot fabricate a verified class without entering the contract's
         # declared verifier (execution plan §3.5).
         self._active_verifications: dict[str, _ActiveVerification] = {}
+        # Live-subject digests taken immediately before the body of a stage
+        # that asserts ``preserves:`` (version-bound artifacts only), consumed
+        # by ``finish_preserves_check`` after the body.
+        self._preserves_baselines: dict[str, dict[str, str]] = {}
         # One-shot lifetime guard: a closed enforcement refuses further
         # admission, so a run-scoped object can never be replayed after its
         # run ended.
@@ -1068,6 +1221,7 @@ class ContractEnforcement:
                 # verification keeps the remembered version.
                 state.last_subject_version = state.evidence.subject_version
             state.evidence = None
+            state.verdict_value = None
             self._cancel_active_verification(class_id)
             if self._store is not None:
                 self._store.invalidate_evidence(class_id)
@@ -1250,6 +1404,8 @@ class ContractEnforcement:
         state.state = RUNTIME_CLASS_VERIFIED
         state.evidence = evidence
         state.verifier_id = verifier_id
+        verdict_field = self._stages[verifier_id].verdict
+        state.verdict_value = outputs.get(verdict_field) if verdict_field is not None else None
         # A fresh verification supersedes any remembered invalidated version.
         state.last_subject_version = None
 
@@ -1259,6 +1415,160 @@ class ContractEnforcement:
         if stage_spec is None or stage_spec.verifier_for != class_id:
             msg = f"stage '{verifier_id}' is not the declared verifier for class '{class_id}'"
             raise WorkflowValidationError(msg)
+
+    # -- preserves check -------------------------------------------------
+
+    def preserves_checked(self, stage_id: str) -> bool:
+        """Whether the run loop checks ``stage_id``'s ``preserves:`` classes.
+
+        True exactly when the stage declares ``preserves`` and the artifact is
+        version-bound (every class then has a ``source_tree`` provider and a
+        trusted root, so its live subject can be digested). In a
+        freshness-only artifact there is no subject to digest, and the
+        assertion stays trusted (assumption A6).
+        """
+        return bool(self._preserves.get(stage_id)) and self._store is not None
+
+    def _preserved_digest(self, class_id: str, *, stage_id: str, when: str) -> str | _Undigestable:
+        """Digest one preserved class's live subject.
+
+        Returns the digest, or an :class:`_Undigestable` describing why the
+        subject cannot be digested. The caller compares every preserved class
+        first and only then clears and records all affected classes, so one
+        undigestable class cannot hide a change to another (review F1).
+        """
+        provider = self._providers.get(class_id)
+        if provider is None or self._host_config is None:
+            # Unreachable for a validated version-bound contract (every class
+            # has a provider and a trusted root); refuse rather than skip.
+            # Providers do not change during a run, so this already fires in
+            # ``begin_preserves_check``, before the body can write anything.
+            msg = (
+                f"stage '{stage_id}' preserves class '{class_id}', which has no subject "
+                "provider or trusted root to digest"
+            )
+            raise self._denial(DIAGNOSTIC_PRESERVES_VIOLATED, msg, class_id=class_id)
+        try:
+            root = resolve_provider_root(provider, self._host_config.roots)
+            return live_subject_digest(root, provider)
+        except Nm1Error as exc:
+            # The live subject cannot be digested, so the assertion cannot be
+            # shown to hold: the class loses its evidence and the run stops.
+            return _Undigestable(
+                class_id=class_id,
+                reason=f"{exc.diagnostic} {exc.message}",
+                provider_id=provider.provider_id,
+                when=when,
+            )
+
+    def _stop_preserves(
+        self,
+        stage_id: str,
+        *,
+        undigestable: list[_Undigestable],
+        changed: list[tuple[str, str, str]],
+    ) -> ContractDeniedError:
+        """Clear and record every affected class, then build the one denial.
+
+        ``undigestable`` and ``changed`` are complete: every preserved class
+        has already been compared. All of them are invalidated in a single
+        ``invalidation`` step attributed to the stage before the denial is
+        returned for the caller to raise.
+        """
+        affected = {u.class_id for u in undigestable} | {c for c, _, _ in changed}
+        order = self._preserves.get(stage_id, ())
+        self.invalidate(tuple(c for c in order if c in affected), stage_id=stage_id)
+        names = ", ".join(f"'{c}'" for c in order if c in affected)
+        if undigestable:
+            first = undigestable[0]
+            observed = f"live scan {first.when} the stage failed: {first.reason}"
+            cleared = (
+                "its evidence is cleared"
+                if len(affected) == 1
+                else f"the evidence of {names} is cleared"
+            )
+            msg = (
+                f"stage '{stage_id}' asserts `preserves: {first.class_id}`, but the live subject "
+                f"cannot be digested {first.when} the stage ({first.reason}); {cleared} and "
+                "the run stops"
+            )
+            return self._denial(
+                DIAGNOSTIC_PRESERVES_VIOLATED,
+                msg,
+                class_id=first.class_id,
+                provider_id=first.provider_id,
+                observed=observed,
+            )
+        class_id, before, after = changed[0]
+        msg = (
+            f"stage '{stage_id}' asserts `preserves:` for {names}, but the live subject "
+            f"of '{class_id}' changed during the stage ('{before}' before, '{after}' "
+            "after); the changed classes' evidence is cleared and the run stops"
+        )
+        return self._denial(
+            DIAGNOSTIC_PRESERVES_VIOLATED,
+            msg,
+            class_id=class_id,
+            provider_id=class_id,
+            expected_subject_version=before,
+            observed=after,
+        )
+
+    def begin_preserves_check(self, stage_id: str) -> None:
+        """Digest every preserved class's live subject before the stage body.
+
+        The baseline is kept inside the enforcement, keyed by stage, so no
+        caller value can supply it. A no-op when :meth:`preserves_checked` is
+        false (freshness-only artifact or no ``preserves``).
+        """
+        self._require_open()
+        if not self.preserves_checked(stage_id):
+            return
+        baseline: dict[str, str] = {}
+        undigestable: list[_Undigestable] = []
+        for class_id in self._preserves[stage_id]:
+            digest = self._preserved_digest(class_id, stage_id=stage_id, when="before")
+            if isinstance(digest, _Undigestable):
+                undigestable.append(digest)
+            else:
+                baseline[class_id] = digest
+        if undigestable:
+            raise self._stop_preserves(stage_id, undigestable=undigestable, changed=[])
+        self._preserves_baselines[stage_id] = baseline
+
+    def finish_preserves_check(self, stage_id: str) -> None:
+        """Re-digest after the stage body and fail closed on any change.
+
+        Called after the body, including every tool call it made, has
+        returned. For every preserved class whose live digest differs from
+        the baseline the class's current evidence is cleared (recorded as an
+        ``invalidation`` ledger record attributed to the stage) and the run
+        stops with ``NIR-EC030`` before any outgoing edge is taken. Every
+        class is compared first; then every changed or undigestable class is
+        cleared and recorded, and one denial is raised. Equal digests leave
+        the evidence as it was.
+        """
+        self._require_open()
+        if not self.preserves_checked(stage_id):
+            return
+        baseline = self._preserves_baselines.pop(stage_id, None)
+        if baseline is None:
+            msg = (
+                f"stage '{stage_id}' finished a preserves check that was never begun; "
+                "the live subject has no baseline digest"
+            )
+            raise self._denial(DIAGNOSTIC_PRESERVES_VIOLATED, msg)
+        changed: list[tuple[str, str, str]] = []
+        undigestable: list[_Undigestable] = []
+        for class_id, before in baseline.items():
+            after = self._preserved_digest(class_id, stage_id=stage_id, when="after")
+            if isinstance(after, _Undigestable):
+                undigestable.append(after)
+            elif after != before:
+                changed.append((class_id, before, after))
+        if not changed and not undigestable:
+            return
+        raise self._stop_preserves(stage_id, undigestable=undigestable, changed=changed)
 
     # -- commit admission ------------------------------------------------
 
@@ -1436,6 +1746,14 @@ class ContractEnforcement:
                 note_on=denial,
             )
             raise denial
+        self._require_passing_verdict(
+            class_id,
+            state,
+            commit_stage=commit_stage,
+            edge=edge,
+            binding=effective_binding,
+            provider_id=provider_id,
+        )
         if self._store is None:
             return _PreparedAdmission(
                 class_id=class_id,
@@ -1517,6 +1835,67 @@ class ContractEnforcement:
             ),
             store_admission=admission,
         )
+
+    def _require_passing_verdict(
+        self,
+        class_id: str,
+        state: _ClassState,
+        *,
+        commit_stage: str,
+        edge: str,
+        binding: str | None,
+        provider_id: str | None,
+    ) -> None:
+        """Deny admission unless the current designated verdict is literally ``True``.
+
+        Revision Change A: a completed verifier is not enough; its designated
+        verdict field must be the JSON boolean ``true`` in the current
+        evidence. For a version-bound class the value is read from the store's
+        canonical, snapshot-bound evidence record (``result_fields``), never
+        from a workflow or model value; a freshness-only class uses the value
+        captured at verifier completion. Anything else (``False``, a missing
+        field, ``1``, ``"true"``) is denied with ``NIR-EC027`` before the
+        commit body runs, and the denial is traced like every other denial.
+        """
+        verifier_id = state.verifier_id
+        spec = self._stages.get(verifier_id) if verifier_id is not None else None
+        field = spec.verdict if spec is not None else None
+        if state.evidence is not None and field is not None:
+            value = state.evidence.result_fields.get(field)
+        else:
+            value = state.verdict_value
+        if field is not None and value is True:
+            return
+        diagnostic = "NIR-EC027"
+        msg = (
+            f"commit '{commit_stage}' for class '{class_id}': designated verdict "
+            f"'{verifier_id}.{field}' is {value!r}, not true; a completed verifier "
+            "with a non-passing verdict cannot admit a commit"
+        )
+        denial = self._denial(
+            diagnostic,
+            msg,
+            class_id=class_id,
+            binding=binding,
+            provider_id=provider_id,
+            commit_edge=edge,
+            observed=f"verdict={value!r}",
+            expected_subject_version=(
+                state.evidence.subject_version if state.evidence is not None else None
+            ),
+        )
+        self._record_commit_decision(
+            class_id=class_id,
+            binding=binding,
+            outcome="denied",
+            diagnostic=diagnostic,
+            expected_subject_version=(
+                state.evidence.subject_version if state.evidence is not None else None
+            ),
+            observed_subject_version=None,
+            note_on=denial,
+        )
+        raise denial
 
     def _commit_prepared(
         self, prepared: Mapping[str, _PreparedAdmission], *, commit_stage: str
@@ -1890,6 +2269,9 @@ def _contract_classes(contract: ContractSpec) -> list[str]:
     for stage in contract.stages:
         classes.update(stage.invalidates)
         classes.update(stage.commit_requires)
+        # Already a plain tuple of str: ``_validate_contract_stage_roles``
+        # (``_normalized_preserves``) runs before this on every path.
+        classes.update(stage.preserves)
         if stage.verifier_for is not None:
             classes.add(stage.verifier_for)
     return sorted(classes)
@@ -1937,6 +2319,11 @@ def _validate_contract_stage_roles(contract: ContractSpec) -> None:
     version_bound = CONTRACT_FEATURE_VERSION_BOUND in contract.required_features
     seen_stages: set[str] = set()
     seen_verifiers: dict[str, str] = {}
+    # A designated verdict is required for every class a protected commit
+    # consumes (revision Change A); a verifier no commit relies on needs none.
+    committed_classes = {
+        class_id for stage_spec in contract.stages for class_id in stage_spec.commit_requires
+    }
     for stage_spec in contract.stages:
         # A duplicate stage id would make the runtime's role map last-wins, so a
         # later entry could silently replace a protected role with an inert one
@@ -1979,6 +2366,7 @@ def _validate_contract_stage_roles(contract: ContractSpec) -> None:
         # but only for a version-bound protected commit whose subject is
         # admitted.
         _validate_stage_operation(stage_spec, version_bound=version_bound)
+        _validate_stage_preserves(stage_spec)
         # A verifier cannot invalidate the class it verifies: the transfer
         # order in the runtime applies invalidation before verification, so
         # such a declaration would silently cancel its own evidence (spec §2,
@@ -1996,6 +2384,28 @@ def _validate_contract_stage_roles(contract: ContractSpec) -> None:
         # One verifier per class, mirroring the compiler's ``NIR-EC002``: the
         # boundary keys verifier entries by class, so an ambiguous pairing
         # would make "the declared verifier" undefined.
+        if stage_spec.verifier_for is None and stage_spec.verdict is not None:
+            msg = (
+                f"NIR-EC024 stage '{stage_spec.stage_id}' names verdict "
+                f"'{stage_spec.verdict}' but verifies no class"
+            )
+            raise WorkflowValidationError(msg)
+        if (
+            stage_spec.verifier_for is not None
+            and stage_spec.verifier_for in committed_classes
+            and (
+                not isinstance(stage_spec.verdict, str)  # type: ignore[reportUnnecessaryIsInstance]
+                or not stage_spec.verdict
+            )
+        ):
+            # Admission checks the designated verdict; a verifier without one
+            # would leave nothing to check, so it is refused rather than
+            # degraded to "completed means passed".
+            msg = (
+                f"NIR-EC024 verifier stage '{stage_spec.stage_id}' for class "
+                f"'{stage_spec.verifier_for}' names no designated verdict"
+            )
+            raise WorkflowValidationError(msg)
         if stage_spec.verifier_for is not None:
             previous = seen_verifiers.get(stage_spec.verifier_for)
             if previous is not None:
@@ -2054,6 +2464,58 @@ def _validate_contract_stage_roles(contract: ContractSpec) -> None:
                 "without 'commit_requires'"
             )
             raise WorkflowValidationError(msg)
+
+
+def _normalized_preserves(stage_spec: ContractStageSpec) -> tuple[str, ...]:
+    """Return ``stage_spec.preserves`` as a plain tuple of plain ``str``.
+
+    The one normalisation every consumer uses (loader role comparison, class
+    set, run-loop gate), so no consumer can see a different value from the
+    others. Anything other than an exact ``tuple`` of non-empty exact ``str``
+    is refused: a ``tuple`` subclass could, for example, be falsy while
+    carrying classes, which would switch the run-time check off while the
+    loader's role comparison still matched (review F5).
+    """
+    value: object = stage_spec.preserves
+    if type(value) is not tuple:
+        msg = (
+            f"NIR-EC025 stage '{stage_spec.stage_id}' preserves must be a plain tuple of "
+            f"class ids, got {type(value).__name__}"
+        )
+        raise WorkflowValidationError(msg)
+    items = cast("tuple[object, ...]", value)
+    if any(type(c) is not str or not c for c in items):
+        msg = f"NIR-EC025 stage '{stage_spec.stage_id}' preserves a malformed class id"
+        raise WorkflowValidationError(msg)
+    return tuple(cast("tuple[str, ...]", items))
+
+
+def _validate_stage_preserves(stage_spec: ContractStageSpec) -> None:
+    """Mirror the compiler's ``NIR-EC025`` shape rules for ``preserves``.
+
+    The run loop digests exactly these classes around the stage body, so a
+    hand-built contract must carry them in the compiler's sorted, unique form,
+    disjoint from ``invalidates`` and without the verifier's own class.
+    """
+    preserves = _normalized_preserves(stage_spec)
+    if not preserves:
+        return
+    if list(preserves) != sorted(set(preserves)):
+        msg = (
+            f"NIR-EC025 stage '{stage_spec.stage_id}' preserves {list(preserves)!r}; the "
+            "list must be sorted and unique"
+        )
+        raise WorkflowValidationError(msg)
+    overlap = sorted(set(preserves) & set(stage_spec.invalidates))
+    if overlap:
+        msg = f"NIR-EC025 stage '{stage_spec.stage_id}' both invalidates and preserves {overlap!r}"
+        raise WorkflowValidationError(msg)
+    if stage_spec.verifier_for is not None and stage_spec.verifier_for in preserves:
+        msg = (
+            f"NIR-EC025 verifier stage '{stage_spec.stage_id}' preserves its own class "
+            f"'{stage_spec.verifier_for}'"
+        )
+        raise WorkflowValidationError(msg)
 
 
 def _validate_contract_classes_and_confirmations(contract: ContractSpec) -> None:
@@ -2317,6 +2779,17 @@ def _validate_contract_roles(contract: ContractSpec, manifest: WorkflowManifest)
                 msg = (
                     f"verifier stage '{stage.id}' declares no outputs; a verifier "
                     "must materialize at least one declared output"
+                )
+                raise WorkflowValidationError(msg)
+            verdict_write = next(
+                (write for write in stage.writes if write.name == stage_spec.verdict), None
+            )
+            if stage_spec.verdict is not None and (
+                verdict_write is None or verdict_write.type != "bool" or verdict_write.optional
+            ):
+                msg = (
+                    f"NIR-EC024 verifier stage '{stage.id}' names verdict "
+                    f"'{stage_spec.verdict}', which is not a required bool output"
                 )
                 raise WorkflowValidationError(msg)
         if stage_spec.commit_requires and (
@@ -2978,23 +3451,48 @@ class WorkflowRuntime:
                     )
                     visit_id = rec.begin_stage_visit(stage.id)
                     await emitter.emit("stage_started", stage_id=stage.id)
+                    # ``preserves:`` check (version-bound artifacts): each
+                    # preserved class's live subject is digested immediately
+                    # before the body and again once the body, with every tool
+                    # call it made, has returned. A change clears the class's
+                    # evidence and stops the run with ``NIR-EC030`` before any
+                    # outgoing edge is selected.
+                    preserves_checked = contract_run is not None and contract_run.preserves_checked(
+                        stage.id
+                    )
                     try:
                         raw_output: Mapping[str, Any]
-                        if (
-                            contract_run is not None
-                            and contract_stage is not None
-                            and contract_stage.publish is not None
-                        ):
-                            # ``fs.publish_snapshot`` is the deterministic
-                            # commit body: the mediator publishes the exact
-                            # snapshot named by the admitted slot, and no
-                            # model or tool handler runs (spec §8.3.1 step 4).
-                            stage_effects = (contract_run.publish(stage_id=stage.id),)
-                            raw_output = {}
-                        elif stage.execution.kind == "tool":
-                            raw_output = await self._deterministic_executor.execute(ctx)
-                        else:
-                            raw_output = await self._stage_executor.execute(ctx)
+                        if preserves_checked and contract_run is not None:
+                            contract_run.begin_preserves_check(stage.id)
+                        try:
+                            if (
+                                contract_run is not None
+                                and contract_stage is not None
+                                and contract_stage.publish is not None
+                            ):
+                                # ``fs.publish_snapshot`` is the deterministic
+                                # commit body: the mediator publishes the exact
+                                # snapshot named by the admitted slot, and no
+                                # model or tool handler runs (spec §8.3.1 step 4).
+                                stage_effects = (contract_run.publish(stage_id=stage.id),)
+                                raw_output = {}
+                            elif stage.execution.kind == "tool":
+                                raw_output = await self._deterministic_executor.execute(ctx)
+                            else:
+                                raw_output = await self._stage_executor.execute(ctx)
+                        except Exception as body_exc:
+                            if preserves_checked and contract_run is not None:
+                                # The body failed and the run stops with its
+                                # own error; a preserved subject it changed
+                                # before failing is still cleared and recorded,
+                                # and the check's result is noted on the error.
+                                try:
+                                    contract_run.finish_preserves_check(stage.id)
+                                except Exception as check_exc:
+                                    body_exc.add_note(f"preserves check: {check_exc}")
+                            raise
+                        if preserves_checked and contract_run is not None:
+                            contract_run.finish_preserves_check(stage.id)
                         # Checking and rebuilding are one pass over the captured
                         # value; the plain rebuild is then re-checked and used
                         # everywhere afterwards (evidence, stage context,
@@ -3921,6 +4419,7 @@ class WorkflowRuntime:
             inputs=inputs,
             metadata=run_opts.metadata,
             verifier_root=verifier_root,
+            verifier_stage=_is_verifier_stage(self._contract, stage.id),
             admitted=admitted if admitted is not None else {},
         )
         try:
@@ -4976,3 +5475,282 @@ def _safe_result_preview(value: Any) -> str | None:
             return s[:_RESULT_PREVIEW_MAX_LEN] + "..."
         return s
     return str(type(value).__name__)
+
+
+# -- manifest-versus-IR binding (review 2, N2/B1) ------------------------------
+#
+# The generated ``_manifest.py`` is a literal transcription of the hashed
+# ``workflow.json``. ``verify_manifest_matches_ir`` rebuilds that transcription
+# from the IR and requires equality, so a hand edit of the stage graph, guards,
+# exec arguments, ``requires``, policies, inputs, subject providers, effect
+# profiles or confirmation bindings is refused before a run starts. It mirrors
+# the Python backend's emitters (``translate.rs``) field by field.
+
+
+def _ir_mapping(value: object, what: str) -> Any:
+    # Typed ``Any``: the values read from it are only compared with the
+    # generated manifest, never trusted; a wrong shape fails the comparison.
+    if not isinstance(value, Mapping):
+        msg = f"workflow.json {what} is not an object"
+        raise WorkflowValidationError(msg)
+    return cast("Mapping[str, Any]", value)
+
+
+def _ir_list(value: object, what: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        msg = f"workflow.json {what} is not a list"
+        raise WorkflowValidationError(msg)
+    return cast("list[Any]", value)
+
+
+def _ref_from_ir(value: object) -> RefSpec:
+    ref = _ir_mapping(value, "ref")
+    kind = ref.get("kind")
+    if kind == "node_output":
+        return RefSpec(kind="node_output", node=ref.get("node"), field=ref.get("field"))
+    if kind in ("input", "bound"):
+        return RefSpec(kind=kind, name=ref.get("name"))
+    msg = f"workflow.json ref has unknown kind {kind!r}"
+    raise WorkflowValidationError(msg)
+
+
+def _expr_from_ir(value: object) -> ExprSpec:
+    expr = _ir_mapping(value, "expression")
+    kind = expr.get("kind")
+    if kind == "ref":
+        return ExprSpec(kind="ref", ref=_ref_from_ir(expr.get("ref")))
+    if kind == "literal":
+        return ExprSpec(kind="literal", type=expr.get("type"), value=expr.get("value"))
+    if kind == "not":
+        return ExprSpec(kind="not", expr=_expr_from_ir(expr.get("expr")))
+    if kind == "method_call":
+        return ExprSpec(
+            kind="method_call",
+            receiver=_expr_from_ir(expr.get("receiver")),
+            method=expr.get("method"),
+            args=tuple(_expr_from_ir(a) for a in _ir_list(expr.get("args"), "args")),
+        )
+    if kind in ("and", "or"):
+        return ExprSpec(
+            kind=kind,
+            exprs=tuple(_expr_from_ir(e) for e in _ir_list(expr.get("exprs"), "exprs")),
+        )
+    if kind in ("compare", "binop"):
+        return ExprSpec(
+            kind=kind,
+            op=expr.get("op"),
+            left=_expr_from_ir(expr.get("left")),
+            right=_expr_from_ir(expr.get("right")),
+        )
+    msg = f"workflow.json expression has unknown kind {kind!r}"
+    raise WorkflowValidationError(msg)
+
+
+def _guard_from_ir(value: object) -> GuardSpec:
+    guard = _ir_mapping(value, "guard")
+    kind = guard.get("kind")
+    if kind == "always":
+        return GuardSpec(kind="always")
+    if kind in ("has_value", "missing"):
+        return GuardSpec(kind=kind, ref=_ref_from_ir(guard.get("ref")))
+    if kind == "eq":
+        return GuardSpec(
+            kind="eq",
+            left=_expr_from_ir(guard.get("left")),
+            right=_expr_from_ir(guard.get("right")),
+        )
+    if kind == "if":
+        return GuardSpec(kind="if", cond=_expr_from_ir(guard.get("cond")))
+    msg = f"workflow.json guard has unknown kind {kind!r}"
+    raise WorkflowValidationError(msg)
+
+
+def _stage_from_ir(value: object) -> StageSpec:
+    node = _ir_mapping(value, "node")
+    execution = _ir_mapping(node.get("execution") or {"kind": "model"}, "execution")
+    if execution.get("kind") == "tool":
+        args = _ir_mapping(execution.get("args") or {}, "execution args")
+        exec_spec = StageExecutionSpec(
+            kind="tool",
+            capability=execution.get("capability"),
+            args={str(name): _expr_from_ir(arg) for name, arg in args.items()},
+        )
+    else:
+        # Model stages and `publish_snapshot` (carried by CONTRACT) both emit
+        # the default execution in the released manifest shape.
+        exec_spec = StageExecutionSpec()
+    return StageSpec(
+        id=node.get("id"),
+        prompt=node.get("prompt"),
+        reads=tuple(
+            ReadSpec(ref=_ref_from_ir(r.get("ref")), optional=r.get("optional"))
+            for r in (_ir_mapping(x, "read") for x in _ir_list(node.get("reads"), "reads"))
+        ),
+        writes=tuple(
+            WriteSpec(name=w.get("name"), type=w.get("type"), optional=w.get("optional"))
+            for w in (_ir_mapping(x, "write") for x in _ir_list(node.get("writes"), "writes"))
+        ),
+        requires=frozenset(
+            _ir_mapping(c, "capability").get("capability")
+            for c in _ir_list(node.get("requires"), "requires")
+        ),
+        transitions=tuple(
+            TransitionSpec(
+                to=t.get("to"),
+                priority=t.get("priority"),
+                reason=t.get("reason"),
+                guard=_guard_from_ir(t.get("guard")),
+            )
+            for t in (
+                _ir_mapping(x, "transition")
+                for x in _ir_list(node.get("transitions"), "transitions")
+            )
+        ),
+        execution=exec_spec,
+    )
+
+
+def _policy_from_ir(value: object) -> PolicySpec:
+    policy = _ir_mapping(value, "policy")
+    trigger = _ir_mapping(policy.get("trigger"), "policy trigger")
+    bind = _ir_mapping(trigger.get("bind") or {}, "policy bind")
+    requires: list[RequiredCapabilitySpec] = []
+    for raw in _ir_list(policy.get("requires"), "policy requires"):
+        req = _ir_mapping(raw, "policy requirement")
+        req_args = _ir_mapping(req.get("args") or {}, "policy requirement args")
+        requires.append(
+            RequiredCapabilitySpec(
+                capability=req.get("capability"),
+                args={
+                    str(k): _ref_from_ir(_ir_mapping(v, "policy arg").get("ref"))
+                    for k, v in req_args.items()
+                },
+            )
+        )
+    condition = policy.get("condition")
+    return PolicySpec(
+        id=policy.get("id"),
+        kind=policy.get("kind"),
+        trigger=TriggerSpec(
+            capability=trigger.get("capability"),
+            bind={str(k): _ir_mapping(v, "bind arg").get("name") for k, v in bind.items()},
+        ),
+        requires=tuple(requires),
+        condition=_expr_from_ir(condition) if condition is not None else None,
+    )
+
+
+def manifest_from_ir(workflow_json_text: str) -> WorkflowManifest:
+    """The ``WorkflowManifest`` the Python backend emits for this IR."""
+    try:
+        value = parse_json_strict(workflow_json_text)
+    except ValueError as exc:
+        msg = f"workflow.json is not strict JSON: {exc}"
+        raise WorkflowValidationError(msg) from exc
+    ir = _ir_mapping(value, "root")
+    workflow = _ir_mapping(ir.get("workflow"), "workflow")
+    return WorkflowManifest(
+        workflow_id=workflow.get("id"),
+        entry_stage_id=workflow.get("entry"),
+        exit_stage_ids=frozenset(_ir_list(workflow.get("exits"), "exits")),
+        inputs=tuple(
+            InputSpec(name=i.get("id"), type=i.get("type"))
+            for i in (_ir_mapping(x, "input") for x in _ir_list(ir.get("inputs"), "inputs"))
+        ),
+        capabilities=frozenset(_ir_list(ir.get("capabilities"), "capabilities")),
+        policies=tuple(_policy_from_ir(p) for p in _ir_list(ir.get("policies"), "policies")),
+        stages=tuple(_stage_from_ir(n) for n in _ir_list(ir.get("nodes"), "nodes")),
+    )
+
+
+def verify_manifest_matches_ir(
+    manifest: WorkflowManifest, contract: ContractSpec, workflow_json_text: str
+) -> None:
+    """Require the generated manifest to be the transcription of the hashed IR.
+
+    ``verify_contract_matches_ir`` binds the contract *roles*; this binds the
+    rest of what runs: the whole ``WorkflowManifest`` (stage graph, prompts,
+    reads, writes, ``requires``, transitions and guards, exec capability and
+    arguments, policies, inputs, capabilities) and the non-role parts of
+    ``CONTRACT`` (subject providers, effect profiles, confirmation bindings).
+    Raises :class:`WorkflowValidationError` naming the first difference.
+    """
+    expected = manifest_from_ir(workflow_json_text)
+    for field_name in ("workflow_id", "entry_stage_id", "exit_stage_ids", "inputs", "capabilities"):
+        if getattr(manifest, field_name) != getattr(expected, field_name):
+            msg = f"generated manifest {field_name} does not match the hashed IR"
+            raise WorkflowValidationError(msg)
+    if manifest.policies != expected.policies:
+        msg = "generated manifest policies do not match the hashed IR"
+        raise WorkflowValidationError(msg)
+    if len(manifest.stages) != len(expected.stages):
+        msg = "generated manifest stages do not match the hashed IR"
+        raise WorkflowValidationError(msg)
+    for actual_stage, expected_stage in zip(manifest.stages, expected.stages, strict=True):
+        if actual_stage != expected_stage:
+            msg = (
+                f"generated manifest stage '{actual_stage.id}' does not match the hashed IR "
+                f"stage '{expected_stage.id}'"
+            )
+            raise WorkflowValidationError(msg)
+    ir = _ir_mapping(parse_json_strict(workflow_json_text), "root")
+    try:
+        providers = tuple(
+            SubjectProvider.from_ir_json(_ir_mapping(p, "subject provider"))
+            for p in _ir_list(ir.get("subject_providers"), "subject_providers")
+        )
+    except Nm1Error as exc:
+        msg = f"workflow.json subject provider is invalid: {exc}"
+        raise WorkflowValidationError(msg) from exc
+    if tuple(contract.subject_providers) != providers:
+        msg = "contract subject_providers do not match the hashed IR"
+        raise WorkflowValidationError(msg)
+    profiles = tuple(
+        EffectProfile(
+            profile_id=p.get("profile_id"),
+            capability=p.get("capability"),
+            tool_id=p.get("tool_id"),
+            protected_params=tuple(_ir_list(p.get("protected_params"), "protected_params")),
+            canonicalizer_version=p.get("canonicalizer_version"),
+            binding=p.get("binding"),
+        )
+        for p in (
+            _ir_mapping(x, "effect profile")
+            for x in _ir_list(ir.get("effect_profiles"), "effect_profiles")
+        )
+    )
+    if tuple(contract.effect_profiles) != profiles:
+        msg = "contract effect_profiles do not match the hashed IR"
+        raise WorkflowValidationError(msg)
+    confirmations: list[ContractPolicySpec] = []
+    for raw in _ir_list(ir.get("policies"), "policies"):
+        policy = _ir_mapping(raw, "policy")
+        confirmation = policy.get("confirmation")
+        if confirmation is None:
+            continue
+        conf = _ir_mapping(confirmation, "confirmation")
+        confirmations.append(
+            ContractPolicySpec(
+                policy_id=policy.get("id"),
+                confirmation=ConfirmationSpec(
+                    binding=conf.get("binding"),
+                    profile_ids=tuple(_ir_list(conf.get("profile_ids"), "profile_ids")),
+                ),
+            )
+        )
+    if tuple(contract.confirmations) != tuple(confirmations):
+        msg = "contract confirmations do not match the hashed IR"
+        raise WorkflowValidationError(msg)
+
+
+def _is_verifier_stage(contract: ContractSpec | None, stage_id: str) -> bool:
+    """Whether ``stage_id`` is a contract ``@verifier`` (review 2, N3/B2).
+
+    Its official tools then never take a working directory from the workflow
+    input ``cwd`` (see ``ToolContext.verifier_stage``).
+    """
+    if contract is None:
+        return False
+    return any(s.stage_id == stage_id and s.verifier_for is not None for s in contract.stages)
