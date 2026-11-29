@@ -1136,22 +1136,49 @@ async def _authorize(control: socket.socket, deadline: float) -> None:
         raise ConfinementDeniedError(msg)
 
 
-async def _read_payload_status(control: socket.socket) -> int:
-    loop = asyncio.get_running_loop()
-    frame = bytearray()
-    while len(frame) <= _STATUS_BYTES:
-        part = await loop.sock_recv(control, _STATUS_BYTES + 1 - len(frame))
-        if not part:
-            break
-        frame.extend(part)
-    if len(frame) != _STATUS_BYTES:
+@dataclass
+class _PayloadStatus:
+    frame: bytearray = field(default_factory=bytearray)
+    eof: bool = False
+    denial: ConfinementDeniedError | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self.eof or len(self.frame) > _STATUS_BYTES
+
+    @property
+    def exec_errno(self) -> int | None:
+        if len(self.frame) == _STATUS_BYTES and self.frame.startswith(b"E"):
+            value = int.from_bytes(self.frame[1:], "big", signed=True)
+            if value > 0:
+                return value
+        return None
+
+    def read(self, control: socket.socket) -> None:
+        # Do not suspend between consuming bytes and recording a denial.
+        part = control.recv(_STATUS_BYTES + 1 - len(self.frame))
+        self.eof = not part
+        self.frame.extend(part)
+        if self.frame.startswith(b"E") and (self.complete or len(self.frame) == _STATUS_BYTES):
+            if (value := self.exec_errno) is None:
+                self.denial = _refuse("authorized shell returned an invalid exec-error frame")
+            elif self.denial is None:
+                self.denial = _refuse(f"authorized program did not execute: {os.strerror(value)}")
+
+
+async def _read_payload_status(control: socket.socket, status: _PayloadStatus) -> int:
+    while not status.complete:
+        try:
+            status.read(control)
+        except BlockingIOError:
+            await _readable(control.fileno())
+    if status.denial is not None:
+        raise status.denial
+    if len(status.frame) != _STATUS_BYTES:
         msg = "authorized shell did not return an exact payload wait status"
         raise ConfinementError(msg)
-    kind = frame[0]
-    value = int.from_bytes(frame[1:], "big", signed=True)
-    if kind == ord("E") and value > 0:
-        msg = f"authorized program did not execute: {os.strerror(value)}"
-        raise ConfinementDeniedError(msg)
+    kind = status.frame[0]
+    value = int.from_bytes(status.frame[1:], "big", signed=True)
     if kind != ord("S") or not -signal.NSIG < value <= _MAX_EXIT_STATUS:
         msg = "authorized shell returned an invalid status frame"
         raise ConfinementError(msg)
@@ -1305,8 +1332,11 @@ async def _supervise(
     deadline: float,
     mode: CallModeRecord,
     ownership: _LaunchOwnership,
+    *,
+    status: _PayloadStatus | None = None,
 ) -> LaunchResult:
     output = _Output()
+    status = status if status is not None else _PayloadStatus()
     released = timed_out = False
     exit_code: int | None = None
     init_fd: int | None = None
@@ -1451,7 +1481,7 @@ async def _supervise(
             released = True
             mode.launches += 1
             control.shutdown(socket.SHUT_WR)
-            exit_code = await _read_payload_status(control)
+            exit_code = await _read_payload_status(control, status)
             await confirm()
     except TimeoutError as exc:
         if not released:
@@ -1462,6 +1492,8 @@ async def _supervise(
             raise denial from exc
         timed_out = True
     except (OSError, ValueError, RuntimeError) as exc:
+        if status.denial is not None:
+            raise status.denial from exc
         if released:
             msg = f"supervising the authorized shell failed: {exc}"
             raise ConfinementError(msg) from exc
@@ -1473,7 +1505,11 @@ async def _supervise(
         mode.fail(exc)
         raise
     finally:
-        control.close()  # EOF without the exact GO frame never authorizes.
+        pending_error_eof = status.denial is not None and not status.complete
+        if status.denial is not None:
+            mode.fail(status.denial)
+        if not pending_error_eof:
+            control.close()  # EOF without the exact GO frame never authorizes.
         primary = sys.exception()
         try:
             await finish_teardown()
@@ -1482,11 +1518,27 @@ async def _supervise(
                 exc.add_note(f"shell confirmation: {failure!r}")
             raise
         finally:
+            if pending_error_eof:
+                # An error frame has all five bytes. Once the gate and outer
+                # wrapper are gone, one read must find EOF or a trailing byte.
+                try:
+                    status.read(control)
+                except OSError as exc:
+                    status.denial = _refuse(f"could not validate exec-error frame EOF: {exc}")
+                finally:
+                    control.close()
+                if status.denial is not None:
+                    mode.fail(status.denial)
             close_spawn_fds()
             if info_r is not None:
                 os.close(info_r)
             if init_fd is not None and not ownership.needs_confirmation:
                 os.close(init_fd)
+        if status.denial is not None and primary is None:
+            # A deadline interrupted EOF validation, not a running payload.
+            for failure in failures:
+                status.denial.add_note(f"shell confirmation: {failure!r}")
+            raise status.denial
         if failures:
             if primary is None:
                 msg = f"shell confirmation reported an error after teardown: {failures[0]}"
