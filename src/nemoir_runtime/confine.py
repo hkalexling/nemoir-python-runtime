@@ -18,7 +18,6 @@ import select
 import signal
 import socket
 import stat
-import sys
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1505,74 +1504,79 @@ async def _supervise(
         if cancellation is not None:
             raise cancellation
 
+    primary: BaseException | None = None
     try:
-        async with asyncio.timeout_at(deadline):
-            if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError  # noqa: TRY301 - same deadline as the async setup below
-            control.setblocking(False)  # noqa: FBT003 - positional-only socket method
-            info_r, info_w = os.pipe2(os.O_CLOEXEC)
-            os.set_blocking(info_r, False)
-            # Place --info-fd before the command, never among payload args.
-            spawn = asyncio.create_task(
-                asyncio.create_subprocess_exec(
-                    str(bwrap),
-                    *options,
-                    "--info-fd",
-                    str(info_w),
-                    "--",
-                    *gate_argv,
-                    stdin=gate.fileno(),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    pass_fds=(info_w,),
-                    close_fds=True,
-                    env={"PATH": "/usr/bin:/bin"},
-                    cwd="/",
+        try:
+            async with asyncio.timeout_at(deadline):
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise TimeoutError  # noqa: TRY301 - same deadline as the async setup below
+                control.setblocking(False)  # noqa: FBT003 - positional-only socket method
+                info_r, info_w = os.pipe2(os.O_CLOEXEC)
+                os.set_blocking(info_r, False)
+                # Place --info-fd before the command, never among payload args.
+                spawn = asyncio.create_task(
+                    asyncio.create_subprocess_exec(
+                        str(bwrap),
+                        *options,
+                        "--info-fd",
+                        str(info_w),
+                        "--",
+                        *gate_argv,
+                        stdin=gate.fileno(),
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        pass_fds=(info_w,),
+                        close_fds=True,
+                        env={"PATH": "/usr/bin:/bin"},
+                        cwd="/",
+                    )
                 )
-            )
-            ownership.needs_confirmation = True
-            await spawned()
-            init_pid = await _read_info(info_r)
-            os.close(info_r)
-            info_r = None
-            assert proc is not None  # noqa: S101 - populated by successful spawn
-            init_fd = _open_init_pidfd(init_pid, proc.pid)
-            started = asyncio.Event()
-            watch(
-                _watch_init(init_fd, report_witness_failure, started),
-                partial(_confirm_init_by_poll, init_fd, report_witness_failure),
-            )
-            await started.wait()
-            await _wait_ready(control)
-            await _authorize(control, deadline, check_confirmation)
-            released = True
-            if isinstance(record, CallModeRecord):
-                record.launches += 1
-            control.shutdown(socket.SHUT_WR)
-            exit_code = await _read_payload_status(control, status, observe_status)
-            await confirm()
-    except TimeoutError as exc:
-        if not released:
-            denial = ConfinementDeniedError(
-                "bubblewrap setup deadline expired before authorization"
-            )
+                ownership.needs_confirmation = True
+                await spawned()
+                init_pid = await _read_info(info_r)
+                os.close(info_r)
+                info_r = None
+                assert proc is not None  # noqa: S101 - populated by successful spawn
+                init_fd = _open_init_pidfd(init_pid, proc.pid)
+                started = asyncio.Event()
+                watch(
+                    _watch_init(init_fd, report_witness_failure, started),
+                    partial(_confirm_init_by_poll, init_fd, report_witness_failure),
+                )
+                await started.wait()
+                await _wait_ready(control)
+                await _authorize(control, deadline, check_confirmation)
+                released = True
+                if isinstance(record, CallModeRecord):
+                    record.launches += 1
+                control.shutdown(socket.SHUT_WR)
+                exit_code = await _read_payload_status(control, status, observe_status)
+                await confirm()
+        except TimeoutError as exc:
+            if not released:
+                denial = ConfinementDeniedError(
+                    "bubblewrap setup deadline expired before authorization"
+                )
+                raise denial from exc
+            timed_out = True
+            if isinstance(record, _ProbeVerdict):
+                record.fail(ConfinementUnavailableError(record.response_error))
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
+            if released:
+                failure = ConfinementError(f"supervising the authorized shell failed: {exc}")
+                if status.denial is not None:
+                    record.fail(failure)
+                    raise status.denial from exc
+                raise failure from exc
+            denial = ConfinementDeniedError(f"could not set up bubblewrap: {exc}")
             raise denial from exc
-        timed_out = True
-        if isinstance(record, _ProbeVerdict):
-            record.fail(ConfinementUnavailableError(record.response_error))
-    except (OSError, TypeError, ValueError, RuntimeError) as exc:
-        if released:
-            failure = ConfinementError(f"supervising the authorized shell failed: {exc}")
-            if status.denial is not None:
-                record.fail(failure)
-                raise status.denial from exc
-            raise failure from exc
-        denial = ConfinementDeniedError(f"could not set up bubblewrap: {exc}")
-        raise denial from exc
+    except BaseException as exc:
+        # A caller may already be handling an unrelated exception.
+        primary = exc
+        raise
     finally:
         tearing_down = True
         pending_error_eof = status.denial is not None and not status.complete
-        primary = sys.exception()
         # Synchronous failures reach the record before cancellation can win at
         # the teardown join. Suppress only the negative leg's expected exec error.
         if isinstance(primary, ConfinementError) and not (
