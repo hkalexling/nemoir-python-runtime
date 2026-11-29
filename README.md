@@ -174,7 +174,7 @@ Host code can set `WorkflowRuntime(..., confinement=ConfinementConfig(mode="off"
 (import `ConfinementConfig` from `nemoir_runtime`). Generated hosts can set
 `NEMOIR_SHELL_CONFINEMENT=off` before constructing the runtime; explicit
 configuration takes precedence. Opting out restores legacy **unconfined**
-behavior for the official shell handlers. Trusted adapters using
+behavior for the official shell handlers in that runtime. Trusted adapters using
 `ToolContext.launcher.run_trusted(...)` still execute the program directly in
 this mode, including when they supply extra environment variables. A missing
 program raises `RuntimeError` (`failed to spawn process`) rather than
@@ -183,18 +183,96 @@ once on stderr if no archive is recorded. Workflow inputs and run options
 cannot select this mode. Taped replay does not start processes or require
 bubblewrap.
 
-`ConfinementConfig` supports trusted writable roots, read-only extras, an
-environment allowlist, and shared networking. Without explicit configuration,
-`NEMOIR_SHELL_RO_PATHS` uses the OS path separator and `NEMOIR_SHELL_ENV_ALLOW`
-uses comma-separated variable names. The private placeholder journal defaults
-to `$XDG_STATE_HOME/nemoir` or `~/.local/state/nemoir`; keep it outside mounted
-trees. Preserved subjects use read-only mounts over the literal prefixes of
-includes, even when exclusions make the actual nm1 selection smaller.
+#### Host configuration and launcher API
 
-New audit events can carry closed-enum `metadata.confinement` labels. Those
-labels describe observed launcher use, not exclusivity or attestation. Older
-consumers with a fixed metadata allowlist (including the current Web runtime)
-reject archives containing the new field until they are updated.
+`ConfinementConfig` takes these trusted host settings:
+
+| Keyword | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"on"` | Mediate shell launches; `"off"` opts out. |
+| `bwrap_path` | `None` | Absolute path to a trusted executable; otherwise try `/usr/bin/bwrap` and `/bin/bwrap`. |
+| `state_dir` | `None` | Private placeholder journal directory. Defaults to `$XDG_STATE_HOME/nemoir` or `~/.local/state/nemoir`; keep it outside mounted trees. |
+| `writable_roots` | `()` | Extra writable host directories. A snapshot verifier instead gets only its session as a writable grant. |
+| `ro_paths` | `()` | Extra host paths to mount read-only, subject to overlap checks. |
+| `env_allowlist` | `()` | Names of host environment variables to pass to the payload, subject to unsafe-name checks. |
+| `share_net` | `False` | Set to `True` to share the host network namespace instead of unsharing it. |
+
+Without explicit configuration, `NEMOIR_SHELL_RO_PATHS` uses the OS path
+separator and `NEMOIR_SHELL_ENV_ALLOW` uses comma-separated variable names.
+Runtime grants come from host-configured roots (including the effect workspace
+when configured), or the process cwd without a host root configuration.
+Preserved subjects use read-only mounts over the literal prefixes of includes,
+even when exclusions make the actual nm1 selection smaller. By contrast, calling
+`run_shell.handler` directly without a launcher uses standalone confinement:
+for an ordinary call, the absolute path of `ctx.inputs["cwd"]` (or the process
+cwd if omitted) is itself the writable grant, not a selection within a runtime
+plan. A direct caller must trust that value. Verifier contexts prefer their
+provided verifier root and otherwise ignore the `cwd` input.
+
+A trusted shell adapter can use these methods on `ToolContext.launcher` during
+its call:
+
+```python
+async def run(command: str, *, cwd: Path, deadline: float) -> LaunchResult: ...
+async def run_trusted(
+    argv: Sequence[str], *, cwd: Path, deadline: float,
+    ro_binds: Sequence[Path] = (), env: Mapping[str, str] | None = None,
+) -> LaunchResult: ...
+```
+
+`run` runs shell text. `run_trusted` executes fixed host-supplied argv without a
+shell; never derive `argv`, `ro_binds`, or `env` from model-chosen values. Its
+extra binds are read-only in confined mode, and `env` is applied to the payload,
+not the gate. `deadline` is absolute time in seconds on the running asyncio
+loop's clock (for example, `asyncio.get_running_loop().time() + 30`). In confined
+mode it covers waiting for the launch lock, setup and execution. Expiry before
+authorization is a denial; an authorized payload that runs out of time can
+return `timed_out=True`. Teardown still joins its witnesses and may outlast the
+deadline.
+
+On a cache miss, availability is checked before a confined payload can launch:
+with no host grants, a real gate must run a shell successfully and a second gate
+must report the exact `ENOENT` exec error for a missing executable. Official
+runtime handlers use the same check at run start; custom adapters and standalone
+calls check lazily on launch. Only successful checks are cached, keyed by the
+bubblewrap and interpreter identities and the network profile.
+
+All three errors below are exported from `nemoir_runtime` and carry diagnostic
+`NIR-EC040`:
+
+| Error | Phase |
+| --- | --- |
+| `ConfinementError` (`NemoIRRuntimeError`) | Common base; also raised for unsafe journal or teardown state, invalid payload status, or use of a revoked launcher. |
+| `ConfinementUnavailableError` (`ConfinementError`) | Availability checks, including official run-start preflight, cannot establish the required Linux, bubblewrap or gate support. |
+| `ConfinementDeniedError` (`ConfinementError`) | A launch is refused during validation or setup (including an unavailable probe discovered at launch), or the authorized program fails to execute. |
+
+An adapter cannot turn a denied launch into a successful call by catching the
+error. Cancellation still propagates as cancellation if the adapter re-raises
+it; a known refusal remains recorded even if cancellation interrupts its
+teardown.
+
+#### Trace labels and archive markers
+
+| Event | Legal `metadata.confinement` labels |
+| --- | --- |
+| `run_started` (run policy) | `bwrap`, `bwrap-shared-net`, `off` |
+| `tool_call_completed`, `tool_call_failed` for `os.shell` (observed mode) | `bwrap`, `host-handler`, `denied`, `unconfined` |
+| Other events | Field not allowed |
+
+On a shell call, `bwrap` means the launcher authorized a payload; `host-handler`
+means it observed no payload authorization or refusal; `denied` records a
+refusal; `unconfined` records host opt-out. These labels are not attestation or
+proof that a handler used no other subprocesses. Older consumers with a fixed
+metadata allowlist (including the current Web runtime) reject archives with the
+new field until updated.
+
+A confined live run can still write its final archive to an exposed tree, but
+if the sibling `.partial` marker would be in a declared exposed tree, the runtime
+suppresses that marker so no live recorder marker is exposed there. Recorder
+marker controls (`partial_marker_path`, `disable_partial_marker`),
+`SnapshotStore.scratch_root`, mount and journal internals, and the runtime's
+`_taped_replay` flag are internal integration details, not host API.
+`_taped_replay` is used with taped handlers, not as a way to run live handlers.
 
 ## Reasoning channel
 
