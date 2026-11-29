@@ -859,12 +859,16 @@ def _contract_shell_runtime(
     executor: StageExecutor | None = None,
     paths: tuple[str, ...] = ("out/published/candidate",),
     config: ConfinementConfig | None = None,
+    include: tuple[str, ...] = ("source.txt",),
+    exclude: tuple[str, ...] = (),
 ) -> WorkflowRuntime:
     pub_ids = tuple(f"Publish{i}" for i, _ in enumerate(paths))
     contract = ContractSpec(
         ir_sha256="sha256:" + "8" * 64,
         required_features=("obligation_freshness/v1", "version_bound_subjects/v1"),
-        subject_providers=(SubjectProvider(provider_id="c", root_id="r", include=("source.txt",)),),
+        subject_providers=(
+            SubjectProvider(provider_id="c", root_id="r", include=include, exclude=exclude),
+        ),
         stages=(
             ContractStageSpec(stage_id="Edit", preserves=("c",)),
             ContractStageSpec(

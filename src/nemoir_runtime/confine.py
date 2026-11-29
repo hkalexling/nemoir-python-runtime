@@ -16,14 +16,14 @@ import re
 import signal
 import socket
 import stat
-from collections import deque
+from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 from .errors import ConfinementDeniedError, ConfinementError, ConfinementUnavailableError
-from .subjects import Nm1Error, walk_tree_metadata
+from .subjects import Nm1Error, is_selected, validate_path, validate_provider, walk_tree_metadata
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Generator, Mapping, Sequence
@@ -92,7 +92,6 @@ class StageConfinementPlan:
     private_paths: tuple[Path, ...] = ()
     live_roots: tuple[Path, ...] = ()
     other_subject_roots: tuple[Path, ...] = ()
-    # The declared providers are consumed by the read-only subject pass (unit B).
     preserved: tuple[tuple[SubjectProvider, Path], ...] = ()
 
 
@@ -141,10 +140,89 @@ def _host_bind(path: Path, *, directory: bool) -> Path:
     ):
         msg = f"invalid host bind source: {path}"
         raise _refuse(msg)
+    _validate_bind_location(path)
+    return path
+
+
+def _validate_bind_location(path: Path) -> None:
     if any(_contains(path, s) for s in _SPECIAL) or any(_contains(s, path) for s in _SPECIAL[:2]):
         msg = f"host bind overlaps a private system mount: {path}"
         raise _refuse(msg)
-    return path
+
+
+def protected_objects_for(
+    provider: SubjectProvider,
+    root: Path,
+) -> dict[Path, os.stat_result | None]:
+    """Over-approximate nm1 selection by guarding each include's literal prefix.
+
+    Excludes never subtract mounts. The separate link gate, in contrast, uses
+    exact nm1 selection including excludes. A missing prefix is represented by
+    its first absent component (a journaled placeholder).
+    """
+    validate_provider(provider)
+    objects: dict[Path, os.stat_result | None] = {}
+    for pattern in provider.include:
+        literal: list[str] = []
+        for segment in pattern.split("/"):
+            if "*" in segment:
+                break
+            literal.append(segment)
+        target, info = _inspect(root.joinpath(*literal))
+        if info is not None:
+            is_dir = stat.S_ISDIR(info.st_mode)
+            if not stat.S_ISREG(info.st_mode) and not is_dir:
+                msg = f"unsupported preserved object: {target}"
+                raise _refuse(msg)
+            if is_dir and "*" not in pattern:
+                msg = f"literal preserved file is a directory: {target}"
+                raise _refuse(msg)
+        objects[target] = info
+    return objects
+
+
+def _subject_guards(
+    preserved: Sequence[tuple[SubjectProvider, Path]],
+) -> dict[Path, os.stat_result | None]:
+    groups: dict[Path, list[SubjectProvider]] = defaultdict(list)
+    for provider, root in preserved:
+        groups[root].append(provider)
+    guards: dict[Path, os.stat_result | None] = {}
+    for root, providers in groups.items():
+        _, info = _inspect(root)
+        if info is not None and not stat.S_ISDIR(info.st_mode):
+            msg = f"preserved subject root is not a directory: {root}"
+            raise _refuse(msg)
+        try:
+            for provider in providers:
+                guards.update(protected_objects_for(provider, root))
+            if info is not None:
+                _check_subject_links(root, providers)
+        except (Nm1Error, UnicodeError) as exc:
+            msg = f"cannot validate preserved subject at {root}: {exc}"
+            raise _refuse(msg) from exc
+    return guards
+
+
+def _check_subject_links(root: Path, providers: Sequence[SubjectProvider]) -> None:
+    def check_file(relative: str, info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink <= 1:
+            return
+        validate_path(relative)
+        if any(is_selected(p.include, p.exclude, relative) for p in providers):
+            msg = f"multiply linked file in preserved subject: {root / relative}"
+            raise _refuse(msg)
+
+    walk_tree_metadata(root, check_file)
+
+
+def _writable_root(path: Path, protected: Mapping[Path, os.stat_result | None]) -> Path:
+    if path in protected and protected[path] is None:
+        # A missing subject root can be the placeholder itself. It will be
+        # created before bwrap and entirely shadowed by its read-only guard.
+        _validate_bind_location(path)
+        return path
+    return _host_bind(path, directory=True)
 
 
 def _check_destination_links(path: Path, info: os.stat_result) -> None:
@@ -363,9 +441,11 @@ def _build_mount_plan(
         if info is not None:
             _check_destination_links(target, info)
     verifier = plan.verifier_sandbox
+    protected: dict[Path, os.stat_result | None] = {}
     if verifier is None:
+        protected = {**destinations, **_subject_guards(plan.preserved)}
         grants = _shallow_first(
-            {_host_bind(p, directory=True) for p in (*plan.grants, *plan.config.writable_roots)}
+            {_writable_root(p, protected) for p in (*plan.grants, *plan.config.writable_roots)}
         )
     else:
         verifier = _host_bind(verifier, directory=True)
@@ -414,20 +494,19 @@ def _build_mount_plan(
     guards: set[Path] = set()
     placeholders: set[Path] = set()
     pins: set[Path] = set()
-    if verifier is None:
-        for target, info in destinations.items():
-            if not any(_contains(grant, target) for grant in grants):
-                msg = f"publication destination is outside the grants: {target}"
-                raise _refuse(msg)
-            if info is None:
-                placeholders.add(target)
-            guards.add(target)
-            for grant in grants:
-                if _contains(grant, target) and grant != target:
-                    for parent in target.parents:
-                        if parent == grant:
-                            break
-                        pins.add(parent)
+    for target, info in protected.items():
+        if not any(_contains(grant, target) for grant in grants):
+            msg = f"protected path is outside the grants: {target}"
+            raise _refuse(msg)
+        if info is None:
+            placeholders.add(target)
+        guards.add(target)
+        for grant in grants:
+            if _contains(grant, target) and grant != target:
+                for parent in target.parents:
+                    if parent == grant:
+                        break
+                    pins.add(parent)
     # Descendants of a RO guard are already read-only. No pin may remount
     # any of them writable, even temporarily in the final mount graph.
     pins = {pin for pin in pins if not any(_contains(guard, pin) for guard in guards)}
