@@ -104,6 +104,12 @@ def _launcher(ws: Path, **settings: Any) -> ConfinedLauncher:
     return ConfinedLauncher(plan, CallModeRecord(), asyncio.Lock())
 
 
+async def _warm_preflight(grant: Path) -> None:
+    """Keep payload fault injection from affecting the no-grant probe."""
+    config = ConfinementConfig()
+    await confine.require_bwrap_available(confine.BwrapSelection.resolve(config), config, (grant,))
+
+
 async def test_command_argument_quotes_newline_and_leading_dash(tmp_path: Path) -> None:
     result = await _launcher(tmp_path).run(
         "-n\ntouch started\nprintf '%s' 'literal \" / $HOME'",
@@ -202,6 +208,7 @@ async def test_missing_bind_never_returns_shell_exit_status(
     support.mkdir()
     ws = tmp_path / "ws"
     ws.mkdir()
+    await _warm_preflight(ws)
     spawn = asyncio.create_subprocess_exec
 
     async def remove_source_then_spawn(*a: Any, **kw: Any) -> asyncio.subprocess.Process:
@@ -339,6 +346,7 @@ async def test_adapter_env_not_present_in_real_gate(
 async def test_bwrap_exit_before_info_is_denied(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    await _warm_preflight(tmp_path)
     spawn = asyncio.create_subprocess_exec
 
     async def invalid_bwrap_flag(
@@ -358,6 +366,7 @@ async def test_real_info_record_may_arrive_in_fragments(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await _warm_preflight(tmp_path)
     original = confine._read_info
     read = os.read
     calls = 0
@@ -401,6 +410,7 @@ async def test_ordinary_payload_environment_allowlist(
 async def test_cancel_before_authorization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, point: str
 ) -> None:
+    await _warm_preflight(tmp_path)
     parked = asyncio.Event()
     resume = asyncio.Event()
     spawn, info, authorize = asyncio.create_subprocess_exec, confine._read_info, confine._authorize
@@ -449,6 +459,7 @@ async def test_real_release_checkpoint_refuses_before_any_go(
     monkeypatch: pytest.MonkeyPatch,
     boundary: str,
 ) -> None:
+    await _warm_preflight(tmp_path)
     authorize = confine._authorize
     send = socket.socket.send
     reached = asyncio.Event()
@@ -583,6 +594,7 @@ async def test_detached_process_confirmed_dead_before_return(
 async def test_repeated_cancel_waits_for_confirmation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    await _warm_preflight(tmp_path)
     pipes_eof = asyncio.Event()
     allow_finish = asyncio.Event()
     drain = confine._Output.drain
@@ -1650,6 +1662,12 @@ async def test_actual_taped_replay_never_touches_state_or_runs_payload(
     invalid_parent.write_text("keep")
     monkeypatch.setenv("XDG_STATE_HOME", str(invalid_parent))
     monkeypatch.setattr(confine, "_BWRAP_CANDIDATES", (tmp_path / "missing-bwrap",))
+
+    async def unexpected_probe(*_args: object) -> None:
+        pytest.fail("bubblewrap preflight ran during taped replay")
+
+    monkeypatch.setattr(confine, "require_bwrap_available", unexpected_probe)
+    monkeypatch.setattr(runtime_module, "require_bwrap_available", unexpected_probe)
     report = await replay_trace(recorder.config.path, "confinement-test")
     assert report.matched, report.divergences
     assert not started.exists()

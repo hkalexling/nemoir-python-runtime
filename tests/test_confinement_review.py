@@ -32,6 +32,7 @@ from .test_confinement_launch import (
     _launcher,
     _shell_runtime,
     _wait_for_path,
+    _warm_preflight,
     _workspace_layout,
 )
 from .test_confinement_launch import (
@@ -49,6 +50,7 @@ async def test_confirmation_joins_every_owned_witness(
     monkeypatch: pytest.MonkeyPatch,
     barrier: str,
 ) -> None:
+    await _warm_preflight(tmp_path)
     noticed = asyncio.Event()
     release = asyncio.Event()
     init_fd: int | None = None
@@ -128,6 +130,7 @@ async def test_failed_init_watcher_polls_and_joins_before_reporting(
     cancel: bool,
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    await _warm_preflight(tmp_path)
     evidence, release = asyncio.Event(), asyncio.Event()
     init_fd: int | None = None
     real_open, real_readable, real_poll = (
@@ -217,6 +220,7 @@ async def test_output_processing_error_discards_to_eof_and_joins_other_pipe(
     monkeypatch: pytest.MonkeyPatch,
     broken: str,
 ) -> None:
+    await _warm_preflight(tmp_path)
     drain, watch_pipe = confine._Output.drain, confine._watch_pipe
     noticed, release, discarded = asyncio.Event(), asyncio.Event(), asyncio.Event()
     failed_reader: asyncio.StreamReader | None = None
@@ -617,6 +621,7 @@ async def test_unresolved_cleanup_blocks_caught_and_queued_retries(
 ) -> None:
     ws, effect = _workspace_layout(tmp_path, "siblings")
     monkeypatch.chdir(ws)
+    await _warm_preflight(ws)
     parent = effect / "out" if protect == "destination" else ws / "src"
     parent.mkdir(exist_ok=True)
     q = parent / "published"

@@ -27,6 +27,7 @@ from .test_confinement_launch import (
     _launcher,
     _shell_runtime,
     _wait_for_path,
+    _warm_preflight,
 )
 from .test_confinement_launch import (
     require_bwrap as require_bwrap,  # noqa: PLC0414 - import autouse fixture for real launches
@@ -47,6 +48,7 @@ async def test_exec_failure_is_sticky_not_a_payload_status(
     ws = tmp_path / "workspace"
     ws.mkdir()
     monkeypatch.chdir(ws)
+    await _warm_preflight(ws)
     program = ws / "not-a-program"
     if failure == "not-executable":
         program.write_text("plain fixture data")
@@ -113,6 +115,7 @@ async def test_independently_cancelled_init_witness_still_joins_pipes_and_closes
     monkeypatch: pytest.MonkeyPatch,
     when: str,
 ) -> None:
+    await _warm_preflight(tmp_path)
     real_init, real_poll, real_pipe = (
         confine._watch_init,
         confine._poll_init_exit,
@@ -381,6 +384,7 @@ async def test_gate_missing_spawn_primitive_denies_before_ready(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await _warm_preflight(tmp_path)
     marker = "spawn_exec = os.posix_spawn"
     assert marker in confine._GATE
     monkeypatch.setattr(
@@ -413,6 +417,7 @@ async def test_real_setup_timer_while_gate_parked_before_go(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    await _warm_preflight(tmp_path)
     ready = confine._wait_ready
     parked = asyncio.Event()
 

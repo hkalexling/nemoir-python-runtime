@@ -1894,6 +1894,11 @@ class ConfinedLauncher:
                 if environment:
                     payload_env.update(environment)
                 argv = (*_SHELL_EXEC, *trailing) if use_shell else trailing
+                # Custom adapters and standalone callers may not have run preflight.
+                async with asyncio.timeout_at(deadline):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise TimeoutError
+                    await require_bwrap_available(selection, self._plan.config, mount_plan.grants)
                 return await self._run_mounted(
                     bwrap,
                     args,
@@ -1907,7 +1912,11 @@ class ConfinedLauncher:
             denial = ConfinementDeniedError(exc.message)
             self._mode.fail(denial)
             raise denial from exc
-        except (OSError, TypeError, ValueError, RuntimeError, TimeoutError) as exc:
+        except TimeoutError as exc:
+            denial = ConfinementDeniedError("shell launch deadline expired before authorization")
+            self._mode.fail(denial)
+            raise denial from exc
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
             denial = _refuse(str(exc) or "shell launch deadline expired")
             self._mode.fail(denial)
             raise denial from exc
