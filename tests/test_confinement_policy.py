@@ -215,6 +215,32 @@ async def test_off_bypasses_resolution_probe_and_state_and_reports_opt_out(
         assert stderr == message + " (host opt-out)\n"
 
 
+async def test_opt_out_honors_explicit_cwd_when_ambient_cwd_was_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    transient = tmp_path / "transient"
+    transient.mkdir()
+    monkeypatch.setenv("NEMOIR_SHELL_CONFINEMENT", "off")
+
+    class CheckCwd:
+        async def execute(self, ctx: StageContext) -> dict[str, object]:
+            result = await ctx.call_tool("os.shell", {"command": "pwd"})
+            assert isinstance(result, ShellResult)
+            assert result.exit_code == 0
+            assert result.stdout.strip() == str(workspace)
+            return {}
+
+    monkeypatch.chdir(transient)
+    transient.rmdir()
+    try:
+        runtime = _shell_runtime(ToolRegistry([run_shell]), executor=CheckCwd())
+        await runtime.run({"cwd": str(workspace)})
+    finally:
+        os.chdir(workspace)
+
+
 async def test_one_warning_per_run_and_environment_is_latched_at_construction(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

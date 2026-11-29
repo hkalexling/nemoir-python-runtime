@@ -3153,7 +3153,7 @@ class WorkflowRuntime:
         self._host_config = host_config
         self._contract_trace_factory = contract_trace_factory
         self._shell_grants: tuple[Path, ...] = ()
-        if self._live_shell:
+        if self._live_shell and self._confinement.mode == "on":
             if host_config is None:
                 self._shell_grants = (Path.cwd(),)
             elif host_config.effect_workspace_root is None:
