@@ -195,7 +195,8 @@ modules = {name: getattr(module, '__file__', None) for name, module in sys.modul
 import json
 print(json.dumps(dict(
     pid=os.getpid(), cwd=os.getcwd(), dumpable=libc.prctl(3,0,0,0,0),
-    sigint=signal.getsignal(signal.SIGINT), sigchld=signal.getsignal(signal.SIGCHLD),
+    sigint_default=signal.getsignal(signal.SIGINT) == signal.SIG_DFL,
+    sigchld_default=signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL,
     caught=kernel['SigCgt'].strip(), ignored=kernel['SigIgn'].strip(),
     blocked=kernel['SigBlk'].strip(), exe=sys.executable, paths=sys.path,
     imports=modules, env=dict(os.environ),
@@ -245,7 +246,8 @@ async def test_real_gate_signal_and_payload_descriptor_capability_boundary(
     assert gate["pid"] == child["ppid"] == 1
     assert child["pid"] != 1
     assert gate["dumpable"] == 0
-    assert gate["sigint"] == gate["sigchld"] == 0
+    assert gate["sigint_default"], "gate installed a payload-deliverable SIGINT handler"
+    assert gate["sigchld_default"]
     assert int(gate["caught"], 16) == 0
     assert int(gate["ignored"], 16) == 0
     assert int(gate["blocked"], 16) == 0

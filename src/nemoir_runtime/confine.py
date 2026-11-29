@@ -36,8 +36,8 @@ _READY = b"NEMOIR-READY\n"
 _GO = b"NEMOIR-GO\n"
 # The gate is namespace PID 1. It never evaluates argv as text. The sole
 # control socket stays in the non-dumpable gate: only stdin=/dev/null and the
-# two output pipes reach the payload. The kernel-backed posix_spawn reports
-# exec failure separately; waitpid gives the executed child's signed status.
+# two output pipes reach the payload. Linux libc posix_spawn reports exec
+# failure separately; waitpid gives the executed child's signed status.
 _GATE_PYTHON = Path("/usr/bin/python3")
 _GATE = r"""
 import _signal as signal
