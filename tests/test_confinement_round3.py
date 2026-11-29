@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 import pytest
 
 from nemoir_runtime import ConfinementConfig, confine
-from nemoir_runtime.errors import ConfinementDeniedError
+from nemoir_runtime.errors import ConfinementDeniedError, ConfinementUnavailableError
 from nemoir_runtime.tools import ToolContext, ToolRegistry, tool
 
 from .test_confinement_launch import _deadline, _shell_runtime, _wait_for_path
@@ -194,3 +194,30 @@ os.write(1, b'x' * 450000)
                         await stdout.read(8192)  # Buffer available; no concurrent reader.
                     await asyncio.sleep(0.005)
         await asyncio.gather(launch, return_exceptions=True)
+
+
+async def test_preflight_requires_synchronous_exec_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = confine._PREFLIGHT_OK.copy()
+    cache.clear()
+    monkeypatch.setattr(confine, "_PREFLIGHT_OK", cache)
+    read = confine._PayloadStatus.read
+    errors_seen: list[int] = []
+
+    def observe_as_child_exit(status: confine._PayloadStatus, control: socket.socket) -> None:
+        read(status, control)
+        if (value := status.exec_errno) is not None:
+            errors_seen.append(value)
+            # Simulate what the supervisor would observe on libc that starts
+            # a child which exits 127 rather than reporting the exec error.
+            status.frame[:] = b"S" + (127).to_bytes(4, "big", signed=True)
+            status.denial = None
+
+    monkeypatch.setattr(confine._PayloadStatus, "read", observe_as_child_exit)
+    cfg = ConfinementConfig(state_dir=tmp_path / "state")
+    selection = confine.BwrapSelection.resolve(cfg)
+    with pytest.raises(ConfinementUnavailableError, match="synchronous posix_spawn exec errors"):
+        await confine.require_bwrap_available(selection, cfg, ())
+    assert errors_seen == [errno.ENOENT]
+    assert not cache

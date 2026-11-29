@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import errno
 import json
 import os
 import re
@@ -1559,6 +1560,34 @@ async def _probe_bwrap(bwrap: Path, config: ConfinementConfig) -> None:
     if result.exit_code != 0:
         msg = "bubblewrap gate probe did not complete successfully"
         raise ConfinementUnavailableError(msg)
+
+    # This probe has a fresh /tmp with no host grants. If libc instead starts
+    # a child that exits 127, the gate reports S, not E, and is unsuitable.
+    missing = f"{_PRIVATE_TMP}/nemoir-probe-missing"
+    status = _PayloadStatus()
+    msg = (
+        "bubblewrap gate did not report ENOENT for a missing executable; "
+        "synchronous posix_spawn exec errors are required"
+    )
+    try:
+        await _supervise(
+            bwrap,
+            args,
+            _gate_argv((missing,)),
+            asyncio.get_running_loop().time() + _PREFLIGHT_TIMEOUT,
+            CallModeRecord(),
+            _LaunchOwnership(),
+            status=status,
+        )
+    except ConfinementError as exc:
+        if (
+            isinstance(exc, ConfinementDeniedError)
+            and status.eof
+            and status.exec_errno == errno.ENOENT
+        ):
+            return
+        raise ConfinementUnavailableError(msg) from exc
+    raise ConfinementUnavailableError(msg)
 
 
 async def require_bwrap_available(
