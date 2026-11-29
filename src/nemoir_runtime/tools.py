@@ -19,6 +19,8 @@ from nemoir_runtime.errors import (
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from nemoir_runtime.confine import ConfinedLauncher
+
 
 @dataclass(frozen=True, slots=True)
 class AdmittedSubject:
@@ -68,6 +70,9 @@ class ToolContext:
         repr=False,
         compare=False,
     )
+
+    # Host-only capability for the duration of a shell-class dispatch.
+    launcher: ConfinedLauncher | None = field(default=None, repr=False, compare=False)
 
     def admitted_subject(self, class_id: str) -> AdmittedSubject:
         """Return the runtime-only admitted slot for ``class_id``.

@@ -35,6 +35,7 @@ or recording ``audit`` traces never requires it.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import contextlib
@@ -1184,6 +1185,7 @@ class TraceRecorder:
             self._roots.append((alias, resolved))
         self._roots.sort(key=lambda item: len(str(item[1])), reverse=True)
         self._begun = False
+        self._partial_marker_enabled = True
         self._finished = False
         self._begin_time: datetime | None = None
         self._manifest: Any = None
@@ -1545,7 +1547,9 @@ class TraceRecorder:
     def record_tool_error(self, tool_call_id: str, exc: BaseException) -> None:
         """Capture a tool failure's stable error taxonomy (no message)."""
         self._require_begun()
-        code, type_name = stable_error(exc)
+        code, type_name = (
+            ("cancelled", "Cancelled") if isinstance(exc, asyncio.CancelledError) else stable_error(exc)
+        )
         self._tool_errors[tool_call_id] = (code, type_name)
         if not self._vault_enabled:
             return
@@ -3145,12 +3149,22 @@ class TraceRecorder:
     def _write_archive(cls, path: Path, entries: dict[str, bytes]) -> None:
         _write_zip_archive(path, entries)
 
-    def _partial_path(self) -> Path:
+    @property
+    def partial_marker_path(self) -> Path:
         return self._config.path.with_name(self._config.path.name + ".partial")
 
+    def disable_partial_marker(self) -> None:
+        """A confined run may keep its final output, but not a live marker, in a grant."""
+        if self._begun:
+            msg = "partial marker must be disabled before recording starts"
+            raise TraceError(msg)
+        self._partial_marker_enabled = False
+
     def _write_partial_marker(self, status: str) -> None:
+        if not self._partial_marker_enabled:
+            return
         try:
-            marker = self._partial_path()
+            marker = self.partial_marker_path
             if str(marker.parent) not in ("", "."):
                 marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(
@@ -3160,8 +3174,9 @@ class TraceRecorder:
             pass
 
     def _remove_partial_marker(self) -> None:
-        with contextlib.suppress(OSError):
-            self._partial_path().unlink(missing_ok=True)
+        if self._partial_marker_enabled:
+            with contextlib.suppress(OSError):
+                self.partial_marker_path.unlink(missing_ok=True)
 
 
 class NoOpTraceRecorder:

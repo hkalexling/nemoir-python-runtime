@@ -45,6 +45,12 @@ from nemoir_runtime.commit import (
     EffectRecord,
     PublicationMediator,
 )
+from nemoir_runtime.confine import (
+    CallModeRecord,
+    ConfinementConfig,
+    RunConfinement,
+    StageConfinementPlan,
+)
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
     ContractTrace,
@@ -3096,6 +3102,18 @@ def _attach_terminal_result(exc: BaseException, result: WorkflowResult | None) -
     _set_terminal_result(exc, None if result is None else result.commit_result)
 
 
+def _shell_reachable(manifest: WorkflowManifest) -> bool:
+    # Hand-built manifests aren't guaranteed to carry the compiler's union.
+    return (
+        "os.shell" in manifest.capabilities
+        or any(
+            "os.shell" in s.requires or s.execution.capability == "os.shell"
+            for s in manifest.stages
+        )
+        or any(req.capability == "os.shell" for p in manifest.policies for req in p.requires)
+    )
+
+
 class WorkflowRuntime:
     def __init__(
         self,
@@ -3107,7 +3125,13 @@ class WorkflowRuntime:
         contract: ContractSpec | None = None,
         host_config: ContractHostConfig | None = None,
         contract_trace_factory: ContractTraceFactory | None = None,
+        _confinement: ConfinementConfig | None = None,
+        _taped_replay: bool = False,
     ) -> None:
+        # Trusted runtime settings, never RunOptions or workflow inputs. Unit C
+        # exposes the host opt-out and adds the live capability preflight.
+        self._confinement = _confinement if _confinement is not None else ConfinementConfig()
+        self._live_shell = not _taped_replay and _shell_reachable(manifest)
         self._manifest = manifest
         self._tools = tools
         self._stage_executor = stage_executor
@@ -3115,6 +3139,17 @@ class WorkflowRuntime:
         self._contract = contract
         self._host_config = host_config
         self._contract_trace_factory = contract_trace_factory
+        self._shell_grants: tuple[Path, ...] = ()
+        if self._live_shell:
+            if host_config is None:
+                self._shell_grants = (Path.cwd(),)
+            elif host_config.effect_workspace_root is None:
+                self._shell_grants = tuple(host_config.roots.values())
+            else:
+                self._shell_grants = (
+                    *host_config.roots.values(),
+                    host_config.effect_workspace_root,
+                )
         if effect_contract is not None:
             if contract is not None:
                 msg = (
@@ -3319,6 +3354,8 @@ class WorkflowRuntime:
         steps = 0
         run_id = uuid.uuid4().hex
         rec = resolve_recorder(trace_recorder)
+        confinement = RunConfinement() if self._live_shell else None
+        private_paths = self._confinement_private_paths(rec)
         contract_run = self._start_contract_run(run_id, rec)
         try:
             effects = (
@@ -3420,6 +3457,14 @@ class WorkflowRuntime:
                                 verifier_id=stage.id,
                                 declared_outputs=tuple(w.name for w in stage.writes),
                             )
+                    verifier_root = session.sandbox if session is not None else None
+                    plan = (
+                        self._make_confinement_plan(
+                            contract_run, contract_stage, verifier_root, private_paths
+                        )
+                        if confinement is not None
+                        else None
+                    )
                     ctx = self._make_stage_context(
                         stage,
                         inputs,
@@ -3428,7 +3473,9 @@ class WorkflowRuntime:
                         emitter,
                         rec,
                         effects=effects,
-                        verifier_root=session.sandbox if session is not None else None,
+                        verifier_root=verifier_root,
+                        plan=plan,
+                        confinement=confinement,
                         # Admitted slots are runtime-only capabilities for the
                         # commit body. Only a deterministic ``exec:`` handler
                         # may perform a commit-bound publication, so a model- or
@@ -3909,6 +3956,82 @@ class WorkflowRuntime:
             on_lost_decision=recorder.mark_contract_records_incomplete,
         )
 
+    def _confinement_private_paths(
+        self,
+        recorder: TraceRecorder | NoOpTraceRecorder,
+    ) -> tuple[Path, ...]:
+        if not self._live_shell or self._confinement.mode == "off":
+            return ()
+        if not isinstance(recorder, TraceRecorder):
+            return ()
+        marker = recorder.partial_marker_path.absolute()
+        roots = (
+            *self._shell_grants,
+            *self._confinement.writable_roots,
+            *self._confinement.ro_paths,
+            Path("/usr"),
+            Path("/etc"),
+            Path("/bin"),
+            Path("/sbin"),
+            Path("/lib"),
+            Path("/lib64"),
+            Path("/lib32"),
+            Path("/libx32"),
+        )
+        real_marker = marker.resolve()
+        if any(
+            marker.is_relative_to(root) or real_marker.is_relative_to(root.resolve())
+            for root in roots
+        ):
+            # A host can put the final output inside a grant, but never a
+            # live recorder marker. Decide before begin_run can create one.
+            recorder.disable_partial_marker()
+            return ()
+        return (marker,)
+
+    def _make_confinement_plan(
+        self,
+        contract_run: ContractEnforcement | None,
+        stage: ContractStageSpec | None,
+        verifier_root: Path | None,
+        private_paths: tuple[Path, ...],
+    ) -> StageConfinementPlan:
+        if self._confinement.mode == "off":
+            return StageConfinementPlan(self._confinement, self._shell_grants)
+        destinations: tuple[Path, ...] = ()
+        subjects: dict[str, tuple[SubjectProvider, Path]] = {}
+        store = contract_run.store if contract_run is not None else None
+        if self._host_config is not None and self._contract is not None:
+            host = self._host_config
+            effect_root = host.effect_workspace_root
+            if effect_root is not None:
+                destinations = tuple(
+                    effect_root / _publish_destination(s.publish.path)
+                    for s in self._contract.stages
+                    if s.publish is not None
+                )
+            subjects = {
+                p.provider_id: (p, resolve_provider_root(p, host.roots))
+                for p in self._contract.subject_providers
+            }
+        verifier_for = stage.verifier_for if stage is not None else None
+        return StageConfinementPlan(
+            config=self._confinement,
+            grants=self._shell_grants,
+            destinations=destinations,
+            verifier_sandbox=verifier_root,
+            store_root=store.scratch_root if store is not None else None,
+            is_verifier=verifier_for is not None,
+            private_paths=private_paths,
+            live_roots=self._shell_grants,
+            other_subject_roots=tuple(
+                root for cls, (_, root) in subjects.items() if cls != verifier_for
+            ),
+            preserved=tuple(subjects[cls] for cls in stage.preserves if cls in subjects)
+            if stage is not None
+            else (),
+        )
+
     def _make_stage_context(
         self,
         stage: StageSpec,
@@ -3921,6 +4044,8 @@ class WorkflowRuntime:
         effects: EffectMediator | None = None,
         verifier_root: Path | None = None,
         admitted: Mapping[str, AdmittedSubject] | None = None,
+        plan: StageConfinementPlan | None = None,
+        confinement: RunConfinement | None = None,
     ) -> StageContext:
         return StageContext(
             workflow_id=self._manifest.workflow_id,
@@ -3938,6 +4063,8 @@ class WorkflowRuntime:
                 effects=effects,
                 verifier_root=verifier_root,
                 admitted=admitted,
+                plan=plan,
+                confinement=confinement,
             ),
             event_emitter=emitter,
             trace_recorder=recorder,
@@ -3956,6 +4083,8 @@ class WorkflowRuntime:
         effects: EffectMediator | None = None,
         verifier_root: Path | None = None,
         admitted: Mapping[str, AdmittedSubject] | None = None,
+        plan: StageConfinementPlan | None = None,
+        confinement: RunConfinement | None = None,
     ) -> Callable[..., Awaitable[Any]]:
         async def call_tool(
             capability: str,
@@ -3975,6 +4104,8 @@ class WorkflowRuntime:
                 effects=effects,
                 verifier_root=verifier_root,
                 admitted=admitted,
+                plan=plan,
+                confinement=confinement,
             )
 
         return call_tool
@@ -3997,6 +4128,8 @@ class WorkflowRuntime:
         effects: EffectMediator | None = None,
         verifier_root: Path | None = None,
         admitted: Mapping[str, AdmittedSubject] | None = None,
+        plan: StageConfinementPlan | None = None,
+        confinement: RunConfinement | None = None,
     ) -> Any:
         if capability not in stage.requires:
             msg = f"capability '{capability}' is not available in stage '{stage.id}'"
@@ -4014,6 +4147,8 @@ class WorkflowRuntime:
             effects=effects,
             verifier_root=verifier_root,
             admitted=admitted,
+            plan=plan,
+            confinement=confinement,
         )
 
     async def _enforce_policy_call(
@@ -4025,6 +4160,10 @@ class WorkflowRuntime:
         run_opts: RunOptions,
         emitter: WorkflowEventEmitter,
         recorder: TraceRecorder | NoOpTraceRecorder | None = None,
+        *,
+        verifier_root: Path | None,
+        plan: StageConfinementPlan | None,
+        confinement: RunConfinement | None,
     ) -> Any:
         return await self._enforce_and_call_with_policies(
             capability,
@@ -4035,6 +4174,9 @@ class WorkflowRuntime:
             run_opts=run_opts,
             emitter=emitter,
             recorder=recorder,
+            verifier_root=verifier_root,
+            plan=plan,
+            confinement=confinement,
         )
 
     @staticmethod
@@ -4114,6 +4256,8 @@ class WorkflowRuntime:
         effects: EffectMediator | None = None,
         verifier_root: Path | None = None,
         admitted: Mapping[str, AdmittedSubject] | None = None,
+        plan: StageConfinementPlan | None = None,
+        confinement: RunConfinement | None = None,
     ) -> Any:
         rec = resolve_recorder(recorder)
         policies = self._policies_by_trigger.get(capability, [])
@@ -4293,7 +4437,16 @@ class WorkflowRuntime:
                         req.capability, req_args, policy_id=policy.id, capability=capability
                     )
                     result = await self._enforce_policy_call(
-                        req.capability, req_args, inputs, stage, run_opts, emitter, rec
+                        req.capability,
+                        req_args,
+                        inputs,
+                        stage,
+                        run_opts,
+                        emitter,
+                        rec,
+                        verifier_root=verifier_root,
+                        plan=plan,
+                        confinement=confinement,
                     )
                     if req.capability == "user.confirm" and result is False:
                         await emitter.emit(
@@ -4413,6 +4566,11 @@ class WorkflowRuntime:
             )
             raise
 
+        mode = None
+        launcher = None
+        if capability == "os.shell" and plan is not None and confinement is not None:
+            mode = CallModeRecord(opted_out=plan.config.mode == "off")
+            launcher = confinement.launcher(plan, mode)
         ctx = ToolContext(
             workflow_id=self._manifest.workflow_id,
             stage_id=stage.id,
@@ -4421,9 +4579,18 @@ class WorkflowRuntime:
             verifier_root=verifier_root,
             verifier_stage=_is_verifier_stage(self._contract, stage.id),
             admitted=admitted if admitted is not None else {},
+            launcher=launcher,
         )
         try:
-            result = await self._tools.call(capability, tool_args, ctx, tool_name=tool_name)
+            try:
+                result = await self._tools.call(capability, tool_args, ctx, tool_name=tool_name)
+            finally:
+                if launcher is not None:
+                    await launcher.aclose()
+            if mode is not None and mode.denial is not None:
+                # A trusted adapter may catch the exception, but it cannot
+                # turn a refused setup into a shell exit or verifier verdict.
+                raise mode.denial  # noqa: TRY301
         except Exception as exc:
             # The handler failed after the permits were consumed: record the
             # external outcome first, without letting a trace failure replace
@@ -4470,6 +4637,24 @@ class WorkflowRuntime:
                 note_on=exc,
                 recorder=rec,
             )
+            if launcher is not None:
+                # The launcher is already revoked and teardown is confirmed.
+                # Unit C will project mode.mode into the closed trace schema.
+                try:
+                    rec.record_tool_error(tool_call_id, exc)
+                except BaseException as rec_exc:
+                    exc.add_note(f"recorder interrupted-tool write failed: {rec_exc!r}")
+                try:
+                    await emitter.emit(
+                        "tool_call_failed",
+                        stage_id=stage.id,
+                        capability=capability,
+                        tool_name=resolved_name,
+                        error="Interrupted shell call",
+                        metadata={"error_type": "Cancelled"},
+                    )
+                except BaseException as event_exc:
+                    exc.add_note(f"interrupted-tool event failed: {event_exc!r}")
             raise
         # ``effect_dispatch`` recorded the mediation decision (consumed); this
         # records the external handler outcome separately, so the archive

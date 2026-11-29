@@ -19,9 +19,12 @@ import stat
 from collections.abc import Awaitable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar
 
 from .errors import ConfinementDeniedError, ConfinementError, ConfinementUnavailableError
+
+if TYPE_CHECKING:
+    from .subjects import SubjectProvider
 
 _READY = b"NEMOIR-READY\n"
 _GO = b"NEMOIR-GO\n"
@@ -73,8 +76,8 @@ class StageConfinementPlan:
     private_paths: tuple[Path, ...] = ()
     live_roots: tuple[Path, ...] = ()
     other_subject_roots: tuple[Path, ...] = ()
-    # Filled/used by the preserved-subject pass (unit B).
-    preserved: tuple[tuple[object, Path], ...] = ()
+    # The declared providers are consumed by the read-only subject pass (unit B).
+    preserved: tuple[tuple[SubjectProvider, Path], ...] = ()
 
 
 def _refuse(message: str) -> ConfinementDeniedError:
@@ -364,6 +367,8 @@ def _build_mount_plan(
 
     # Unlike protected paths, model cwd may use a symlink, but only its actual
     # target is used and it must still be in view. Recheck on every launch.
+    if plan.is_verifier and verifier is None:
+        cwd = Path.cwd()
     cwd = Path(cwd).resolve(strict=True)
     if not cwd.is_dir() or not any(_contains(grant, cwd) for grant in grants):
         msg = f"working directory is outside writable grants: {cwd}"
@@ -716,6 +721,64 @@ async def _supervise(
     )
 
 
+async def _run_legacy(
+    exec_line: str,
+    trailing: Sequence[str],
+    cwd: Path,
+    deadline: float,
+) -> LaunchResult:
+    """Explicit host opt-out only; preserve the old shell ABI and behavior."""
+    seconds = deadline - asyncio.get_running_loop().time()
+    try:
+        if exec_line == _SHELL_EXEC:
+            proc = await asyncio.create_subprocess_shell(
+                trailing[0],
+                cwd=cwd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                *trailing,
+                cwd=cwd,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+    except OSError as exc:
+        msg = f"failed to spawn process: {exc}"
+        raise RuntimeError(msg) from exc
+    timed_out = False
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(), timeout=seconds)
+    except TimeoutError:
+        timed_out = True
+        proc.kill()
+        try:
+            stdout_bytes, stderr_bytes = await proc.communicate()
+        except Exception:
+            stdout_bytes, stderr_bytes = b"", b""
+    stdout = stdout_bytes.decode("utf-8", errors="replace")
+    stderr = stderr_bytes.decode("utf-8", errors="replace")
+    size = len(stdout) + len(stderr)
+    if size > _OUTPUT_LIMIT:
+        ratio = _OUTPUT_LIMIT / size
+        stdout = stdout[: int(len(stdout) * ratio)]
+        stderr = stderr[: int(len(stderr) * ratio)]
+    return LaunchResult(
+        None if timed_out else proc.returncode, stdout, stderr, timed_out, size > _OUTPUT_LIMIT
+    )
+
+
+@dataclass
+class RunConfinement:
+    """Ownership shared by every stage visit and dispatch in one live run."""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def launcher(self, plan: StageConfinementPlan, record: CallModeRecord) -> ConfinedLauncher:
+        return ConfinedLauncher(plan, record, self.lock)
+
+
 class ConfinedLauncher:
     def __init__(
         self,
@@ -807,6 +870,10 @@ class ConfinedLauncher:
         deadline: float,
         ro_binds: Sequence[Path],
     ) -> LaunchResult:
+        if self._plan.config.mode == "off":
+            # Do not resolve bwrap or inspect confinement paths in this mode.
+            async with self._lock:
+                return await _run_legacy(exec_line, trailing, cwd, deadline)
         try:
             # A launch that expires waiting for another call has not run a payload.
             async with asyncio.timeout_at(deadline):

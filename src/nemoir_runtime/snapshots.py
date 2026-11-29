@@ -322,6 +322,11 @@ class SnapshotStore:
             self._on_lost_decision()
 
     @property
+    def scratch_root(self) -> Path:
+        """Private store root; only an individual verifier session may be mounted."""
+        return self._scratch_root
+
+    @property
     def run_id(self) -> str:
         return self._run_id
 

@@ -16,14 +16,12 @@ Official tools validate inputs and perform the operation.  They do **not**
 enforce workflow policy — path containment, write confirmation, shell
 allowlists, and similar authorization remain owned by NemoIR policies.
 
-Verifier isolation is different: when ``ToolContext.verifier_root`` is set, the
-runtime has already materialized the immutable subject snapshot and the tool
-must operate inside that sandbox instead of the live workspace.  Path tools
-resolve relative paths against the sandbox and refuse any path that escapes
-it, and ``run_shell`` spawns with the sandbox as its working directory.  The
-sandbox is a working-directory boundary, not an OS sandbox: a shell command
-can still name absolute paths outside it if the host allows that, which is why
-the generated contract keeps verification deterministic and host-owned.
+When ``ToolContext.verifier_root`` is set, path tools resolve relative paths
+inside the materialized snapshot and refuse escapes. ``run_shell`` and
+``run_check`` use the runtime's Linux shell launcher, which exposes the
+verifier's own materialization instead of the live workspace. This is a
+filesystem-write and process-lifetime boundary for mediated commands, not a
+general sandbox for trusted verifier code or custom handlers.
 """
 
 from __future__ import annotations
@@ -33,6 +31,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from nemoir_runtime.confine import ConfinedLauncher
 from nemoir_runtime.tools import ToolContext, tool
 
 if TYPE_CHECKING:
@@ -129,12 +128,9 @@ def _resolve_in_verifier_root(path: Path, verifier_root: Path) -> Path:
     tool holds the isolation boundary; the verifier did not complete, so no
     evidence is recorded and the run fails before commit admission (spec §8.2;
     frozen verifier ABI rule 2). ``NIR-EC013`` is reserved for the runtime
-    failing to create or materialize the sandbox, which denies verification
-    before any verifier code runs — and because isolation is a
-    working-directory boundary rather than an OS sandbox (a shell verifier can
-    still name absolute host paths under the trusted-verifier assumption),
-    attributing a shipped-tool refusal as a contract-level isolation failure
-    would claim detection the runtime does not have.
+    failing to create or materialize the sandbox before verification. This
+    path-tool refusal is distinct from a shell launcher layout denial
+    (``NIR-EC040``).
     """
     root = verifier_root.resolve()
     candidate = path if path.is_absolute() else root / path
@@ -282,54 +278,25 @@ async def run_shell(
     effective_timeout = min(timeout, max_timeout) if timeout > 0 else max_timeout
 
     if ctx.verifier_root is not None:
-        cwd_str = str(ctx.verifier_root.resolve())
+        cwd = ctx.verifier_root.resolve()
     else:
-        cwd = _input_cwd(ctx)
-        cwd_str = str(cwd) if cwd is not None else str(Path.cwd())
+        requested = _input_cwd(ctx)
+        cwd = Path(str(requested)) if requested is not None else Path.cwd()
 
-    try:
-        proc = await asyncio.create_subprocess_shell(
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd_str,
-        )
-    except OSError as e:
-        msg = f"failed to spawn process: {e}"
-        raise RuntimeError(msg) from e
-
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(), timeout=effective_timeout
-        )
-        timed_out = False
-        exit_code = proc.returncode
-    except TimeoutError:
-        proc.kill()
-        try:
-            stdout_bytes, stderr_bytes = await proc.communicate()
-        except Exception:
-            stdout_bytes, stderr_bytes = (b"", b"")
-        timed_out = True
-        exit_code = None
-
-    max_output = 200_000
-    stdout = stdout_bytes.decode("utf-8", errors="replace") if stdout_bytes else ""
-    stderr = stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else ""
-    truncated = len(stdout) + len(stderr) > max_output
-    if truncated and (len(stdout) + len(stderr)) > 0:
-        ratio = max_output / (len(stdout) + len(stderr))
-        stdout = stdout[: int(len(stdout) * ratio)]
-        stderr = stderr[: int(len(stderr) * ratio)]
-
+    launcher = ctx.launcher or ConfinedLauncher.standalone(cwd.absolute())
+    result = await launcher.run(
+        command,
+        cwd=cwd,
+        deadline=asyncio.get_running_loop().time() + effective_timeout,
+    )
     return ShellResult(
         command=command,
-        cwd=cwd_str,
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr=stderr,
-        timed_out=timed_out,
-        truncated=truncated,
+        cwd=str(cwd),
+        exit_code=result.exit_code,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        timed_out=result.timed_out,
+        truncated=result.truncated,
     )
 
 

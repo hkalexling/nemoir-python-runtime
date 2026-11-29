@@ -20,7 +20,33 @@ from nemoir_runtime.confine import (
     ConfinementConfig,
     StageConfinementPlan,
 )
-from nemoir_runtime.errors import ConfinementDeniedError, ConfinementUnavailableError
+from nemoir_runtime.errors import (
+    ConfinementDeniedError,
+    ConfinementError,
+    ConfinementUnavailableError,
+)
+from nemoir_runtime.events import WorkflowEvent
+from nemoir_runtime.official_tools import read_file, run_shell
+from nemoir_runtime.runtime import (
+    ContractHostConfig,
+    ContractSpec,
+    ContractStageSpec,
+    ExprSpec,
+    InputSpec,
+    PolicySpec,
+    RefSpec,
+    RequiredCapabilitySpec,
+    StageContext,
+    StageExecutionSpec,
+    StageSpec,
+    TriggerSpec,
+    WorkflowManifest,
+    WorkflowRuntime,
+    WriteSpec,
+)
+from nemoir_runtime.subjects import SubjectProvider
+from nemoir_runtime.tools import ToolContext, ToolRegistry, tool
+from nemoir_runtime.trace import HostProvenance, TraceRecorder, verify_archive
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -442,3 +468,255 @@ def test_base_renders_unmerged_lib64_directory(tmp_path: Path) -> None:
     assert base[Path("/lib64")] == ["--ro-bind", "/lib64", "/lib64"]
     assert base[Path("/bin")] == ["--symlink", "usr/bin", "/bin"]
     assert Path("/lib32") not in base
+
+
+class _CallShell:
+    async def execute(self, ctx: StageContext) -> dict[str, object]:
+        await ctx.call_tool("os.shell", {"command": ctx.inputs["command"]})
+        return {}
+
+
+def _shell_runtime(
+    tools: ToolRegistry,
+    config: ConfinementConfig | None = None,
+) -> WorkflowRuntime:
+    # Hand-built manifest: capability reachability comes from the stage.
+    manifest = WorkflowManifest(
+        workflow_id="ShellTest",
+        entry_stage_id="Edit",
+        exit_stage_ids=frozenset({"Edit"}),
+        capabilities=frozenset(),
+        policies=(),
+        inputs=(InputSpec(name="command", type="string"),),
+        stages=(
+            StageSpec(
+                id="Edit",
+                prompt="",
+                reads=(),
+                writes=(),
+                transitions=(),
+                requires=frozenset({"os.shell"}),
+            ),
+        ),
+    )
+    return WorkflowRuntime(
+        manifest=manifest,
+        tools=tools,
+        stage_executor=_CallShell(),
+        _confinement=config,
+    )
+
+
+@pytest.mark.parametrize("mode", ["host-handler", "bwrap", "denied"])
+async def test_dispatch_observed_mode_and_sticky_denial(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    host_ws = tmp_path / "workspace"
+    host_ws.mkdir()
+    monkeypatch.chdir(host_ws)
+    saved: list[ConfinedLauncher] = []
+    dispatch_events: list[WorkflowEvent] = []
+
+    @tool(capability="os.shell", description="Test adapter")
+    async def shell_adapter(*, command: str, ctx: ToolContext) -> str:
+        assert ctx.launcher is not None
+        saved.append(ctx.launcher)
+        if mode == "host-handler":
+            (host_ws / "host-started").touch()
+            return "from host code"
+        result = await ctx.launcher.run(command, cwd=host_ws, deadline=_deadline())
+        assert result.exit_code == 0
+        if mode == "denied":
+            with pytest.raises(ConfinementDeniedError):
+                await ctx.launcher.run("touch later", cwd=tmp_path, deadline=_deadline())
+            return "attempted to swallow denial"
+        return "from bwrap"
+
+    async def sink(event: WorkflowEvent) -> None:
+        dispatch_events.append(event)
+
+    runtime = _shell_runtime(ToolRegistry([shell_adapter]))
+    if mode == "denied":
+        with pytest.raises(ConfinementDeniedError, match="outside writable grants"):
+            await runtime.run({"command": "touch started"}, event_sink=sink)
+        assert any(e.kind == "tool_call_failed" for e in dispatch_events)
+        assert not any(e.kind == "tool_call_completed" for e in dispatch_events)
+    else:
+        await runtime.run({"command": "touch started"}, event_sink=sink)
+        assert any(e.kind == "tool_call_completed" for e in dispatch_events)
+    assert (host_ws / ("host-started" if mode == "host-handler" else "started")).is_file()
+    assert not (tmp_path / "later").exists()
+    (launcher,) = saved
+    assert launcher.observed_mode == mode
+    with pytest.raises(ConfinementError, match="no longer active"):
+        await launcher.run("touch revoked", cwd=host_ws, deadline=_deadline())
+    assert not (host_ws / "revoked").exists()
+
+
+async def test_dispatch_revokes_and_reaps_a_still_active_launch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    launches: list[asyncio.Task[confine.LaunchResult]] = []
+
+    @tool(capability="os.shell", description="Leave a mediated launch running")
+    async def shell_adapter(*, command: str, ctx: ToolContext) -> str:
+        assert ctx.launcher is not None
+        launches.append(
+            asyncio.create_task(ctx.launcher.run(command, cwd=tmp_path, deadline=_deadline()))
+        )
+        await _wait_for_path(tmp_path / "started")
+        return "returned without awaiting launcher"
+
+    await _shell_runtime(ToolRegistry([shell_adapter])).run(
+        {"command": "touch started; exec sleep 30"}
+    )
+    (task,) = launches
+    assert task.cancelled()
+    assert (tmp_path / "started").exists()
+
+
+async def test_official_tool_unavailable_is_denied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runtime = _shell_runtime(
+        ToolRegistry([run_shell]), ConfinementConfig(bwrap_path=tmp_path / "missing")
+    )
+    with pytest.raises(ConfinementDeniedError, match="no trusted bubblewrap"):
+        await runtime.run({"command": "touch started"})
+    assert not (tmp_path / "started").exists()
+
+
+async def test_cancelled_shell_dispatch_records_failure_after_teardown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    events: list[WorkflowEvent] = []
+    seen: list[ConfinedLauncher] = []
+
+    @tool(capability="os.shell", description="Cancellable shell")
+    async def observing_shell(*, command: str, ctx: ToolContext) -> str:
+        assert ctx.launcher is not None
+        seen.append(ctx.launcher)
+        return (await ctx.launcher.run(command, cwd=ws, deadline=_deadline())).stdout
+
+    async def sink(event: WorkflowEvent) -> None:
+        if event.kind == "tool_call_failed":
+            assert seen[0].observed_mode == "bwrap"
+            with pytest.raises(ConfinementError, match="no longer active"):
+                await seen[0].run("touch revoked", cwd=ws, deadline=_deadline())
+        events.append(event)
+
+    recorder = TraceRecorder.create(tmp_path / "cancel.nemotrace", provenance=HostProvenance())
+    runtime = _shell_runtime(ToolRegistry([observing_shell]))
+    task = asyncio.create_task(
+        runtime.run(
+            {"command": "touch started; exec sleep 30"}, trace_recorder=recorder, event_sink=sink
+        )
+    )
+    try:
+        await _wait_for_path(ws / "started")
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    (failed,) = [e for e in events if e.kind == "tool_call_failed"]
+    assert failed.metadata["error_type"] == "Cancelled"
+    assert not (ws / "revoked").exists()
+    verify_archive(recorder.config.path)
+
+
+async def test_policy_shell_in_verifier_only_sees_own_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "candidate.txt").write_text("captured")
+    monkeypatch.chdir(live)
+    seen: list[Path] = []
+
+    @tool(capability="os.shell", description="Shell reached only through policy")
+    async def policy_shell(*, command: str, ctx: ToolContext) -> str:
+        assert ctx.launcher is not None
+        assert ctx.verifier_root is not None
+        assert ctx.verifier_stage
+        root = ctx.verifier_root
+        seen.append(root)
+        # A trusted observer puts siblings/payload markers in the host store.
+        (root.parent / "sibling").mkdir()
+        (root.parent / "payload.txt").write_text("host store")
+        first = await run_shell.handler(command=command, ctx=ctx)
+        assert first.exit_code == 0, first.stderr
+        assert first.cwd == str(root)
+        assert first.stdout.splitlines() == [str(root), root.name]
+        assert (root / "started").exists()
+        second = await ctx.launcher.run(
+            f"test ! -e {shlex.quote(str(live))} && cat cache",
+            cwd=live,
+            deadline=_deadline(),
+        )
+        assert second.exit_code == 0, second.stderr
+        assert second.stdout == "cache"
+        assert (root.parent / "payload.txt").read_text() == "host store"
+        assert ctx.launcher.observed_mode == "bwrap"
+        return second.stdout
+
+    manifest = WorkflowManifest(
+        workflow_id="PolicyVerifier",
+        entry_stage_id="Verify",
+        exit_stage_ids=frozenset({"Verify"}),
+        inputs=(InputSpec("command", "string"),),
+        capabilities=frozenset({"fs.read"}),
+        policies=(
+            PolicySpec(
+                id="read-needs-check",
+                kind="before",
+                trigger=TriggerSpec("fs.read", {}),
+                requires=(
+                    RequiredCapabilitySpec("os.shell", {"command": RefSpec("input", "command")}),
+                ),
+            ),
+        ),
+        stages=(
+            StageSpec(
+                id="Verify",
+                prompt="",
+                reads=(),
+                transitions=(),
+                requires=frozenset({"fs.read"}),
+                writes=(WriteSpec("content", "string", optional=False),),
+                execution=StageExecutionSpec(
+                    kind="tool",
+                    capability="fs.read",
+                    args={"path": ExprSpec(kind="literal", type="path", value="candidate.txt")},
+                ),
+            ),
+        ),
+    )
+    contract = ContractSpec(
+        ir_sha256="sha256:" + "7" * 64,
+        required_features=("obligation_freshness/v1", "version_bound_subjects/v1"),
+        subject_providers=(SubjectProvider(provider_id="c", root_id="r", include=("**",)),),
+        stages=(ContractStageSpec(stage_id="Verify", verifier_for="c"),),
+    )
+    runtime = WorkflowRuntime(
+        manifest=manifest,
+        tools=ToolRegistry([policy_shell, read_file]),
+        stage_executor=_CallShell(),
+        contract=contract,
+        host_config=ContractHostConfig(roots={"r": live}),
+    )
+    await runtime.run(
+        {"command": "touch started; printf cache >cache; pwd; ls -1A ..", "cwd": str(live)}
+    )
+    assert len(seen) == 1
+    assert not (live / "started").exists()
+    assert not (live / "cache").exists()
