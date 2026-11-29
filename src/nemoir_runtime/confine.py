@@ -212,10 +212,13 @@ def declared_exposed_roots(config: ConfinementConfig, grants: Sequence[Path]) ->
     )
 
 
-def _check_trusted_gate(base: tuple[_Mount, ...], binds: tuple[Path, ...]) -> None:
-    """Follow the gate interpreter's exact sandbox path using only base mounts."""
-    symlinks = {m.target: m.source for m in base if m.option == "--symlink"}
-    todo = deque(Path("/bin/sh").parts[1:])
+def _resolve_base_path(
+    start: Path,
+    symlinks: Mapping[Path, str | Path | None],
+    binds: tuple[Path, ...],
+) -> Path:
+    """Follow a sandbox base path without crossing into any optional grant."""
+    todo = deque(start.parts[1:])
     current = Path("/")
     followed = 0
     while todo:
@@ -228,16 +231,28 @@ def _check_trusted_gate(base: tuple[_Mount, ...], binds: tuple[Path, ...]) -> No
                 continue
             link = path.readlink()
         else:
-            msg = f"gate interpreter is not provided by the trusted base: {path}"
+            msg = f"{start} resolves outside the trusted base at {path}"
             raise _refuse(msg)
         followed += 1
         if followed > _SYMLINK_LIMIT or ".." in link.parts:
-            msg = f"unverifiable gate interpreter symlink: {path}"
+            msg = f"unverifiable base symlink: {path}"
             raise _refuse(msg)
         todo.extendleft(reversed((current / link).parts[1:]))
         current = Path("/")
-    if not current.is_file() or not os.access(current, os.X_OK):
-        msg = f"gate interpreter is not executable: {current}"
+    return current
+
+
+def _check_trusted_gate(base: tuple[_Mount, ...], binds: tuple[Path, ...]) -> None:
+    symlinks = {mount.target: mount.source for mount in base if mount.option == "--symlink"}
+    for alias in symlinks:
+        # In particular, a runtime-configured workspace cannot supply the
+        # loader by backing a synthetic /lib* symlink.
+        if not _resolve_base_path(alias, symlinks, binds).is_dir():
+            msg = f"base alias does not name a trusted directory: {alias}"
+            raise _refuse(msg)
+    interpreter = _resolve_base_path(Path("/bin/sh"), symlinks, binds)
+    if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
+        msg = f"gate interpreter is not executable: {interpreter}"
         raise _refuse(msg)
 
 
@@ -977,15 +992,23 @@ async def _supervise(
         raise
     except TimeoutError as exc:
         if not released:
-            msg = "bubblewrap setup deadline expired before authorization"
-            raise ConfinementDeniedError(msg) from exc
+            denial = ConfinementDeniedError(
+                "bubblewrap setup deadline expired before authorization"
+            )
+            mode.fail(denial)
+            raise denial from exc
         timed_out = True
     except (OSError, ValueError) as exc:
         if released:
             msg = f"supervising the authorized shell failed: {exc}"
             raise ConfinementError(msg) from exc
-        msg = f"could not set up bubblewrap: {exc}"
-        raise ConfinementDeniedError(msg) from exc
+        denial = ConfinementDeniedError(f"could not set up bubblewrap: {exc}")
+        mode.fail(denial)
+        raise denial from exc
+    except ConfinementDeniedError as exc:
+        # Preserve a setup denial even if its cleanup is later cancelled.
+        mode.fail(exc)
+        raise
     finally:
         control.close()  # EOF is never authorization, even during spawn.
         try:
@@ -996,10 +1019,10 @@ async def _supervise(
                 mode.fail(ConfinementError("shell teardown could not be confirmed"))
             raise
         except Exception as exc:
-            if interrupted is None:
-                raise
             failure = ConfinementError(f"could not confirm shell teardown: {exc}")
             mode.fail(failure)
+            if interrupted is None:
+                raise failure from exc
             interrupted.add_note(str(failure))
         finally:
             close_spawn_fds()
@@ -1198,6 +1221,11 @@ class ConfinedLauncher:
             # Do not resolve bwrap or inspect confinement paths in this mode.
             async with self._lock:
                 return await _run_legacy(exec_line, trailing, cwd, deadline)
+        if deadline <= asyncio.get_running_loop().time():
+            msg = "shell launch deadline expired before mount validation"
+            denial = ConfinementDeniedError(msg)
+            self._mode.fail(denial)
+            raise denial
         try:
             # A launch that expires waiting for another call has not run a payload.
             async with asyncio.timeout_at(deadline):
@@ -1245,14 +1273,17 @@ class ConfinedLauncher:
         try:
             if journal is not None:
                 for path in placeholders:
-                    journal.create(path)
+                    try:
+                        journal.create(path)
+                    except ConfinementError as exc:
+                        msg = f"could not prepare publication placeholder {path}: {exc}"
+                        denial = ConfinementDeniedError(msg)
+                        self._mode.fail(denial)
+                        raise denial from exc
                     created.append(path)
             return await _supervise(bwrap, args, gate_argv, deadline, self._mode, ownership)
         except asyncio.CancelledError as exc:
             interrupted = exc
-            raise
-        except ConfinementDeniedError as exc:
-            self._mode.fail(exc)
             raise
         finally:
             if not ownership.needs_confirmation and journal is not None:

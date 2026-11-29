@@ -13,6 +13,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -122,8 +123,8 @@ async def test_authorized_nonzero_is_payload_status(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "writes",
-    [[], [b"NEMOIR-G"], [b"wrong\n"], [b"NEMOIR-", b"GO", b"\n"]],
-    ids=["eof", "partial-eof", "wrong", "delayed-split-go"],
+    [[], [b"NEMOIR-G"], [b"wrong\n"], [b"NEMOIR-GO\n"], [b"NEMOIR-", b"GO", b"\n"]],
+    ids=["eof", "partial-eof", "wrong", "delayed-go", "delayed-split-go"],
 )
 async def test_real_gate_token_protocol(tmp_path: Path, writes: list[bytes]) -> None:
     # Drive the channel directly to exercise the actual gate before/after EOF.
@@ -150,6 +151,7 @@ async def test_real_gate_token_protocol(tmp_path: Path, writes: list[bytes]) -> 
         try:
             async with asyncio.timeout(5):
                 await confine._wait_ready(parent)
+                await asyncio.sleep(0.025)
                 assert not (tmp_path / "started").exists()
                 for data in writes:
                     await asyncio.get_running_loop().sock_sendall(parent, data)
@@ -245,6 +247,38 @@ async def test_descriptor_boundary_and_trusted_argv(tmp_path: Path, form: str) -
     assert records[2] == (value if form == "env" else "None") + "\n"
 
 
+async def test_trusted_support_file_is_read_only(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    support = tmp_path / "support"
+    support.write_text("original")
+    path = shlex.quote(str(support))
+    result = await _launcher(ws).run_trusted(
+        ("/bin/sh", "-ec", f"touch started; ! (printf 'changed' >{path}); cat {path}"),
+        cwd=ws,
+        deadline=_deadline(),
+        ro_binds=(support,),
+    )
+    assert result.exit_code == 0
+    assert result.stdout == "original"
+    assert (ws / "started").exists()
+    assert support.read_text() == "original"
+
+
+@pytest.mark.parametrize("name", ["LD_PRELOAD", "PYTHONPATH", "BASH_ENV", "ENV"])
+async def test_gate_environment_disallows_loader_and_shell_startup_names(
+    tmp_path: Path,
+    name: str,
+) -> None:
+    with pytest.raises(ConfinementDeniedError, match="unsafe environment allowlist"):
+        await _launcher(tmp_path, env_allowlist=(name,)).run(
+            "touch started",
+            cwd=tmp_path,
+            deadline=_deadline(),
+        )
+    assert not (tmp_path / "started").exists()
+
+
 async def test_output_drained_to_eof_with_combined_character_bound(tmp_path: Path) -> None:
     script = "import sys; print('λ'*210000); print('雪'*210000, file=sys.stderr)"
     result = await _launcher(tmp_path).run(
@@ -293,6 +327,49 @@ async def test_bwrap_exit_before_info_is_denied(
     with pytest.raises(ConfinementDeniedError, match="info record"):
         await _launcher(tmp_path).run("touch started", cwd=tmp_path, deadline=_deadline())
     assert not (tmp_path / "started").exists()
+
+
+async def test_real_info_record_may_arrive_in_fragments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = confine._read_info
+    read = os.read
+    calls = 0
+
+    async def fragmented(fd: int) -> int:
+        def limited(source: int, length: int) -> bytes:
+            nonlocal calls
+            if source == fd:
+                calls += 1
+                return read(source, min(length, 3))
+            return read(source, length)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(confine.os, "read", limited)
+            return await original(fd)
+
+    monkeypatch.setattr(confine, "_read_info", fragmented)
+    result = await _launcher(tmp_path).run("touch started", cwd=tmp_path, deadline=_deadline())
+    assert result.exit_code == 0
+    assert calls > 5
+    assert (tmp_path / "started").exists()
+
+
+async def test_ordinary_payload_environment_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("NEMOIR_TEST_ALLOWED", "allowed")
+    monkeypatch.setenv("NEMOIR_TEST_EXCLUDED", "excluded")
+    result = await _launcher(tmp_path, env_allowlist=("NEMOIR_TEST_ALLOWED",)).run(
+        'touch started; printf "%s\\n" "$NEMOIR_TEST_ALLOWED" '
+        '"${NEMOIR_TEST_EXCLUDED-unset}" "$HOME" "$TMPDIR"',
+        cwd=tmp_path,
+        deadline=_deadline(),
+    )
+    assert result.exit_code == 0
+    assert result.stdout.splitlines() == ["allowed", "unset", "/tmp", "/tmp"]
+    assert (tmp_path / "started").exists()
 
 
 @pytest.mark.parametrize("point", ["spawn", "setup", "ready"])
@@ -656,6 +733,13 @@ async def test_cancelled_shell_dispatch_records_failure_after_teardown(
     assert failed.metadata["error_type"] == "Cancelled"
     assert not (ws / "revoked").exists()
     verify_archive(recorder.config.path)
+    with zipfile.ZipFile(recorder.config.path) as archive:
+        records: list[dict[str, Any]] = [
+            json.loads(line) for line in archive.read("public/events.ndjson").splitlines()
+        ]
+    (failure,) = [record for record in records if record["kind"] == "tool_call_failed"]
+    assert failure["metadata"]["error_type"] == "Cancelled"
+    assert "confinement" not in failure["metadata"]  # Unit C projects the observed mode.
 
 
 async def test_policy_shell_in_verifier_only_sees_own_session(
@@ -914,6 +998,7 @@ async def test_official_shell_cannot_write_store_or_destination(
             f"if mv {ppath} {ppath}.moved; then exit 25; fi",
             f"if rmdir {qpath}; then exit 26; fi",
             f"if (printf changed >{qpath}/new); then exit 27; fi" if not existing else ":",
+            f"if umount {(dpath if existing else qpath)}; then exit 29; fi",
             f"printf plain >{ppath}/unrelated",
         ]
         if nesting == "effect-under-subject":
