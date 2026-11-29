@@ -1,0 +1,840 @@
+"""Linux shell mediation: validate the mount graph, then own launch through reap.
+
+This is a direct filesystem-write and process-lifetime boundary, not a general
+host sandbox. In particular, host handlers are trusted and can choose not to
+use the launcher. The graph assumes a single owner of the workspace, with no
+concurrent host-side changes to paths or mounts.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import codecs
+import json
+import os
+import re
+import signal
+import socket
+import stat
+from collections.abc import Awaitable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal, TypeVar
+
+from .errors import ConfinementDeniedError, ConfinementError, ConfinementUnavailableError
+
+_READY = b"NEMOIR-READY\n"
+_GO = b"NEMOIR-GO\n"
+_GATE = """printf "NEMOIR-READY\\n" >&0 || exit 125
+IFS= read -r tok || exit 125
+[ "$tok" = "NEMOIR-GO" ] || exit 125
+"""
+_SHELL_EXEC = 'exec /bin/sh -c -- "$1" </dev/null'
+_TRUSTED_EXEC = 'exec "$@" </dev/null'
+_OUTPUT_LIMIT = 200_000
+_TOP_LEVEL_LIBS = ("bin", "sbin", "lib", "lib64", "lib32", "libx32")
+_SPECIAL = (Path("/proc"), Path("/dev"), Path("/tmp"))
+_BASE_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+
+
+def _default_state_dir() -> Path:
+    state = os.environ.get("XDG_STATE_HOME")
+    return (Path(state) if state else Path.home() / ".local/state") / "nemoir"
+
+
+@dataclass(frozen=True)
+class ConfinementConfig:
+    mode: Literal["on", "off"] = "on"
+    bwrap_path: Path | None = None
+    state_dir: Path = field(default_factory=_default_state_dir)
+    writable_roots: tuple[Path, ...] = ()
+    ro_paths: tuple[Path, ...] = ()
+    env_allowlist: tuple[str, ...] = ()
+    share_net: bool = False
+
+    def __post_init__(self) -> None:
+        if self.mode not in {"on", "off"}:
+            msg = "confinement mode must be 'on' or 'off'"
+            raise ValueError(msg)
+        for name in ("writable_roots", "ro_paths", "env_allowlist"):
+            object.__setattr__(self, name, tuple(getattr(self, name)))
+
+
+@dataclass(frozen=True)
+class StageConfinementPlan:
+    """Declared inputs only. Filesystem validation is redone at every launch."""
+
+    config: ConfinementConfig
+    grants: tuple[Path, ...]
+    destinations: tuple[Path, ...] = ()
+    verifier_sandbox: Path | None = None
+    store_root: Path | None = None
+    is_verifier: bool = False
+    private_paths: tuple[Path, ...] = ()
+    live_roots: tuple[Path, ...] = ()
+    other_subject_roots: tuple[Path, ...] = ()
+    # Filled/used by the preserved-subject pass (unit B).
+    preserved: tuple[tuple[object, Path], ...] = ()
+
+
+def _refuse(message: str) -> ConfinementDeniedError:
+    return ConfinementDeniedError(f"confinement layout refused: {message}")
+
+
+def _contains(parent: Path, path: Path) -> bool:
+    return path.is_relative_to(parent)
+
+
+def _overlaps(a: Path, b: Path) -> bool:
+    return _contains(a, b) or _contains(b, a)
+
+
+def _inspect(path: Path) -> tuple[Path, os.stat_result | None]:
+    """Return the first missing component, or the canonical no-symlink path.
+
+    In particular, do NOT normalize away a symlink or '..' before checking.
+    MountPlan uses identical source and target paths for all host binds.
+    """
+    if path.anchor != "/" or ".." in path.parts:
+        msg = f"expected an absolute, unambiguous path: {path}"
+        raise _refuse(msg)
+    current = Path("/")
+    info = current.lstat()
+    for index, part in enumerate(path.parts[1:], start=1):
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            return current, None
+        if stat.S_ISLNK(info.st_mode):
+            msg = f"symlink component: {current}"
+            raise _refuse(msg)
+        if index < len(path.parts) - 1 and not stat.S_ISDIR(info.st_mode):
+            msg = f"non-directory ancestor: {current}"
+            raise _refuse(msg)
+    return Path(os.path.realpath(path, strict=True)), info
+
+
+def _host_bind(path: Path, *, directory: bool) -> Path:
+    path, info = _inspect(Path(path))
+    if info is None or not (
+        stat.S_ISDIR(info.st_mode) or (not directory and stat.S_ISREG(info.st_mode))
+    ):
+        msg = f"invalid host bind source: {path}"
+        raise _refuse(msg)
+    if any(_contains(path, s) for s in _SPECIAL) or any(_contains(s, path) for s in _SPECIAL[:2]):
+        msg = f"host bind overlaps a private system mount: {path}"
+        raise _refuse(msg)
+    return path
+
+
+def _check_destination_links(path: Path, info: os.stat_result) -> None:
+    """No file contents are read. Child traversal is relative to a no-follow fd."""
+
+    def check_file(entry: Path, metadata: os.stat_result) -> None:
+        if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink > 1:
+            msg = f"multiply linked file in publication destination: {entry}"
+            raise _refuse(msg)
+
+    check_file(path, info)
+    if not stat.S_ISDIR(info.st_mode):
+        return
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def walk(fd: int, parent: Path) -> None:
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                metadata = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+                target = parent / entry.name
+                check_file(target, metadata)
+                if stat.S_ISDIR(metadata.st_mode):
+                    child = os.open(entry.name, flags, dir_fd=fd)
+                    try:
+                        walk(child, target)
+                    finally:
+                        os.close(child)
+
+    root = os.open(path, flags)
+    try:
+        walk(root, path)
+    finally:
+        os.close(root)
+
+
+@dataclass(frozen=True)
+class _Mount:
+    option: str
+    target: Path
+    source: str | Path | None = None
+
+    def render(self) -> list[str]:
+        source = [] if self.source is None else [str(self.source)]
+        return [self.option, *source, str(self.target)]
+
+
+def _base_mounts(host_root: Path = Path("/")) -> tuple[_Mount, ...]:
+    mounts = [_Mount("--ro-bind", Path(p), Path(p)) for p in ("/usr", "/etc")]
+    for name in _TOP_LEVEL_LIBS:
+        host_path = host_root / name
+        target = Path("/") / name
+        try:
+            info = host_path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            mounts.append(_Mount("--symlink", target, os.readlink(host_path)))
+        elif stat.S_ISDIR(info.st_mode):
+            mounts.append(_Mount("--ro-bind", target, target))
+        else:
+            msg = f"unexpected base entry: {host_path}"
+            raise _refuse(msg)
+    mounts.extend(_Mount(op, path) for op, path in zip(("--proc", "--dev", "--tmpfs"), _SPECIAL))
+    return tuple(mounts)
+
+
+def _check_trusted_gate(base: tuple[_Mount, ...], binds: tuple[Path, ...]) -> None:
+    """Follow the gate interpreter's exact sandbox path using only base mounts."""
+    symlinks = {m.target: m.source for m in base if m.option == "--symlink"}
+    todo = list(Path("/bin/sh").parts[1:])
+    current = Path("/")
+    followed = 0
+    while todo:
+        part, *todo = todo
+        path = current / part
+        if path in symlinks:
+            link = Path(str(symlinks[path]))
+        elif any(_contains(root, path) for root in binds):
+            if not stat.S_ISLNK(path.lstat().st_mode):
+                current = path
+                continue
+            link = Path(os.readlink(path))
+        else:
+            msg = f"gate interpreter is not provided by the trusted base: {path}"
+            raise _refuse(msg)
+        followed += 1
+        if followed > 40 or ".." in link.parts:
+            msg = f"unverifiable gate interpreter symlink: {path}"
+            raise _refuse(msg)
+        todo = [*(current / link).parts[1:], *todo]
+        current = Path("/")
+    if not current.is_file() or not os.access(current, os.X_OK):
+        msg = f"gate interpreter is not executable: {current}"
+        raise _refuse(msg)
+
+
+def _host_environment(config: ConfinementConfig) -> dict[str, str]:
+    env = dict(_BASE_ENV)
+    for name in config.env_allowlist:
+        if (
+            re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) is None
+            or name.startswith(("LD_", "PYTHON"))
+            or name in {"BASH_ENV", "ENV"}
+        ):
+            msg = f"unsafe environment allowlist name: {name!r}"
+            raise _refuse(msg)
+        if name in os.environ:
+            env[name] = os.environ[name]
+    return env
+
+
+@dataclass(frozen=True)
+class MountPlan:
+    mounts: tuple[_Mount, ...]
+    grants: tuple[Path, ...]
+    pins: tuple[Path, ...]
+    guards: tuple[Path, ...]
+    placeholders: tuple[Path, ...]
+    cwd: Path
+
+    def validate(self) -> None:
+        guards = set(self.guards)
+        pins = set(self.pins)
+        found_guards: set[Path] = set()
+        found_pins: set[Path] = set()
+        final_index = {mount.target: i for i, mount in enumerate(self.mounts)}
+        for index, mount in enumerate(self.mounts):
+            path = mount.target
+            # No later ancestor (or second mount at the same path) may hide
+            # a pin or a guard. A nested guard is fine.
+            if any(_contains(path, p) for p in found_pins | found_guards):
+                msg = f"mount covers a pin or protection: {path}"
+                raise _refuse(msg)
+            if mount.option == "--bind":
+                if any(_contains(guard, path) and guard != path for guard in guards):
+                    msg = f"writable mount under protected path: {path}"
+                    raise _refuse(msg)
+                # A pin may duplicate a grant; only its final mount counts.
+                if path in pins and index == final_index[path]:
+                    found_pins.add(path)
+            if mount.option == "--ro-bind" and path in guards:
+                found_guards.add(path)
+        if found_guards != guards or found_pins != pins:
+            msg = "mount graph is missing a guard or an ancestor pin"
+            raise _refuse(msg)
+        for guard in guards:
+            for grant in (*self.grants, *self.pins):
+                if _contains(grant, guard) and grant != guard:
+                    for ancestor in guard.parents:
+                        if ancestor == grant:
+                            break
+                        if ancestor not in pins and ancestor not in guards:
+                            msg = f"unprotected ancestor: {ancestor}"
+                            raise _refuse(msg)
+
+    def render(self, config: ConfinementConfig) -> list[str]:
+        self.validate()
+        argv = [
+            "--unshare-all",
+            "--share-net" if config.share_net else "--unshare-net",
+            "--unshare-user",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--die-with-parent",
+            "--new-session",
+            "--disable-userns",
+        ]
+        for mount in self.mounts:
+            argv.extend(mount.render())
+        argv.extend(("--clearenv", "--chdir", str(self.cwd)))
+        for key, value in _host_environment(config).items():
+            argv.extend(("--setenv", key, value))
+        return argv
+
+
+def _shallow_first(paths: set[Path]) -> tuple[Path, ...]:
+    return tuple(sorted(paths, key=lambda p: (len(p.parts), p)))
+
+
+def _build_mount_plan(
+    plan: StageConfinementPlan,
+    cwd: Path,
+    ro_binds: Sequence[Path],
+    bwrap: Path,
+) -> MountPlan:
+    base = _base_mounts()
+    extras = tuple(
+        dict.fromkeys(_host_bind(p, directory=False) for p in (*plan.config.ro_paths, *ro_binds))
+    )
+    # Check both the host source and the destination of the trusted base.
+    # On merged-/usr hosts /bin and /lib* are synthetic symlinks to /usr.
+    base_targets = tuple(m.target for m in base if m.option in {"--ro-bind", "--symlink"})
+    base_binds = tuple(
+        _host_bind(m.target, directory=True) for m in base if m.option == "--ro-bind"
+    )
+    _check_trusted_gate(base, base_binds)
+    ro_sources = (*base_binds, *extras)
+    verifier = plan.verifier_sandbox
+    if verifier is None:
+        grants = _shallow_first(
+            {_host_bind(p, directory=True) for p in (*plan.grants, *plan.config.writable_roots)}
+        )
+    else:
+        verifier = _host_bind(verifier, directory=True)
+        if verifier.parent != plan.store_root:
+            msg = f"verifier session is not a direct child of the store: {verifier}"
+            raise _refuse(msg)
+        grants = (verifier,)
+        cwd = verifier
+        excluded = (*plan.live_roots, *plan.other_subject_roots)
+        excluded = (*excluded, *(p for p in plan.destinations if _inspect(p)[1] is not None))
+        for p in excluded:
+            _inspect(p)
+            if any(_overlaps(p, source) for source in ro_sources):
+                msg = f"read-only bind overlaps a path excluded from the verifier: {p}"
+                raise _refuse(msg)
+    executables = (
+        (bwrap,) if plan.config.bwrap_path is None else (bwrap, Path(plan.config.bwrap_path))
+    )
+    for root in grants:
+        if any(_overlaps(root, path) for path in (*base_targets, *ro_sources, *executables)):
+            msg = f"writable grant overlaps a trusted executable or read-only bind: {root}"
+            raise _refuse(msg)
+    private = (*plan.private_paths, plan.config.state_dir)
+    if plan.store_root is not None:
+        private = (*private, plan.store_root)
+    for path in private:
+        _inspect(path)
+        for source in (*ro_sources, *grants):
+            if path == plan.store_root and source == verifier and source.parent == path:
+                continue
+            if _overlaps(path, source):
+                msg = f"private runtime path overlaps exposed tree: {path} and {source}"
+                raise _refuse(msg)
+
+    # Unlike protected paths, model cwd may use a symlink, but only its actual
+    # target is used and it must still be in view. Recheck on every launch.
+    cwd = Path(cwd).resolve(strict=True)
+    if not cwd.is_dir() or not any(_contains(grant, cwd) for grant in grants):
+        msg = f"working directory is outside writable grants: {cwd}"
+        raise _refuse(msg)
+    guards: set[Path] = set()
+    placeholders: set[Path] = set()
+    pins: set[Path] = set()
+    if verifier is None:
+        for destination in plan.destinations:
+            target, info = _inspect(destination)
+            if not any(_contains(grant, target) for grant in grants):
+                msg = f"publication destination is outside the grants: {target}"
+                raise _refuse(msg)
+            if info is None:
+                placeholders.add(target)
+            elif stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode):
+                _check_destination_links(target, info)
+            else:
+                msg = f"unsupported publication destination: {target}"
+                raise _refuse(msg)
+            guards.add(target)
+            for grant in grants:
+                if _contains(grant, target) and grant != target:
+                    for parent in target.parents:
+                        if parent == grant:
+                            break
+                        pins.add(parent)
+    # Descendants of a RO guard are already read-only. No pin may remount
+    # any of them writable, even temporarily in the final mount graph.
+    pins = {pin for pin in pins if not any(_contains(guard, pin) for guard in guards)}
+    pin_order = _shallow_first(pins)
+    guard_order = _shallow_first(guards)
+    mounts = (
+        *base,
+        *(_Mount("--ro-bind", p, p) for p in extras if p not in base_binds),
+        *(_Mount("--bind", p, p) for p in grants),
+        *(_Mount("--bind", p, p) for p in pin_order),
+        *(_Mount("--ro-bind", p, p) for p in guard_order),
+    )
+    return MountPlan(mounts, grants, pin_order, guard_order, _shallow_first(placeholders), cwd)
+
+
+def _resolve_bwrap(config: ConfinementConfig) -> Path:
+    if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+        msg = "Linux pidfd support is required"
+        raise ConfinementUnavailableError(msg)
+    choices = (
+        (config.bwrap_path,)
+        if config.bwrap_path is not None
+        else (Path("/usr/bin/bwrap"), Path("/bin/bwrap"))
+    )
+    for choice in choices:
+        path = Path(choice)
+        if not path.is_absolute():
+            msg = "bubblewrap path must be absolute"
+            raise ConfinementUnavailableError(msg)
+        try:
+            resolved = path.resolve(strict=True)
+            info = resolved.stat()
+        except FileNotFoundError:
+            continue
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid in {0, os.getuid()}
+            and os.access(resolved, os.X_OK)
+        ):
+            return resolved
+    msg = "no trusted bubblewrap executable found"
+    raise ConfinementUnavailableError(msg)
+
+
+@dataclass(frozen=True)
+class LaunchResult:
+    exit_code: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+    truncated: bool
+
+
+@dataclass
+class CallModeRecord:
+    opted_out: bool = False
+    launches: int = 0
+    denial: ConfinementError | None = None
+
+    @property
+    def mode(self) -> Literal["bwrap", "host-handler", "denied", "unconfined"]:
+        if self.opted_out:
+            return "unconfined"
+        if self.denial is not None:
+            return "denied"
+        return "bwrap" if self.launches else "host-handler"
+
+
+class _Output:
+    def __init__(self) -> None:
+        self.remaining = _OUTPUT_LIMIT
+        self.truncated = False
+        self.stdout: list[str] = []
+        self.stderr: list[str] = []
+
+    async def drain(self, reader: asyncio.StreamReader, chunks: list[str]) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        while True:
+            data = await reader.read(8192)
+            text = decoder.decode(data, final=not data)
+            take = min(self.remaining, len(text))
+            if take:
+                chunks.append(text[:take])
+                self.remaining -= take
+            if take < len(text):
+                self.truncated = True
+            if not data:
+                return
+
+
+_T = TypeVar("_T")
+
+
+async def _settle(work: Awaitable[_T]) -> _T:
+    """Wait through repeated cancellation, then propagate it to the caller."""
+    task = asyncio.ensure_future(work)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    result = task.result()
+    if cancelled is not None:
+        raise cancelled
+    return result
+
+
+async def _readable(fd: int) -> None:
+    loop = asyncio.get_running_loop()
+    future = loop.create_future()
+
+    def ready() -> None:
+        if not future.done():
+            future.set_result(None)
+
+    loop.add_reader(fd, ready)
+    try:
+        await future
+    finally:
+        loop.remove_reader(fd)
+
+
+async def _read_info(fd: int) -> int:
+    data = bytearray()
+    while True:
+        try:
+            chunk = os.read(fd, 4097 - len(data))
+        except BlockingIOError:
+            await _readable(fd)
+            continue
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > 4096:
+            msg = "oversized bubblewrap info record"
+            raise ConfinementDeniedError(msg)
+    try:
+        pid = json.loads(data)["child-pid"]
+        if type(pid) is not int or pid <= 1:
+            msg = "invalid sandbox init PID"
+            raise ValueError(msg)
+    except (ValueError, KeyError, TypeError) as exc:
+        msg = "missing or malformed bubblewrap info record"
+        raise ConfinementDeniedError(msg) from exc
+    return pid
+
+
+async def _wait_ready(control: socket.socket) -> None:
+    loop = asyncio.get_running_loop()
+    received = b""
+    while len(received) < len(_READY):
+        fragment = await loop.sock_recv(control, len(_READY) - len(received))
+        received += fragment
+        if not fragment or not _READY.startswith(received):
+            msg = "bubblewrap gate exited or failed before READY"
+            raise ConfinementDeniedError(msg)
+
+
+async def _authorize(control: socket.socket, deadline: float) -> None:
+    # This checkpoint is before sending *any* bytes. A fresh socket has room
+    # for the small token, so there is no await between the checks and send.
+    await asyncio.sleep(0)
+    task = asyncio.current_task()
+    if task is not None and task.cancelling():
+        raise asyncio.CancelledError
+    if asyncio.get_running_loop().time() >= deadline:
+        raise TimeoutError
+    if control.send(_GO) != len(_GO):
+        msg = "short write authorizing the bubblewrap gate"
+        raise ConfinementDeniedError(msg)
+
+
+def _open_init_pidfd(pid: int, outer_pid: int) -> int:
+    fd = os.pidfd_open(pid)
+    try:
+        # Reject a stale/reused child PID rather than signal an unrelated
+        # process. bwrap may have one or more intermediate parent processes.
+        parent = pid
+        while parent != outer_pid:
+            status = Path(f"/proc/{parent}/status").read_text()
+            if parent == pid:
+                ns = re.search(r"^NSpid:\s+(.+)$", status, re.MULTILINE)
+                if ns is None or ns[1].split()[-1] != "1":
+                    msg = "bubblewrap info PID is not a namespace init"
+                    raise ConfinementDeniedError(msg)
+            match = re.search(r"^PPid:\s+([0-9]+)$", status, re.MULTILINE)
+            if match is None or not 1 < int(match[1]) < 2**31 or int(match[1]) == parent:
+                msg = "bubblewrap info PID is not a descendant of bwrap"
+                raise ConfinementDeniedError(msg)
+            parent = int(match[1])
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+async def _supervise(
+    bwrap: Path,
+    options: Sequence[str],
+    gate_argv: Sequence[str],
+    deadline: float,
+    mode: CallModeRecord,
+) -> LaunchResult:
+    output = _Output()
+    released = timed_out = confirmed = False
+    init_fd: int | None = None
+    spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
+    proc: asyncio.subprocess.Process | None = None
+    drains: tuple[asyncio.Task[None], ...] = ()
+    info_r = info_w = None
+    control, gate = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    def close_spawn_fds() -> None:
+        nonlocal info_w
+        gate.close()
+        if info_w is not None:
+            os.close(info_w)
+            info_w = None
+
+    async def spawned() -> None:
+        nonlocal proc, drains
+        if proc is None and spawn is not None:
+            proc = await asyncio.shield(spawn)
+            close_spawn_fds()
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            drains = (
+                asyncio.create_task(output.drain(proc.stdout, output.stdout)),
+                asyncio.create_task(output.drain(proc.stderr, output.stderr)),
+            )
+
+    async def confirm() -> None:
+        if init_fd is not None:
+            await _readable(init_fd)
+        assert proc is not None
+        await proc.wait()
+        await asyncio.gather(*(asyncio.shield(drain) for drain in drains))
+
+    async def terminate_and_confirm() -> None:
+        try:
+            await spawned()
+        except OSError:
+            # Spawn itself failed. There is no process to reap.
+            return
+        if proc is None:
+            return
+        try:
+            if init_fd is not None:
+                signal.pidfd_send_signal(init_fd, signal.SIGKILL)
+            elif proc.returncode is None:
+                # No payload can have been authorized without a pidfd.
+                proc.kill()
+        except ProcessLookupError:
+            pass
+        await confirm()
+
+    try:
+        async with asyncio.timeout_at(deadline):
+            if asyncio.get_running_loop().time() >= deadline:
+                raise TimeoutError
+            control.setblocking(False)
+            info_r, info_w = os.pipe2(os.O_CLOEXEC)
+            os.set_blocking(info_r, False)
+            # Place --info-fd before the command, never among payload args.
+            spawn = asyncio.create_task(
+                asyncio.create_subprocess_exec(
+                    str(bwrap),
+                    *options,
+                    "--info-fd",
+                    str(info_w),
+                    "--",
+                    *gate_argv,
+                    stdin=gate.fileno(),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    pass_fds=(info_w,),
+                    close_fds=True,
+                    env={"PATH": "/usr/bin:/bin"},
+                    cwd="/",
+                )
+            )
+            await spawned()
+            init_pid = await _read_info(info_r)
+            assert proc is not None
+            init_fd = _open_init_pidfd(init_pid, proc.pid)
+            await _wait_ready(control)
+            await _authorize(control, deadline)
+            released = True
+            mode.launches += 1
+            control.close()
+            await confirm()
+            confirmed = True
+    except TimeoutError as exc:
+        if not released:
+            msg = "bubblewrap setup deadline expired before authorization"
+            raise ConfinementDeniedError(msg) from exc
+        timed_out = True
+    except (OSError, ValueError) as exc:
+        if released:
+            msg = f"supervising the authorized shell failed: {exc}"
+            raise ConfinementError(msg) from exc
+        msg = f"could not set up bubblewrap: {exc}"
+        raise ConfinementDeniedError(msg) from exc
+    finally:
+        control.close()  # EOF is never authorization, even during spawn.
+        try:
+            if not confirmed:
+                await _settle(terminate_and_confirm())
+        finally:
+            close_spawn_fds()
+            if info_r is not None:
+                os.close(info_r)
+            if init_fd is not None:
+                os.close(init_fd)
+    assert proc is not None
+    return LaunchResult(
+        None if timed_out else proc.returncode,
+        "".join(output.stdout),
+        "".join(output.stderr),
+        timed_out,
+        output.truncated,
+    )
+
+
+class ConfinedLauncher:
+    def __init__(
+        self,
+        plan: StageConfinementPlan,
+        mode: CallModeRecord,
+        lock: asyncio.Lock,
+    ) -> None:
+        self._plan = plan
+        self._lock = lock
+        self._revoked = False
+        self._tasks: set[asyncio.Task[LaunchResult]] = set()
+        self._mode = mode
+
+    @property
+    def observed_mode(self) -> str:
+        return self._mode.mode
+
+    @classmethod
+    def standalone(cls, cwd: Path) -> ConfinedLauncher:
+        plan = StageConfinementPlan(ConfinementConfig(), (cwd,))
+        return cls(plan, CallModeRecord(), asyncio.Lock())
+
+    async def run(self, command: str, *, cwd: Path, deadline: float) -> LaunchResult:
+        """Run a command with an absolute asyncio-loop deadline (in seconds)."""
+        return await self._submit(_SHELL_EXEC, (command,), cwd, deadline, ())
+
+    async def run_trusted(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path,
+        deadline: float,
+        ro_binds: Sequence[Path] = (),
+        env: Mapping[str, str] | None = None,
+    ) -> LaunchResult:
+        """Run a host adapter's fixed argv, not a shell command.
+
+        Model-chosen values must never flow into argv, ro_binds or env. Extra
+        environment is installed by env(1) only *after* the gate authorizes.
+        """
+        if not argv:
+            msg = "trusted launch requires nonempty argv"
+            raise ValueError(msg)
+        trailing = tuple(argv)
+        if env:
+            if any(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) is None for name in env):
+                msg = "invalid trusted adapter environment name"
+                raise ValueError(msg)
+            trailing = (
+                "/usr/bin/env",
+                "--",
+                *(f"{key}={value}" for key, value in env.items()),
+                *argv,
+            )
+        return await self._submit(_TRUSTED_EXEC, trailing, cwd, deadline, tuple(ro_binds))
+
+    async def _submit(
+        self,
+        exec_line: str,
+        trailing: Sequence[str],
+        cwd: Path,
+        deadline: float,
+        ro_binds: Sequence[Path],
+    ) -> LaunchResult:
+        if self._revoked:
+            msg = "shell launcher is no longer active"
+            raise ConfinementError(msg)
+        task = asyncio.create_task(self._launch(exec_line, trailing, cwd, deadline, ro_binds))
+        self._tasks.add(task)
+        try:
+            return await task
+        finally:
+            self._tasks.discard(task)
+
+    async def aclose(self) -> None:
+        """Revoke the capability and confirm any launch a host handler left active."""
+        self._revoked = True
+        tasks = tuple(self._tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await _settle(asyncio.gather(*tasks, return_exceptions=True))
+
+    async def _launch(
+        self,
+        exec_line: str,
+        trailing: Sequence[str],
+        cwd: Path,
+        deadline: float,
+        ro_binds: Sequence[Path],
+    ) -> LaunchResult:
+        try:
+            # A launch that expires waiting for another call has not run a payload.
+            async with asyncio.timeout_at(deadline):
+                await self._lock.acquire()
+            try:
+                bwrap = _resolve_bwrap(self._plan.config)
+                mount_plan = _build_mount_plan(self._plan, cwd, ro_binds, bwrap)
+                args = mount_plan.render(self._plan.config)
+                if mount_plan.placeholders:
+                    msg = "publication placeholder requires the runtime journal"
+                    raise _refuse(msg)
+                return await _supervise(
+                    bwrap,
+                    args,
+                    ["/bin/sh", "-c", _GATE + exec_line, "nemoir-gate", *trailing],
+                    deadline,
+                    self._mode,
+                )
+            finally:
+                self._lock.release()
+        except ConfinementUnavailableError as exc:
+            denial = ConfinementDeniedError(str(exc).removeprefix(f"{exc.diagnostic} "))
+            self._mode.denial = denial
+            raise denial from exc
+        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+            denial = _refuse(str(exc) or "shell launch deadline expired")
+            self._mode.denial = denial
+            raise denial from exc
+        except ConfinementError as exc:
+            self._mode.denial = exc
+            raise

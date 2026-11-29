@@ -5,6 +5,23 @@ class NemoIRRuntimeError(Exception):
     pass
 
 
+class ConfinementError(NemoIRRuntimeError):
+    """The runtime could not safely set up or clean up shell confinement."""
+
+    diagnostic = "NIR-EC040"
+
+    def __init__(self, message: str) -> None:
+        super().__init__(f"{self.diagnostic} {message}")
+
+
+class ConfinementDeniedError(ConfinementError):
+    """The launcher did not authorize the payload."""
+
+
+class ConfinementUnavailableError(ConfinementError):
+    """Required Linux confinement primitives or bubblewrap are unavailable."""
+
+
 class ToolValidationError(NemoIRRuntimeError):
     pass
 
