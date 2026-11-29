@@ -1078,7 +1078,10 @@ async def _poll_init_exit(fd: int) -> None:
         await asyncio.sleep(0.01)  # Poll a kernel descriptor, not an Event.
 
 
-async def _watch_init(fd: int, failures: list[Exception]) -> None:
+async def _watch_init(fd: int, failures: list[Exception], started: asyncio.Event) -> None:
+    # _readable registers with the event loop before its first suspension.
+    # Waking our owner here ensures registration has been attempted before GO.
+    started.set()
     try:
         await _readable(fd)
     except Exception as exc:
@@ -1275,11 +1278,9 @@ async def _supervise(
             info_r = None
             assert proc is not None  # noqa: S101 - populated by successful spawn
             init_fd = _open_init_pidfd(init_pid, proc.pid)
-            init_waiter = asyncio.create_task(_watch_init(init_fd, failures))
-            # Start watching before permission to run; _readable registers
-            # synchronously before its first suspension. If registration fails,
-            # the independent poll still owns exit confirmation on denial.
-            await asyncio.sleep(0)
+            started = asyncio.Event()
+            init_waiter = asyncio.create_task(_watch_init(init_fd, failures, started))
+            await started.wait()
             await _wait_ready(control)
             if failures:
                 msg = "bubblewrap setup lost a required confirmation watcher"
@@ -1537,25 +1538,32 @@ class ConfinedLauncher:
         self._require_active()
         try:
             trailing = self._trusted_args(argv, env)
-        except (TypeError, ValueError) as exc:
+            extra_binds = tuple(ro_binds)
+        except (AttributeError, TypeError, ValueError) as exc:
             if self._plan.config.mode == "off":
                 raise
             denial = ConfinementDeniedError(str(exc))
             self._mode.fail(denial)
             raise denial from exc
-        return await self._submit(trailing, cwd, deadline, tuple(ro_binds), use_shell=False)
+        return await self._submit(trailing, cwd, deadline, extra_binds, use_shell=False)
 
     @staticmethod
     def _trusted_args(argv: Sequence[str], env: Mapping[str, str] | None) -> tuple[str, ...]:
-        if not argv or isinstance(argv, str) or not argv[0]:
+        parts = tuple(argv)
+        if not parts or isinstance(argv, str) or not parts[0]:
             msg = "trusted launch requires nonempty argv with a program name"
             raise ValueError(msg)
+        if any(
+            not isinstance(arg, str) or "\0" in arg for arg in cast("tuple[object, ...]", parts)
+        ):
+            msg = "trusted launch arguments must be strings without NULs"
+            raise ValueError(msg)
         if not env:
-            return tuple(argv)
+            return parts
         if any(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) is None for name in env):
             msg = "invalid trusted adapter environment name"
             raise ValueError(msg)
-        return ("/usr/bin/env", "--", *(f"{key}={value}" for key, value in env.items()), *argv)
+        return ("/usr/bin/env", "--", *(f"{key}={value}" for key, value in env.items()), *parts)
 
     def _require_active(self) -> None:
         if self._revoked:

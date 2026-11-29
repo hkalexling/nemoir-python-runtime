@@ -448,9 +448,19 @@ async def test_real_release_checkpoint_refuses_before_any_go(
     boundary: str,
 ) -> None:
     authorize = confine._authorize
+    send = socket.socket.send
     reached = asyncio.Event()
+    control_socket: socket.socket | None = None
+    sent: list[bytes] = []
+
+    def record_send(sock: socket.socket, data: bytes, flags: int = 0) -> int:
+        if sock is control_socket:
+            sent.append(bytes(data))
+        return send(sock, data, flags)
 
     async def at_boundary(control: socket.socket, deadline: float) -> None:
+        nonlocal control_socket
+        control_socket = control
         reached.set()
         if boundary == "expired-before-timer":
             # The outer timeout is still in the future. Only the final check
@@ -466,6 +476,7 @@ async def test_real_release_checkpoint_refuses_before_any_go(
             await authorize(control, deadline)
 
     monkeypatch.setattr(confine, "_authorize", at_boundary)
+    monkeypatch.setattr(socket.socket, "send", record_send)
     launch = _launcher(tmp_path).run("touch started", cwd=tmp_path, deadline=_deadline())
     if boundary == "expired-before-timer":
         with pytest.raises(ConfinementDeniedError, match="setup deadline expired"):
@@ -474,6 +485,7 @@ async def test_real_release_checkpoint_refuses_before_any_go(
         with pytest.raises(asyncio.CancelledError):
             await launch
     assert reached.is_set()
+    assert not sent  # the real peer could not receive authorization
     assert not (tmp_path / "started").exists()
 
 

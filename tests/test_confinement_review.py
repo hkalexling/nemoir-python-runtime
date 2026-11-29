@@ -173,7 +173,14 @@ async def test_failed_init_watcher_polls_and_joins_before_reporting(
         events.append(event)
 
     runtime = _shell_runtime(ToolRegistry([custom]))
-    task = asyncio.create_task(runtime.run({"command": "touch started"}, event_sink=sink))
+    recorder = TraceRecorder.create(tmp_path / "watcher.nemotrace")
+    task = asyncio.create_task(
+        runtime.run(
+            {"command": "touch started"},
+            event_sink=sink,
+            trace_recorder=recorder,
+        )
+    )
     try:
         async with asyncio.timeout(4):
             await evidence.wait()
@@ -197,8 +204,10 @@ async def test_failed_init_watcher_polls_and_joins_before_reporting(
         assert "required confirmation watcher" in str(failure)
     (event,) = [event for event in events if event.kind == "tool_call_failed"]
     assert event.metadata["confinement"] == "denied"
+    archived = _archived_failure(recorder)
+    assert archived["confinement"] == "denied"
     if cancel:
-        assert event.metadata["error_type"] == "Cancelled"
+        assert event.metadata["error_type"] == archived["error_type"] == "Cancelled"
     assert not (tmp_path / "started").exists()
 
 
