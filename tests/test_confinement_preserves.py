@@ -193,6 +193,51 @@ async def test_link_gate_rechecks_selected_files_each_dispatch(
     assert link.read_bytes() == b"keep"
 
 
+async def test_second_launch_same_dispatch_rechecks_nm1_link_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Adapted from the review oracle. Both launches use one dispatch and the
+    # *same* launcher. A hard link at an unselected path does not change nm1.
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    subject = ws / "source.txt"
+    subject.write_text("unchanged")
+    alias = ws / "another-name"
+    handles: list[confine.ConfinedLauncher] = []
+    seen_digests: list[str] = []
+    digest = runtime_module.live_subject_digest
+
+    def record_digest(root: Path, provider: SubjectProvider) -> str:
+        value = digest(root, provider)
+        seen_digests.append(value)
+        return value
+
+    monkeypatch.setattr(runtime_module, "live_subject_digest", record_digest)
+
+    @tool(capability="os.shell", description="Two mediated launches", returns={"stdout": str})
+    async def adapter(*, command: str, ctx: ToolContext) -> dict[str, str]:
+        assert ctx.launcher is not None
+        handles.append(ctx.launcher)
+        result = await ctx.launcher.run("touch first", cwd=ws, deadline=_deadline())
+        assert result.exit_code == 0
+        alias.hardlink_to(subject)
+        await ctx.launcher.run("touch second", cwd=ws, deadline=_deadline())
+        return {"stdout": "both ran"}
+
+    with pytest.raises(ConfinementDeniedError, match="multiply linked"):
+        await _contract_shell_runtime(ws, ws, shell=adapter, paths=()).run({"command": "unused"})
+    (launcher,) = handles
+    assert launcher.observed_mode == "denied"
+    assert (ws / "first").exists()
+    assert not (ws / "second").exists()
+    assert subject.read_text() == "unchanged"
+    assert alias.samefile(subject)
+    assert len(seen_digests) == 2
+    assert seen_digests[0] == seen_digests[1]
+
+
 async def test_excludes_affect_link_gate_but_not_readonly_overapproximation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
