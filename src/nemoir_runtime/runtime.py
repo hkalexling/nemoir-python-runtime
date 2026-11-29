@@ -50,6 +50,7 @@ from nemoir_runtime.confine import (
     ConfinementConfig,
     RunConfinement,
     StageConfinementPlan,
+    declared_exposed_roots,
 )
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
@@ -3977,19 +3978,7 @@ class WorkflowRuntime:
         if not isinstance(recorder, TraceRecorder):
             return ()
         marker = recorder.partial_marker_path.absolute()
-        roots = (
-            *self._shell_grants,
-            *self._confinement.writable_roots,
-            *self._confinement.ro_paths,
-            Path("/usr"),
-            Path("/etc"),
-            Path("/bin"),
-            Path("/sbin"),
-            Path("/lib"),
-            Path("/lib64"),
-            Path("/lib32"),
-            Path("/libx32"),
-        )
+        roots = declared_exposed_roots(self._confinement, self._shell_grants)
         real_marker = marker.resolve()
         if any(
             marker.is_relative_to(root) or real_marker.is_relative_to(root.resolve())

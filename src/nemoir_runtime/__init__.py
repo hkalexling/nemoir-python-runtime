@@ -67,6 +67,9 @@ from nemoir_runtime.effects import (
 )
 from nemoir_runtime.errors import (
     CommitPublicationError,
+    ConfinementDeniedError,
+    ConfinementError,
+    ConfinementUnavailableError,
     ContractDeniedError,
     DataUnavailableError,
     MaxStepsExceededError,
@@ -268,6 +271,9 @@ __all__ = [
     "CommitAdmission",
     "CommitPublicationError",
     "CommitResult",
+    "ConfinementDeniedError",
+    "ConfinementError",
+    "ConfinementUnavailableError",
     "ConfirmationSpec",
     "ContractDeniedError",
     "ContractEnforcement",

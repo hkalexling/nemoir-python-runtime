@@ -1,5 +1,8 @@
 """Required integration tests; asserted isolation is provided by real bwrap."""
 
+# White-box hooks stop the real supervisor at boundaries; probe files use short local I/O.
+# pyright: reportPrivateUsage=false
+# ruff: noqa: SLF001, ASYNC240
 from __future__ import annotations
 
 import asyncio
@@ -7,14 +10,16 @@ import json
 import os
 import select
 import shlex
+import shutil
 import socket
 import subprocess
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
-from nemoir_runtime import confine, runtime as runtime_module
+from nemoir_runtime import confine
+from nemoir_runtime import runtime as runtime_module
 from nemoir_runtime.confine import (
     CallModeRecord,
     ConfinedLauncher,
@@ -26,8 +31,8 @@ from nemoir_runtime.errors import (
     ConfinementError,
     ConfinementUnavailableError,
 )
-from nemoir_runtime.events import WorkflowEvent
 from nemoir_runtime.official_tools import ShellResult, read_file, run_check, run_shell
+from nemoir_runtime.replay import replay_trace
 from nemoir_runtime.runtime import (
     ContractHostConfig,
     ContractSpec,
@@ -47,23 +52,24 @@ from nemoir_runtime.runtime import (
     WorkflowRuntime,
     WriteSpec,
 )
-from nemoir_runtime.replay import replay_trace
 from nemoir_runtime.snapshots import SnapshotStore, VerifierSession
 from nemoir_runtime.subjects import SubjectProvider
 from nemoir_runtime.tools import Tool, ToolContext, ToolRegistry, tool
-from nemoir_runtime.trace import HostProvenance, TraceRecorder, verify_archive
+from nemoir_runtime.trace import HostProvenance, TraceError, TraceRecorder, verify_archive
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncGenerator, Callable, Mapping
+
+    from nemoir_runtime.events import WorkflowEvent
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _require_bwrap(tmp_path_factory: pytest.TempPathFactory) -> None:
+def require_bwrap(tmp_path_factory: pytest.TempPathFactory) -> None:
     try:
         executable = confine._resolve_bwrap(
             ConfinementConfig(state_dir=tmp_path_factory.mktemp("probe-state")),
         )
-        subprocess.run(
+        subprocess.run(  # noqa: S603 - fixed capability check with the resolved bwrap
             [
                 executable,
                 "--unshare-all",
@@ -89,7 +95,7 @@ def _deadline(seconds: float = 5) -> float:
     return asyncio.get_running_loop().time() + seconds
 
 
-def _launcher(ws: Path, **settings: object) -> ConfinedLauncher:
+def _launcher(ws: Path, **settings: Any) -> ConfinedLauncher:
     plan = StageConfinementPlan(ConfinementConfig(**settings), (ws,))
     return ConfinedLauncher(plan, CallModeRecord(), asyncio.Lock())
 
@@ -126,7 +132,7 @@ async def test_real_gate_token_protocol(tmp_path: Path, writes: list[bytes]) -> 
     args = confine._build_mount_plan(plan, tmp_path, (), executable).render(plan.config)
     parent, child = socket.socketpair()
     with parent, child:
-        parent.setblocking(False)
+        parent.setblocking(False)  # noqa: FBT003 - positional-only socket method
         proc = await asyncio.create_subprocess_exec(
             executable,
             *args,
@@ -172,7 +178,7 @@ async def test_missing_bind_never_returns_shell_exit_status(
     ws.mkdir()
     spawn = asyncio.create_subprocess_exec
 
-    async def remove_source_then_spawn(*a, **kw):
+    async def remove_source_then_spawn(*a: Any, **kw: Any) -> asyncio.subprocess.Process:
         support.rmdir()
         return await spawn(*a, **kw)
 
@@ -186,7 +192,7 @@ async def test_missing_bind_never_returns_shell_exit_status(
 
 @pytest.mark.parametrize("trusted", [False, True])
 @pytest.mark.parametrize("shared", [False, True])
-async def test_actual_net_namespace(tmp_path: Path, trusted: bool, shared: bool) -> None:
+async def test_actual_net_namespace(tmp_path: Path, *, trusted: bool, shared: bool) -> None:
     launcher = _launcher(tmp_path, share_net=shared)
     cmd = "touch started; stat -Lc %i /proc/self/ns/net"
     if trusted:
@@ -276,7 +282,11 @@ async def test_bwrap_exit_before_info_is_denied(
 ) -> None:
     spawn = asyncio.create_subprocess_exec
 
-    async def invalid_bwrap_flag(executable, *args, **kwargs):
+    async def invalid_bwrap_flag(
+        executable: Path | str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> asyncio.subprocess.Process:
         return await spawn(executable, "--nemoir-test-invalid-flag", *args, **kwargs)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", invalid_bwrap_flag)
@@ -293,18 +303,18 @@ async def test_cancel_before_authorization(
     resume = asyncio.Event()
     spawn, info, authorize = asyncio.create_subprocess_exec, confine._read_info, confine._authorize
 
-    async def hold_spawn(*a, **kw):
+    async def hold_spawn(*a: Any, **kw: Any) -> asyncio.subprocess.Process:
         proc = await spawn(*a, **kw)
         parked.set()
         await resume.wait()
         return proc
 
-    async def hold_setup(fd):
+    async def hold_setup(fd: int) -> int:
         parked.set()
         await resume.wait()
         return await info(fd)
 
-    async def hold_ready(sock, deadline):
+    async def hold_ready(sock: socket.socket, deadline: float) -> None:
         parked.set()
         await resume.wait()
         await authorize(sock, deadline)
@@ -336,9 +346,9 @@ async def test_setup_deadline_while_parked_at_ready(
 ) -> None:
     parked = asyncio.Event()
 
-    async def hold_ready(*_args):
+    async def hold_ready(_sock: socket.socket, _deadline: float) -> None:
         parked.set()
-        await asyncio.Future()
+        await asyncio.Future[None]()
 
     monkeypatch.setattr(confine, "_authorize", hold_ready)
     with pytest.raises(ConfinementDeniedError, match="setup deadline expired"):
@@ -366,7 +376,7 @@ while not Path('finish').exists():
 
 async def _wait_for_path(path: Path) -> None:
     async with asyncio.timeout(5):
-        while not path.exists():
+        while not path.exists():  # noqa: ASYNC110 - process outside the asyncio loop
             await asyncio.sleep(0.005)
 
 
@@ -376,23 +386,23 @@ async def test_detached_process_confirmed_dead_before_return(
     monkeypatch: pytest.MonkeyPatch,
     ending: str,
 ) -> None:
-    init = None
+    init: int | None = None
     real_pidfd = confine._open_init_pidfd
 
-    def remember_init(pid, outer_pid):
+    def remember_init(pid: int, outer_pid: int) -> int:
         nonlocal init
         init = pid
         return real_pidfd(pid, outer_pid)
 
     monkeypatch.setattr(confine, "_open_init_pidfd", remember_init)
-    launcher = _launcher(tmp_path)
-    task = asyncio.create_task(
-        launcher.run(
-            shlex.join(("exec", "/usr/bin/python3", "-I", "-c", _DETACHED)),
-            cwd=tmp_path,
-            deadline=_deadline(1 if ending == "timeout" else 5),
-        )
+    monkeypatch.chdir(tmp_path)
+    cmd = shlex.join(("exec", "/usr/bin/python3", "-I", "-c", _DETACHED))
+    results: list[ShellResult] = []
+    executor = _OfficialShellObservation(
+        lambda: cmd, results.append, timeout=1 if ending == "timeout" else 5
     )
+    runtime = _shell_runtime(ToolRegistry([run_shell]), executor=executor)
+    task = asyncio.create_task(runtime.run({}))
     peer_fd = None
     try:
         await _wait_for_path(tmp_path / "started")
@@ -421,12 +431,13 @@ async def test_detached_process_confirmed_dead_before_return(
             with pytest.raises(asyncio.CancelledError):
                 await task
         else:
-            result = await task
+            await task
+            (result,) = results
             assert result.timed_out == (ending == "timeout")
             assert result.exit_code == (None if ending == "timeout" else 0)
+        assert peer_fd is not None
         assert select.select([peer_fd], [], [], 0)[0] == [peer_fd]
         assert not (tmp_path / "late").exists()
-        assert launcher.observed_mode == "bwrap"
     finally:
         if peer_fd is not None:
             os.close(peer_fd)
@@ -442,8 +453,10 @@ async def test_repeated_cancel_waits_for_confirmation(
     allow_finish = asyncio.Event()
     drain = confine._Output.drain
 
-    async def hold_eof(*args):
-        await drain(*args)
+    async def hold_eof(
+        out: confine._Output, reader: asyncio.StreamReader, chunks: list[str]
+    ) -> None:
+        await drain(out, reader, chunks)
         pipes_eof.set()
         await allow_finish.wait()
 
@@ -489,6 +502,8 @@ class _CallShell:
 def _shell_runtime(
     tools: ToolRegistry,
     config: ConfinementConfig | None = None,
+    *,
+    executor: StageExecutor | None = None,
 ) -> WorkflowRuntime:
     # Hand-built manifest: capability reachability comes from the stage.
     manifest = WorkflowManifest(
@@ -512,7 +527,7 @@ def _shell_runtime(
     return WorkflowRuntime(
         manifest=manifest,
         tools=tools,
-        stage_executor=_CallShell(),
+        stage_executor=executor or _CallShell(),
         _confinement=config,
     )
 
@@ -823,12 +838,21 @@ def _contract_shell_runtime(
 
 
 class _OfficialShellObservation:
-    def __init__(self, script: Callable[[], str], inspect: Callable[[ShellResult], None]) -> None:
+    def __init__(
+        self,
+        script: Callable[[], str],
+        inspect: Callable[[ShellResult], None],
+        *,
+        timeout: float = 5,
+    ) -> None:
         self._script = script
         self._inspect = inspect
+        self._timeout = timeout
 
     async def execute(self, ctx: StageContext) -> dict[str, object]:
-        result = await ctx.call_tool("os.shell", {"command": self._script()})
+        result = await ctx.call_tool(
+            "os.shell", {"command": self._script(), "timeout": self._timeout}
+        )
         self._inspect(result)
         return {}
 
@@ -995,14 +1019,14 @@ async def test_refuse_unprovable_protected_identity(
     cfg = ConfinementConfig(
         state_dir=ws / "bad-state" if layout == "journal" else tmp_path / "state"
     )
+    actual = effect / "actual"
+    original = q / "candidate" / "original"
     if layout == "symlink":
-        actual = effect / "actual"
         actual.mkdir()
         q.symlink_to(actual, target_is_directory=True)
         message = "symlink component"
     elif layout == "hardlink":
         (q / "candidate").mkdir(parents=True)
-        original = q / "candidate" / "original"
         original.write_text("keep")
         os.link(original, ws / "alias")
         message = "multiply linked file"
@@ -1024,7 +1048,7 @@ async def test_refuse_unprovable_protected_identity(
         assert not cfg.state_dir.exists()
 
 
-def _seed_journal(state: Path, record: dict[str, object]) -> Path:
+def _seed_journal(state: Path, record: Mapping[str, object]) -> Path:
     state.mkdir(mode=0o700)
     result = state / "placeholders.json"
     result.write_text(json.dumps([record]))
@@ -1184,9 +1208,9 @@ async def test_state_dir_validated_before_journal_read(
         state.symlink_to(target)
     else:
         state.mkdir(mode=0o700)
-    settings = {}
+    ro_paths = ()
     if layout == "read-only-exposure":
-        settings = {"ro_paths": (state,)}
+        ro_paths = (state,)
     elif layout == "wrong-mode":
         state.chmod(0o755)
 
@@ -1196,7 +1220,7 @@ async def test_state_dir_validated_before_journal_read(
     monkeypatch.setattr(confine.PlaceholderJournal, "_load", must_not_read)
     with pytest.raises(ConfinementError, match="NIR-EC040"):
         await _shell_runtime(
-            ToolRegistry([run_shell]), ConfinementConfig(state_dir=state, **settings)
+            ToolRegistry([run_shell]), ConfinementConfig(state_dir=state, ro_paths=ro_paths)
         ).run(
             {"command": "touch started"},
         )
@@ -1255,7 +1279,9 @@ async def test_stream_close_before_release_cleans_placeholder_without_payload(
 
     monkeypatch.setattr(confine, "_authorize", hold_ready)
     runtime = _contract_shell_runtime(ws, effect, config=ConfinementConfig(state_dir=state))
-    stream = runtime.stream({"command": "touch started"})
+    stream = cast(
+        "AsyncGenerator[WorkflowEvent, None]", runtime.stream({"command": "touch started"})
+    )
     try:
         async with asyncio.timeout(5):
             async for event in stream:
@@ -1290,6 +1316,126 @@ async def test_internal_opt_out_never_touches_state_or_resolves_bwrap(
     assert invalid_parent.read_text() == "keep"
 
 
+@pytest.mark.parametrize("excluded", ["live-root", "existing-destination", "other-subject", "base"])
+async def test_verifier_refuses_base_or_extra_overlapping_a_hidden_tree(
+    tmp_path: Path,
+    excluded: str,
+) -> None:
+    hidden = tmp_path / "hidden"
+    hidden.mkdir()
+    (hidden / "host-only").write_text("unchanged")
+    store = tmp_path / "store"
+    session = store / "session"
+    session.mkdir(parents=True)
+    plan = StageConfinementPlan(
+        config=ConfinementConfig(),
+        grants=(),
+        verifier_sandbox=session,
+        store_root=store,
+        is_verifier=True,
+        live_roots=(hidden,)
+        if excluded == "live-root"
+        else ((Path("/usr/bin"),) if excluded == "base" else ()),
+        destinations=(hidden,) if excluded == "existing-destination" else (),
+        other_subject_roots=(hidden,) if excluded == "other-subject" else (),
+    )
+    launcher = ConfinedLauncher(plan, CallModeRecord(), asyncio.Lock())
+    with pytest.raises(ConfinementDeniedError, match=r"NIR-EC040.*excluded from the verifier"):
+        await launcher.run_trusted(
+            ("/bin/sh", "-c", "touch started"),
+            cwd=session,
+            deadline=_deadline(),
+            ro_binds=() if excluded == "base" else (hidden,),
+        )
+    assert not (session / "started").exists()
+    assert (hidden / "host-only").read_text() == "unchanged"
+
+
+async def test_freshness_verifier_uses_ordinary_destination_guard_and_host_cwd(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws, effect = _workspace_layout(tmp_path, "siblings")
+    monkeypatch.chdir(ws)
+    q = effect / "out" / "published"
+    dest = q / "candidate"
+    config = ConfinementConfig()
+    run = confine.RunConfinement.start(config, (ws, effect))
+    plan = StageConfinementPlan(
+        config=config,
+        grants=(ws, effect),
+        destinations=(dest,),
+        is_verifier=True,
+        live_roots=(ws, effect),
+    )
+    launcher = run.launcher(plan, CallModeRecord())
+    result = await launcher.run(
+        f"touch started; pwd; ! mkdir {shlex.quote(str(dest))}",
+        cwd=effect,
+        deadline=_deadline(),
+    )
+    assert result.exit_code == 0
+    assert result.stdout.strip() == str(ws)
+    assert (ws / "started").exists()
+    assert not (effect / "started").exists()
+    assert not q.exists()
+
+
+async def test_marker_not_created_in_exposed_archive_directory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    output = tmp_path / "audit.nemotrace"
+    recorder = TraceRecorder.create(output, provenance=HostProvenance())
+    result: list[ShellResult] = []
+    executor = _OfficialShellObservation(
+        lambda: "touch started; test ! -e audit.nemotrace.partial && test ! -e audit.nemotrace",
+        result.append,
+    )
+    runtime = _shell_runtime(ToolRegistry([run_shell]), executor=executor)
+    await runtime.run({}, trace_recorder=recorder)
+    assert (tmp_path / "started").exists()
+    assert result[0].exit_code == 0
+    assert not recorder.partial_marker_path.exists()
+    verify_archive(output)
+
+
+async def test_exposed_archive_refuses_symlinked_parent_after_shell(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    untouched = tmp_path / "unexposed"
+    untouched.mkdir()
+    output = ws / "subdir" / "audit.nemotrace"
+    recorder = TraceRecorder.create(output, provenance=HostProvenance())
+    runtime = _shell_runtime(ToolRegistry([run_shell]))
+    with pytest.raises(TraceError, match="symlinked output parent"):
+        await runtime.run(
+            {"command": f"touch started; ln -s {shlex.quote(str(untouched))} subdir"},
+            trace_recorder=recorder,
+        )
+    assert (ws / "started").exists()
+    assert not list(untouched.iterdir())
+
+
+async def test_explicit_bwrap_must_not_be_inside_a_writable_grant(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    local_bwrap = ws / "bwrap"
+    shutil.copy2(confine._resolve_bwrap(ConfinementConfig()), local_bwrap)
+    with pytest.raises(ConfinementDeniedError, match="trusted executable"):
+        await _launcher(ws, bwrap_path=local_bwrap).run(
+            "touch started", cwd=ws, deadline=_deadline()
+        )
+    assert not (ws / "started").exists()
+
+
 async def test_actual_taped_replay_never_touches_state_or_runs_payload(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1311,7 +1457,7 @@ async def test_actual_taped_replay_never_touches_state_or_runs_payload(
         tmp_path / "tape.nemotrace",
         profile="replay",
         provenance=HostProvenance(),
-        vault_passphrase="confinement-test",
+        vault_passphrase="confinement-test",  # noqa: S106 - ephemeral test archive
     )
     runtime = WorkflowRuntime(
         manifest=manifest, tools=ToolRegistry([run_shell]), stage_executor=_CallShell()

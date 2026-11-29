@@ -16,7 +16,7 @@ import re
 import signal
 import socket
 import stat
-from collections.abc import Awaitable, Mapping, Sequence
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,7 +26,7 @@ from .errors import ConfinementDeniedError, ConfinementError, ConfinementUnavail
 from .subjects import Nm1Error, walk_tree_metadata
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Awaitable, Generator, Mapping, Sequence
 
     from .subjects import SubjectProvider
 
@@ -39,9 +39,17 @@ IFS= read -r tok || exit 125
 _SHELL_EXEC = 'exec /bin/sh -c -- "$1" </dev/null'
 _TRUSTED_EXEC = 'exec "$@" </dev/null'
 _OUTPUT_LIMIT = 200_000
+_INFO_LIMIT = 4096
+_SYMLINK_LIMIT = 40
 _TOP_LEVEL_LIBS = ("bin", "sbin", "lib", "lib64", "lib32", "libx32")
-_SPECIAL = (Path("/proc"), Path("/dev"), Path("/tmp"))
-_BASE_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8"}
+_PRIVATE_TMP = "/tmp"  # noqa: S108 - sandbox tmpfs path, not a host temporary file
+_SPECIAL = (Path("/proc"), Path("/dev"), Path(_PRIVATE_TMP))
+_BASE_ENV = {
+    "PATH": "/usr/bin:/bin",
+    "HOME": _PRIVATE_TMP,
+    "TMPDIR": _PRIVATE_TMP,
+    "LANG": "C.UTF-8",
+}
 
 
 def _default_state_dir() -> Path:
@@ -63,8 +71,12 @@ class ConfinementConfig:
         if self.mode not in {"on", "off"}:
             msg = "confinement mode must be 'on' or 'off'"
             raise ValueError(msg)
-        for name in ("writable_roots", "ro_paths", "env_allowlist"):
-            object.__setattr__(self, name, tuple(getattr(self, name)))
+        object.__setattr__(self, "writable_roots", tuple(Path(p) for p in self.writable_roots))
+        object.__setattr__(self, "ro_paths", tuple(Path(p) for p in self.ro_paths))
+        object.__setattr__(self, "env_allowlist", tuple(self.env_allowlist))
+        object.__setattr__(self, "state_dir", Path(self.state_dir))
+        if self.bwrap_path is not None:
+            object.__setattr__(self, "bwrap_path", Path(self.bwrap_path))
 
 
 @dataclass(frozen=True)
@@ -177,40 +189,52 @@ def _base_mounts(host_root: Path = Path("/")) -> tuple[_Mount, ...]:
         except FileNotFoundError:
             continue
         if stat.S_ISLNK(info.st_mode):
-            mounts.append(_Mount("--symlink", target, os.readlink(host_path)))
+            link = os.readlink(host_path)  # noqa: PTH115 - pass exact symlink text to bwrap
+            mounts.append(_Mount("--symlink", target, link))
         elif stat.S_ISDIR(info.st_mode):
             mounts.append(_Mount("--ro-bind", target, target))
         else:
             msg = f"unexpected base entry: {host_path}"
             raise _refuse(msg)
-    mounts.extend(_Mount(op, path) for op, path in zip(("--proc", "--dev", "--tmpfs"), _SPECIAL))
+    mounts.extend(
+        _Mount(op, path) for op, path in zip(("--proc", "--dev", "--tmpfs"), _SPECIAL, strict=True)
+    )
     return tuple(mounts)
+
+
+def declared_exposed_roots(config: ConfinementConfig, grants: Sequence[Path]) -> tuple[Path, ...]:
+    """Host sources known before a run; adapter binds are validated at launch."""
+    return (
+        *grants,
+        *config.writable_roots,
+        *config.ro_paths,
+        *(mount.target for mount in _base_mounts() if mount.option == "--ro-bind"),
+    )
 
 
 def _check_trusted_gate(base: tuple[_Mount, ...], binds: tuple[Path, ...]) -> None:
     """Follow the gate interpreter's exact sandbox path using only base mounts."""
     symlinks = {m.target: m.source for m in base if m.option == "--symlink"}
-    todo = list(Path("/bin/sh").parts[1:])
+    todo = deque(Path("/bin/sh").parts[1:])
     current = Path("/")
     followed = 0
     while todo:
-        part, *todo = todo
-        path = current / part
+        path = current / todo.popleft()
         if path in symlinks:
             link = Path(str(symlinks[path]))
         elif any(_contains(root, path) for root in binds):
             if not stat.S_ISLNK(path.lstat().st_mode):
                 current = path
                 continue
-            link = Path(os.readlink(path))
+            link = path.readlink()
         else:
             msg = f"gate interpreter is not provided by the trusted base: {path}"
             raise _refuse(msg)
         followed += 1
-        if followed > 40 or ".." in link.parts:
+        if followed > _SYMLINK_LIMIT or ".." in link.parts:
             msg = f"unverifiable gate interpreter symlink: {path}"
             raise _refuse(msg)
-        todo = [*(current / link).parts[1:], *todo]
+        todo.extendleft(reversed((current / link).parts[1:]))
         current = Path("/")
     if not current.is_file() or not os.access(current, os.X_OK):
         msg = f"gate interpreter is not executable: {current}"
@@ -272,7 +296,8 @@ class MountPlan:
                     for ancestor in guard.parents:
                         if ancestor == grant:
                             break
-                        if ancestor not in pins and not any(_contains(g, ancestor) for g in guards):
+                        readonly = any(_contains(g, ancestor) for g in guards)
+                        if ancestor not in pins and not readonly:
                             msg = f"unprotected ancestor: {ancestor}"
                             raise _refuse(msg)
 
@@ -338,6 +363,9 @@ def _build_mount_plan(
         excluded = (*excluded, *(path for path, info in destinations.items() if info is not None))
         for p in excluded:
             _inspect(p)
+            if _overlaps(p, verifier):
+                msg = f"session bind overlaps a path excluded from the verifier: {p}"
+                raise _refuse(msg)
             if any(_overlaps(p, source) for source in ro_sources):
                 msg = f"read-only bind overlaps a path excluded from the verifier: {p}"
                 raise _refuse(msg)
@@ -415,8 +443,15 @@ def _resolve_bwrap(config: ConfinementConfig) -> Path:
             msg = "bubblewrap path must be absolute"
             raise ConfinementUnavailableError(msg)
         try:
-            resolved = path.resolve(strict=True)
-            info = resolved.stat()
+            if config.bwrap_path is not None:
+                # A configured symlink chain could include a mutable grant
+                # component even when its first and last paths are trusted.
+                resolved, info = _inspect(path)
+                if info is None:
+                    continue
+            else:
+                resolved = path.resolve(strict=True)
+                info = resolved.stat()
         except FileNotFoundError:
             continue
         if (
@@ -451,7 +486,7 @@ def _unverified(path: Path) -> ConfinementError:
 
 
 @contextmanager
-def _directory_fd(path: Path) -> Iterator[int]:
+def _directory_fd(path: Path) -> Generator[int, None, None]:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         yield fd
@@ -467,7 +502,7 @@ class PlaceholderJournal:
         self._entries: dict[Path, _Placeholder] = {}
 
     @contextmanager
-    def _state_fd(self, *, create: bool = False) -> Iterator[int]:
+    def _state_fd(self, *, create: bool = False) -> Generator[int, None, None]:
         first_missing, info = _inspect(self.state_dir)
         if info is None and create:
             self.state_dir.mkdir(mode=_STATE_MODE, parents=True)
@@ -486,7 +521,7 @@ class PlaceholderJournal:
                     and (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)
                 )
             ):
-                msg = f"journal state directory must be owned by the uid with mode 0700: {self.state_dir}"
+                msg = f"journal state directory must be uid-owned and mode 0700: {self.state_dir}"
                 raise _refuse(msg)
             yield fd
 
@@ -510,17 +545,17 @@ class PlaceholderJournal:
             records: object = json.load(f)
         if not isinstance(records, list):
             msg = "placeholder journal must be an array"
-            raise ValueError(msg)
+            raise TypeError(msg)
         entries: dict[Path, _Placeholder] = {}
         for item in cast("list[object]", records):
             if not isinstance(item, dict):
                 msg = "invalid placeholder journal entry"
-                raise ValueError(msg)
+                raise TypeError(msg)
             record = cast("dict[str, object]", item)
             value = record.get("path")
             if not isinstance(value, str):
                 msg = "placeholder journal entry has no path"
-                raise ValueError(msg)
+                raise TypeError(msg)
             path = Path(value)
             if path in entries:
                 raise _unverified(path)
@@ -574,7 +609,7 @@ class PlaceholderJournal:
                     self._verify_record_file(temp)
                     os.unlink(_JOURNAL_TEMP, dir_fd=state_fd)
                     os.fsync(state_fd)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             msg = f"cannot read placeholder journal at {self.state_dir}: {exc}"
             raise ConfinementError(msg) from exc
         for entry in tuple(self._entries.values()):
@@ -589,7 +624,7 @@ class PlaceholderJournal:
     def _inspect_entry(path: Path) -> os.stat_result | None:
         try:
             return _inspect(path)[1]
-        except (ConfinementError, OSError) as exc:
+        except (ConfinementError, OSError, ValueError) as exc:
             raise _unverified(path) from exc
 
     @property
@@ -650,6 +685,9 @@ class LaunchResult:
     truncated: bool
 
 
+ObservedMode = Literal["bwrap", "host-handler", "denied", "unconfined"]
+
+
 @dataclass
 class CallModeRecord:
     opted_out: bool = False
@@ -666,7 +704,7 @@ class CallModeRecord:
             self.failure = exc
 
     @property
-    def mode(self) -> Literal["bwrap", "host-handler", "denied", "unconfined"]:
+    def mode(self) -> ObservedMode:
         if self.opted_out:
             return "unconfined"
         if self.denial is not None:
@@ -708,10 +746,14 @@ async def _settle(work: Awaitable[_T]) -> _T:
             await asyncio.shield(task)
         except asyncio.CancelledError as exc:
             cancelled = exc
-    result = task.result()
+        except BaseException:
+            # The work failed; retrieve its exception below.
+            break
     if cancelled is not None:
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            cancelled.add_note(f"confinement teardown failed: {exc!r}")
         raise cancelled
-    return result
+    return task.result()
 
 
 async def _readable(fd: int) -> None:
@@ -733,24 +775,25 @@ async def _read_info(fd: int) -> int:
     data = bytearray()
     while True:
         try:
-            chunk = os.read(fd, 4097 - len(data))
+            chunk = os.read(fd, _INFO_LIMIT + 1 - len(data))
         except BlockingIOError:
             await _readable(fd)
             continue
         if not chunk:
             break
         data += chunk
-        if len(data) > 4096:
+        if len(data) > _INFO_LIMIT:
             msg = "oversized bubblewrap info record"
             raise ConfinementDeniedError(msg)
     try:
-        pid = json.loads(data)["child-pid"]
-        if type(pid) is not int or pid <= 1:
-            msg = "invalid sandbox init PID"
-            raise ValueError(msg)
-    except (ValueError, KeyError, TypeError) as exc:
+        record: object = json.loads(data)
+    except ValueError as exc:
         msg = "missing or malformed bubblewrap info record"
         raise ConfinementDeniedError(msg) from exc
+    pid = cast("dict[str, object]", record).get("child-pid") if isinstance(record, dict) else None
+    if type(pid) is not int or pid <= 1:
+        msg = "missing or malformed bubblewrap info record (invalid init pid)"
+        raise ConfinementDeniedError(msg)
     return pid
 
 
@@ -779,28 +822,37 @@ async def _authorize(control: socket.socket, deadline: float) -> None:
         raise ConfinementDeniedError(msg)
 
 
+def _verify_init_origin(pid: int, outer_pid: int) -> None:
+    # Reject a stale/reused child PID rather than signal an unrelated
+    # process. bwrap may have intermediate parent processes.
+    if pid == outer_pid:
+        msg = "bubblewrap info PID refers to the outer supervisor"
+        raise ConfinementDeniedError(msg)
+    parent = pid
+    visited: set[int] = set()
+    while parent != outer_pid:
+        visited.add(parent)
+        status = Path(f"/proc/{parent}/status").read_text()
+        if parent == pid:
+            ns = re.search(r"^NSpid:[ \t]+(.+)$", status, re.MULTILINE)
+            if ns is None or ns[1].split()[-1:] != ["1"]:
+                msg = "bubblewrap info PID is not a namespace init"
+                raise ConfinementDeniedError(msg)
+        match = re.search(r"^PPid:[ \t]+([0-9]+)$", status, re.MULTILINE)
+        parent = int(match[1]) if match is not None else 0
+        if parent <= 1 or parent in visited:
+            msg = "bubblewrap info PID is not a descendant of bwrap"
+            raise ConfinementDeniedError(msg)
+
+
 def _open_init_pidfd(pid: int, outer_pid: int) -> int:
     fd = os.pidfd_open(pid)
     try:
-        # Reject a stale/reused child PID rather than signal an unrelated
-        # process. bwrap may have one or more intermediate parent processes.
-        parent = pid
-        while parent != outer_pid:
-            status = Path(f"/proc/{parent}/status").read_text()
-            if parent == pid:
-                ns = re.search(r"^NSpid:\s+(.+)$", status, re.MULTILINE)
-                if ns is None or ns[1].split()[-1] != "1":
-                    msg = "bubblewrap info PID is not a namespace init"
-                    raise ConfinementDeniedError(msg)
-            match = re.search(r"^PPid:\s+([0-9]+)$", status, re.MULTILINE)
-            if match is None or not 1 < int(match[1]) < 2**31 or int(match[1]) == parent:
-                msg = "bubblewrap info PID is not a descendant of bwrap"
-                raise ConfinementDeniedError(msg)
-            parent = int(match[1])
-        return fd
+        _verify_init_origin(pid, outer_pid)
     except BaseException:
         os.close(fd)
         raise
+    return fd
 
 
 @dataclass
@@ -820,6 +872,7 @@ async def _supervise(
 ) -> LaunchResult:
     output = _Output()
     released = timed_out = confirmed = False
+    interrupted: asyncio.CancelledError | None = None
     init_fd: int | None = None
     spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
     proc: asyncio.subprocess.Process | None = None
@@ -848,11 +901,10 @@ async def _supervise(
                 asyncio.create_task(output.drain(child.stderr, output.stderr)),
             )
 
-    async def confirm() -> None:
+    async def confirm(child: asyncio.subprocess.Process) -> None:
         if init_fd is not None:
             await _readable(init_fd)
-        assert proc is not None
-        await proc.wait()
+        await child.wait()
         await asyncio.gather(*(asyncio.shield(drain) for drain in drains))
         ownership.needs_confirmation = False
 
@@ -876,16 +928,16 @@ async def _supervise(
         except OSError as exc:
             # Unexpected signaling failure is not permission to abandon an
             # authorized process. Wait for the kernel to confirm exit anyway.
-            await confirm()
+            await confirm(proc)
             msg = f"could not terminate bubblewrap: {exc}"
             raise ConfinementError(msg) from exc
-        await confirm()
+        await confirm(proc)
 
     try:
         async with asyncio.timeout_at(deadline):
             if asyncio.get_running_loop().time() >= deadline:
-                raise TimeoutError
-            control.setblocking(False)
+                raise TimeoutError  # noqa: TRY301 - same deadline as the async setup below
+            control.setblocking(False)  # noqa: FBT003 - positional-only socket method
             info_r, info_w = os.pipe2(os.O_CLOEXEC)
             os.set_blocking(info_r, False)
             # Place --info-fd before the command, never among payload args.
@@ -909,15 +961,20 @@ async def _supervise(
             )
             await spawned()
             init_pid = await _read_info(info_r)
-            assert proc is not None
+            os.close(info_r)
+            info_r = None
+            assert proc is not None  # noqa: S101 - populated by successful spawn
             init_fd = _open_init_pidfd(init_pid, proc.pid)
             await _wait_ready(control)
             await _authorize(control, deadline)
             released = True
             mode.launches += 1
             control.close()
-            await confirm()
+            await confirm(proc)
             confirmed = True
+    except asyncio.CancelledError as exc:
+        interrupted = exc
+        raise
     except TimeoutError as exc:
         if not released:
             msg = "bubblewrap setup deadline expired before authorization"
@@ -934,13 +991,23 @@ async def _supervise(
         try:
             if not confirmed:
                 await _settle(terminate_and_confirm())
+        except asyncio.CancelledError:
+            if ownership.needs_confirmation:
+                mode.fail(ConfinementError("shell teardown could not be confirmed"))
+            raise
+        except Exception as exc:
+            if interrupted is None:
+                raise
+            failure = ConfinementError(f"could not confirm shell teardown: {exc}")
+            mode.fail(failure)
+            interrupted.add_note(str(failure))
         finally:
             close_spawn_fds()
             if info_r is not None:
                 os.close(info_r)
             if init_fd is not None:
                 os.close(init_fd)
-    assert proc is not None
+    assert proc is not None  # noqa: S101 - only authorized launches return a result
     return LaunchResult(
         None if timed_out else proc.returncode,
         "".join(output.stdout),
@@ -1011,13 +1078,7 @@ class RunConfinement:
             return cls()
         try:
             _inspect(config.state_dir)
-            exposed = (
-                *grants,
-                *config.writable_roots,
-                *config.ro_paths,
-                *(mount.target for mount in _base_mounts() if mount.option == "--ro-bind"),
-            )
-            for path in exposed:
+            for path in declared_exposed_roots(config, grants):
                 if _overlaps(config.state_dir, Path(path).resolve()):
                     msg = f"journal state directory overlaps an exposed tree: {config.state_dir}"
                     raise _refuse(msg)
@@ -1056,7 +1117,7 @@ class ConfinedLauncher:
         self._mode = mode
 
     @property
-    def observed_mode(self) -> str:
+    def observed_mode(self) -> ObservedMode:
         return self._mode.mode
 
     @classmethod
@@ -1180,16 +1241,26 @@ class ConfinedLauncher:
             raise _refuse(msg)
         created: list[Path] = []
         ownership = _LaunchOwnership()
+        interrupted: asyncio.CancelledError | None = None
         try:
             if journal is not None:
                 for path in placeholders:
                     journal.create(path)
                     created.append(path)
             return await _supervise(bwrap, args, gate_argv, deadline, self._mode, ownership)
+        except asyncio.CancelledError as exc:
+            interrupted = exc
+            raise
         except ConfinementDeniedError as exc:
             self._mode.fail(exc)
             raise
         finally:
             if not ownership.needs_confirmation and journal is not None:
-                for path in reversed(created):
-                    journal.remove(path)
+                try:
+                    for path in reversed(created):
+                        journal.remove(path)
+                except ConfinementError as exc:
+                    if interrupted is None:
+                        raise
+                    self._mode.fail(exc)
+                    interrupted.add_note(str(exc))

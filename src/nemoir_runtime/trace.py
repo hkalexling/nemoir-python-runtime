@@ -1356,6 +1356,13 @@ class TraceRecorder:
         entries = self._build_entries(status)
         self._final_scan(entries)
         out = self._config.path
+        if not self._partial_marker_enabled:
+            # The payload could have changed an exposed parent. Do not let
+            # an archive configured inside a grant redirect host-side output.
+            parent = out.absolute().parent
+            if ".." in parent.parts or any(p.is_symlink() for p in (parent, *parent.parents)):
+                msg = "exposed trace archive has an ambiguous or symlinked output parent"
+                raise TraceError(msg)
         self._write_archive(out, entries)
         self._remove_partial_marker()
         return out
@@ -1548,7 +1555,9 @@ class TraceRecorder:
         """Capture a tool failure's stable error taxonomy (no message)."""
         self._require_begun()
         code, type_name = (
-            ("cancelled", "Cancelled") if isinstance(exc, asyncio.CancelledError) else stable_error(exc)
+            ("cancelled", "Cancelled")
+            if isinstance(exc, asyncio.CancelledError)
+            else stable_error(exc)
         )
         self._tool_errors[tool_call_id] = (code, type_name)
         if not self._vault_enabled:
@@ -3422,18 +3431,23 @@ def _write_zip_archive(path: Path, entries: Mapping[str, bytes]) -> None:
     path = Path(path)
     if path.parent != Path() and str(path.parent):
         path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    tmp = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
+    created = False
     try:
-        with zipfile.ZipFile(tmp, "w") as archive:
-            for name in sorted(entries):
-                archive.writestr(_zip_info(name), entries[name], compresslevel=ZIP_DEFLATE_LEVEL)
+        # Exclusive creation even for an archive deliberately placed inside
+        # an exposed workspace. Do not reopen a model-writable path with "w".
+        with tmp.open("xb") as stream:
+            created = True
+            with zipfile.ZipFile(stream, "w") as archive:
+                for name in sorted(entries):
+                    archive.writestr(
+                        _zip_info(name), entries[name], compresslevel=ZIP_DEFLATE_LEVEL
+                    )
         tmp.replace(path)
     finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
+        if created:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
 def write_trace_archive(path: str | Path, entries: Mapping[str, bytes]) -> None:

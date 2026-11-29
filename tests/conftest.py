@@ -9,7 +9,7 @@ from nemoir_runtime.tools import Tool, ToolContext, ToolRegistry
 
 
 @pytest.fixture(autouse=True)  # type: ignore[reportUnknownMemberType,reportUntypedFunctionDecorator]
-def _isolate_confinement_state(
+def isolate_confinement_state(
     tmp_path_factory: pytest.TempPathFactory,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
