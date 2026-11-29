@@ -174,9 +174,14 @@ Host code can set `WorkflowRuntime(..., confinement=ConfinementConfig(mode="off"
 (import `ConfinementConfig` from `nemoir_runtime`). Generated hosts can set
 `NEMOIR_SHELL_CONFINEMENT=off` before constructing the runtime; explicit
 configuration takes precedence. Opting out restores legacy **unconfined**
-behavior. The run records it in its archive, or warns once on stderr if no
-archive is recorded. Workflow inputs and run options cannot select this mode.
-Taped replay does not start processes or require bubblewrap.
+behavior for the official shell handlers. Trusted adapters using
+`ToolContext.launcher.run_trusted(...)` still execute the program directly in
+this mode, including when they supply extra environment variables. A missing
+program raises `RuntimeError` (`failed to spawn process`) rather than
+returning exit status 127. The run records opt-out in its archive, or warns
+once on stderr if no archive is recorded. Workflow inputs and run options
+cannot select this mode. Taped replay does not start processes or require
+bubblewrap.
 
 `ConfinementConfig` supports trusted writable roots, read-only extras, an
 environment allowlist, and shared networking. Without explicit configuration,
