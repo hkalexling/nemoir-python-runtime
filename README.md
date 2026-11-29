@@ -194,7 +194,7 @@ bubblewrap.
 | `state_dir` | `None` | Private placeholder journal directory. Defaults to `$XDG_STATE_HOME/nemoir` or `~/.local/state/nemoir`; keep it outside mounted trees. |
 | `writable_roots` | `()` | Extra writable host directories. A snapshot verifier instead gets only its session as a writable grant. |
 | `ro_paths` | `()` | Extra host paths to mount read-only, subject to overlap checks. |
-| `env_allowlist` | `()` | Names of host environment variables to pass to the payload, subject to unsafe-name checks. |
+| `env_allowlist` | `()` | Copy present, permitted host variables into the payload environment. Then set `PWD` to the payload cwd and apply any trusted `run_trusted` environment overrides. |
 | `share_net` | `False` | Set to `True` to share the host network namespace instead of unsharing it. |
 
 Without explicit configuration, `NEMOIR_SHELL_RO_PATHS` uses the OS path
@@ -247,9 +247,11 @@ All three errors below are exported from `nemoir_runtime` and carry diagnostic
 | `ConfinementDeniedError` (`ConfinementError`) | A launch is refused during validation or setup (including an unavailable probe discovered at launch), or the authorized program fails to execute. |
 
 An adapter cannot turn a denied launch into a successful call by catching the
-error. Cancellation still propagates as cancellation if the adapter re-raises
-it; a known refusal remains recorded even if cancellation interrupts its
-teardown.
+error. If cancellation wins during teardown, a refusal already established by
+launch setup, an exec-error frame, or the availability probe remains recorded as
+`denied`. The failure event still reports cancellation if the adapter lets it
+propagate; if the adapter catches it and returns, the call raises the recorded
+denial. Cancellation alone does not establish a refusal.
 
 #### Trace labels and archive markers
 
