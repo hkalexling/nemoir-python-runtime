@@ -65,6 +65,11 @@ for name in os.listdir('/proc/self/fd'):
         except OSError as error:
             if error.errno != errno.EBADF:
                 raise
+# An interpreter missing a required primitive is a startup failure, never
+# a gate that claims readiness and then fails before exec.
+spawn_exec = os.posix_spawn
+exit_status = os.waitstatus_to_exitcode
+actions = [(os.POSIX_SPAWN_OPEN, 0, '/dev/null', os.O_RDONLY, 0)]
 os.write(0, b"NEMOIR-READY\n")
 expected = b"NEMOIR-GO\n"
 frame = bytearray()
@@ -82,16 +87,15 @@ cwd, count = sys.argv[1:3]
 end = 3 + int(count)
 env = dict(entry.split('=', 1) for entry in sys.argv[3:end])
 argv = sys.argv[end:]
-actions = [(os.POSIX_SPAWN_OPEN, 0, '/dev/null', os.O_RDONLY, 0)]
 
 def spawn():
     program = argv[0]
     if '/' in program:
-        return os.posix_spawn(program, argv, env, file_actions=actions)
+        return spawn_exec(program, argv, env, file_actions=actions)
     failure = FileNotFoundError(errno.ENOENT, 'program not found')
     for directory in os.get_exec_path(env):
         try:
-            return os.posix_spawn(os.path.join(directory, program), argv, env, file_actions=actions)
+            return spawn_exec(os.path.join(directory, program), argv, env, file_actions=actions)
         except (FileNotFoundError, NotADirectoryError):
             continue
         except PermissionError as error:
@@ -105,7 +109,7 @@ except OSError as error:
     os.write(0, b'E' + error.errno.to_bytes(4, 'big', signed=True))
 else:
     _, status = os.waitpid(pid, 0)
-    os.write(0, b'S' + os.waitstatus_to_exitcode(status).to_bytes(4, 'big', signed=True))
+    os.write(0, b'S' + exit_status(status).to_bytes(4, 'big', signed=True))
 """
 _SHELL_EXEC = ("/bin/sh", "-c", "--")
 _STATUS_BYTES = 5

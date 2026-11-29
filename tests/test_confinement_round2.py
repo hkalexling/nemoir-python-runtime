@@ -377,6 +377,38 @@ async def test_preflight_rechecks_gate_even_when_bwrap_is_cached(
     assert calls == [selection.require()] * 2
 
 
+async def test_gate_missing_spawn_primitive_denies_before_ready(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    marker = "spawn_exec = os.posix_spawn"
+    assert marker in confine._GATE
+    monkeypatch.setattr(
+        confine, "_GATE", confine._GATE.replace(marker, "del os.posix_spawn\n" + marker)
+    )
+    launcher = _launcher(tmp_path)
+    with pytest.raises(ConfinementDeniedError):
+        await launcher.run("touch started", cwd=tmp_path, deadline=_deadline())
+    assert not (tmp_path / "started").exists()
+    assert launcher.observed_mode == "denied"
+
+
+async def test_gate_searches_trusted_program_in_payload_path(tmp_path: Path) -> None:
+    support = tmp_path / "host-tools"
+    support.mkdir()
+    script = support / "nemoir-test-helper"
+    script.write_text("#!/bin/sh\nprintf 'ran' >started\n")
+    script.chmod(0o700)
+    result = await _launcher(tmp_path).run_trusted(
+        (script.name,),
+        cwd=tmp_path,
+        deadline=_deadline(),
+        env={"PATH": str(support)},
+    )
+    assert result.exit_code == 0, result.stderr
+    assert (tmp_path / "started").read_text() == "ran"
+
+
 async def test_real_setup_timer_while_gate_parked_before_go(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
