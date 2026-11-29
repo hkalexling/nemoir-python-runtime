@@ -117,6 +117,7 @@ from nemoir_runtime.trace import (
     TraceRecorder,
     resolve_recorder,
     stable_error,
+    tool_error_taxonomy,
 )
 
 if TYPE_CHECKING:
@@ -3563,7 +3564,7 @@ class WorkflowRuntime:
                             if (
                                 preserves_checked
                                 and contract_run is not None
-                                and not (confinement and confinement.has_outstanding_placeholder)
+                                and not (confinement and confinement.unsafe)
                             ):
                                 # The body failed and the run stops with its
                                 # own error; a preserved subject it changed
@@ -4607,14 +4608,20 @@ class WorkflowRuntime:
         )
         try:
             try:
-                result = await self._tools.call(capability, tool_args, ctx, tool_name=tool_name)
-            finally:
-                if launcher is not None:
-                    await launcher.aclose()
-            if mode is not None and mode.failure is not None:
-                # A trusted adapter may catch the exception, but it cannot
-                # turn a refused setup or unresolved cleanup into success.
-                raise mode.failure  # noqa: TRY301
+                try:
+                    result = await self._tools.call(capability, tool_args, ctx, tool_name=tool_name)
+                finally:
+                    if launcher is not None:
+                        await launcher.aclose()
+            except Exception as handler_error:
+                terminal = mode.terminal_error if mode is not None else None
+                if terminal is not None and terminal is not handler_error:
+                    raise terminal from handler_error
+                raise
+            if mode is not None and (terminal := mode.terminal_error) is not None:
+                # Refused setup or unresolved cleanup remains authoritative
+                # even when a trusted adapter returned or translated it.
+                raise terminal  # noqa: TRY301
         except Exception as exc:
             # The handler failed after the permits were consumed: record the
             # external outcome first, without letting a trace failure replace
@@ -4638,14 +4645,21 @@ class WorkflowRuntime:
                 # recorder failure is secondary and must not replace it
                 # (review round 3).
                 exc.add_note(f"recorder tool-error write failed: {rec_exc!r}")
-            await emitter.emit(
-                "tool_call_failed",
-                stage_id=stage.id,
-                capability=capability,
-                tool_name=resolved_name,
-                error=str(_active_exception()),
-                metadata={"confinement": mode.mode} if mode is not None else None,
-            )
+            try:
+                await emitter.emit(
+                    "tool_call_failed",
+                    stage_id=stage.id,
+                    capability=capability,
+                    tool_name=resolved_name,
+                    error=str(_active_exception()),
+                    metadata={"confinement": mode.mode} if mode is not None else None,
+                )
+            except asyncio.CancelledError:
+                raise
+            except BaseException as event_exc:
+                if mode is None or mode.terminal_error is None:
+                    raise
+                exc.add_note(f"tool_call_failed event emission failed: {event_exc!r}")
             raise
         except BaseException as exc:
             # The handler was dispatched and then the run was cancelled or
@@ -4653,19 +4667,20 @@ class WorkflowRuntime:
             # error category, never ``not_dispatched``. The outcome is
             # recorded without replacing the original exception (review
             # round 6).
+            taxonomy = tool_error_taxonomy(exc)
             self._record_permit_outcomes(
                 pending_permits,
                 effects,
                 stage_id=stage.id,
                 outcome="failed",
-                error=stable_error(exc)[0],
+                error=stable_error(exc)[0],  # preserve the existing permit ledger taxonomy
                 note_on=exc,
                 recorder=rec,
             )
             if mode is not None:
                 # Revocation and teardown precede observation, even on cancellation.
                 try:
-                    rec.record_tool_error(tool_call_id, exc)
+                    rec.record_tool_error(tool_call_id, exc, taxonomy=taxonomy)
                 except BaseException as rec_exc:
                     exc.add_note(f"recorder interrupted-tool write failed: {rec_exc!r}")
                 try:
@@ -4675,7 +4690,7 @@ class WorkflowRuntime:
                         capability=capability,
                         tool_name=resolved_name,
                         error="Interrupted shell call",
-                        metadata={"error_type": "Cancelled", "confinement": mode.mode},
+                        metadata={"error_type": taxonomy[1], "confinement": mode.mode},
                     )
                 except BaseException as event_exc:
                     exc.add_note(f"interrupted-tool event failed: {event_exc!r}")

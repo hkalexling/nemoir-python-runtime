@@ -290,6 +290,13 @@ def stable_error(exc: BaseException) -> tuple[str, str]:
     return code, type_name
 
 
+def tool_error_taxonomy(exc: BaseException) -> tuple[str, str]:
+    """Use one taxonomy for live tool failures and their archived projection."""
+    return (
+        ("cancelled", "Cancelled") if isinstance(exc, asyncio.CancelledError) else stable_error(exc)
+    )
+
+
 def _confinement_labels(kind: str, capability: object) -> frozenset[str]:
     if kind == "run_started":
         return RUN_POLICIES
@@ -1566,14 +1573,16 @@ class TraceRecorder:
             stage_visit_id=stage_visit_id or self._current_visit,
         )
 
-    def record_tool_error(self, tool_call_id: str, exc: BaseException) -> None:
+    def record_tool_error(
+        self,
+        tool_call_id: str,
+        exc: BaseException,
+        *,
+        taxonomy: tuple[str, str] | None = None,
+    ) -> None:
         """Capture a tool failure's stable error taxonomy (no message)."""
         self._require_begun()
-        code, type_name = (
-            ("cancelled", "Cancelled")
-            if isinstance(exc, asyncio.CancelledError)
-            else stable_error(exc)
-        )
+        code, type_name = taxonomy if taxonomy is not None else tool_error_taxonomy(exc)
         self._tool_errors[tool_call_id] = (code, type_name)
         if not self._vault_enabled:
             return
@@ -3249,7 +3258,13 @@ class NoOpTraceRecorder:
     def record_tool_result(self, _tool_call_id: str, _result: Any, **_kwargs: Any) -> None:
         return None
 
-    def record_tool_error(self, _tool_call_id: str, _exc: BaseException) -> None:
+    def record_tool_error(
+        self,
+        _tool_call_id: str,
+        _exc: BaseException,
+        *,
+        taxonomy: tuple[str, str] | None = None,  # noqa: ARG002 - same signature as recorder
+    ) -> None:
         return None
 
     def record_model_request(self, _model_call_id: str, _request: Any) -> None:
@@ -3451,7 +3466,7 @@ def _write_zip_archive(path: Path, entries: Mapping[str, bytes]) -> None:
     path = Path(path)
     if path.parent != Path() and str(path.parent):
         path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{uuid.uuid4().hex}")
+    tmp = path.with_name(f".nemoir-{uuid.uuid4().hex}.tmp")
     created = False
     try:
         # Exclusive creation even for an archive deliberately placed inside

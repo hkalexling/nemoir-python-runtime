@@ -153,8 +153,12 @@ deployments.
 Official `run_shell` and `run_check` use bubblewrap by default. A live workflow
 that can reach `os.shell` and registers either official handler checks availability
 before stages start. It needs Linux with unprivileged user namespaces, pidfds,
-and a bubblewrap that supports `--info-fd` and `--disable-userns`. A mediated
-setup failure raises, rather than returning a shell exit code. Trusted custom
+bubblewrap with `--info-fd` and `--disable-userns`, and a trusted system
+`/usr/bin/python3` with its standard library. The gate in the read-only system
+base authorizes an exact byte frame and returns the payload's signed wait
+status, without passing its control socket to the payload. A configured
+bubblewrap must not be writable by the runtime user or have multiple links.
+Mediated setup failure raises rather than returning a shell exit code. Trusted custom
 handlers may use `ToolContext.launcher`; subprocesses they start themselves
 are not confined. This is a direct filesystem-write and process-lifetime
 boundary, not a general host sandbox.

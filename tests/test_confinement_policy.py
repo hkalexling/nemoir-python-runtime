@@ -349,6 +349,7 @@ async def test_real_successful_preflight_caches_executable_identity_and_namespac
     monkeypatch.chdir(workspace)
     exe = tmp_path / "owned-bwrap"
     shutil.copy2(confine._resolve_bwrap(ConfinementConfig()), exe)
+    exe.chmod(0o555)
     probe = confine._probe_bwrap
     profiles: list[bool] = []
 

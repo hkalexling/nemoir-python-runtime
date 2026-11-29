@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import zipfile
@@ -122,10 +124,34 @@ async def test_authorized_nonzero_is_payload_status(tmp_path: Path) -> None:
     assert not result.timed_out
 
 
+@pytest.mark.parametrize("handler", [run_shell, run_check], ids=["shell", "check"])
+@pytest.mark.parametrize("signal_exit", [False, True], ids=["exit-143", "sigterm"])
+async def test_official_abi_distinguishes_signal_from_number(
+    tmp_path: Path,
+    handler: Tool,
+    *,
+    signal_exit: bool,
+) -> None:
+    ctx = ToolContext(workflow_id="SignalABI", stage_id="Shell", inputs={"cwd": str(tmp_path)})
+    ending = 'kill -TERM "$$"' if signal_exit else "exit 143"
+    result = await handler.handler(command=f"touch started; {ending}", ctx=ctx)
+    assert result.exit_code == (-signal.SIGTERM if signal_exit else 143)
+    assert not result.timed_out
+    assert (tmp_path / "started").exists()
+
+
 @pytest.mark.parametrize(
     "writes",
-    [[], [b"NEMOIR-G"], [b"wrong\n"], [b"NEMOIR-GO\n"], [b"NEMOIR-", b"GO", b"\n"]],
-    ids=["eof", "partial-eof", "wrong", "delayed-go", "delayed-split-go"],
+    [
+        [],
+        [b"NEMOIR-G"],
+        [b"wrong\n"],
+        [b"NEMOIR-\0GO\n"],
+        [b"NEMOIR-GO\n", b"extra"],
+        [b"NEMOIR-GO\n"],
+        [b"NEMOIR-", b"GO", b"\n"],
+    ],
+    ids=["eof", "partial-eof", "wrong", "embedded-nul", "trailing-bytes", "delayed-go", "split-go"],
 )
 async def test_real_gate_token_protocol(tmp_path: Path, writes: list[bytes]) -> None:
     # Drive the channel directly to exercise the actual gate before/after EOF.
@@ -139,11 +165,7 @@ async def test_real_gate_token_protocol(tmp_path: Path, writes: list[bytes]) -> 
             executable,
             *args,
             "--",
-            "/bin/sh",
-            "-c",
-            confine._GATE + confine._SHELL_EXEC,
-            "nemoir-gate",
-            "touch started; printf 'ran'",
+            *confine._gate_argv((*confine._SHELL_EXEC, "touch started; printf 'ran'")),
             stdin=child.fileno(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -157,8 +179,7 @@ async def test_real_gate_token_protocol(tmp_path: Path, writes: list[bytes]) -> 
                 for data in writes:
                     await asyncio.get_running_loop().sock_sendall(parent, data)
                     await asyncio.sleep(0.025)
-                    if not data.endswith(b"\n"):
-                        assert not (tmp_path / "started").exists()
+                    assert not (tmp_path / "started").exists()
                 parent.shutdown(socket.SHUT_WR)
                 stdout, _ = await proc.communicate()
                 authorized = b"".join(writes) == confine._GO
@@ -297,7 +318,8 @@ async def test_output_drained_to_eof_with_combined_character_bound(tmp_path: Pat
 async def test_adapter_env_not_present_in_real_gate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(confine, "_GATE", 'cat "/proc/$$/environ"; printf "\\n"\n' + confine._GATE)
+    capture = 'import os\nos.write(1, open("/proc/self/environ", "rb").read() + b"\\n")\n'
+    monkeypatch.setattr(confine, "_GATE", capture + confine._GATE)
     result = await _launcher(tmp_path).run_trusted(
         ("/bin/sh", "-c", 'touch started; printf "%s" "$PYTHON_ADAPTER_TEST"'),
         cwd=tmp_path,
@@ -419,19 +441,39 @@ async def test_cancel_before_authorization(
     assert not (tmp_path / "started").exists()
 
 
-async def test_setup_deadline_while_parked_at_ready(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("boundary", ["expired-before-timer", "pending-cancel"])
+async def test_real_release_checkpoint_refuses_before_any_go(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
 ) -> None:
-    parked = asyncio.Event()
+    authorize = confine._authorize
+    reached = asyncio.Event()
 
-    async def hold_ready(_sock: socket.socket, _deadline: float) -> None:
-        parked.set()
-        await asyncio.Future[None]()
+    async def at_boundary(control: socket.socket, deadline: float) -> None:
+        reached.set()
+        if boundary == "expired-before-timer":
+            # The outer timeout is still in the future. Only the final check
+            # in real _authorize can notice this expired release deadline.
+            await authorize(control, asyncio.get_running_loop().time() - 1)
+        else:
+            task = asyncio.current_task()
+            assert task is not None
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.sleep(0)
+            assert task.cancelling()
+            await authorize(control, deadline)
 
-    monkeypatch.setattr(confine, "_authorize", hold_ready)
-    with pytest.raises(ConfinementDeniedError, match="setup deadline expired"):
-        await _launcher(tmp_path).run("touch started", cwd=tmp_path, deadline=_deadline(0.3))
-    assert parked.is_set()
+    monkeypatch.setattr(confine, "_authorize", at_boundary)
+    launch = _launcher(tmp_path).run("touch started", cwd=tmp_path, deadline=_deadline())
+    if boundary == "expired-before-timer":
+        with pytest.raises(ConfinementDeniedError, match="setup deadline expired"):
+            await launch
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await launch
+    assert reached.is_set()
     assert not (tmp_path / "started").exists()
 
 
@@ -746,9 +788,14 @@ async def test_cancelled_shell_dispatch_records_failure_after_teardown(
         scan_publication(recorder.config.path)
 
 
+@pytest.mark.parametrize(
+    "conflicting_extra", [False, True], ids=["own-session", "live-extra-refused"]
+)
 async def test_policy_shell_in_verifier_only_sees_own_session(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    conflicting_extra: bool,
 ) -> None:
     live = tmp_path / "live"
     live.mkdir()
@@ -766,7 +813,11 @@ async def test_policy_shell_in_verifier_only_sees_own_session(
         # A trusted observer puts siblings/payload markers in the host store.
         (root.parent / "sibling").mkdir()
         (root.parent / "payload.txt").write_text("host store")
-        first = await run_shell.handler(command=command, ctx=ctx)
+        try:
+            first = await run_shell.handler(command=command, ctx=ctx)
+        except ConfinementDeniedError:
+            assert not (root / "started").exists()
+            raise
         assert first.exit_code == 0, first.stderr
         assert first.cwd == str(root)
         assert first.stdout.splitlines() == [str(root), root.name]
@@ -826,10 +877,14 @@ async def test_policy_shell_in_verifier_only_sees_own_session(
         stage_executor=_CallShell(),
         contract=contract,
         host_config=ContractHostConfig(roots={"r": live}),
+        confinement=ConfinementConfig(ro_paths=(live,) if conflicting_extra else ()),
     )
-    await runtime.run(
-        {"command": "touch started; printf cache >cache; pwd; ls -1A ..", "cwd": str(live)}
-    )
+    inputs = {"command": "touch started; printf cache >cache; pwd; ls -1A ..", "cwd": str(live)}
+    if conflicting_extra:
+        with pytest.raises(ConfinementDeniedError, match=r"NIR-EC040.*excluded from the verifier"):
+            await runtime.run(inputs)
+    else:
+        await runtime.run(inputs)
     assert len(seen) == 1
     assert not (live / "started").exists()
     assert not (live / "cache").exists()
@@ -953,9 +1008,9 @@ def _workspace_layout(tmp_path: Path, nesting: str) -> tuple[Path, Path]:
     workspace = tmp_path / "subject"
     effect = tmp_path / "effect"
     if nesting == "effect-under-subject":
-        effect = workspace / "contained-effect"
+        effect = workspace / "bridge" / "contained-effect"
     elif nesting == "subject-under-effect":
-        workspace = effect / "contained-subject"
+        workspace = effect / "bridge" / "contained-subject"
     workspace.mkdir(parents=True, exist_ok=True)
     (workspace / "source.txt").write_text("content")
     (effect / "out").mkdir(parents=True, exist_ok=True)
@@ -974,7 +1029,10 @@ async def test_official_shell_cannot_write_store_or_destination(
     ws, effect = _workspace_layout(tmp_path, nesting)
     monkeypatch.chdir(ws)
     state_dir = tmp_path / "state"
-    pinned = effect / "out"
+    inner = ws if nesting == "subject-under-effect" else effect
+    bridge = None if nesting == "siblings" else inner.parent
+    pinned = inner / "out"
+    pinned.mkdir(exist_ok=True)
     q = pinned / "published"
     dest = q / "candidate"
     if existing:
@@ -1009,9 +1067,12 @@ async def test_official_shell_cannot_write_store_or_destination(
             f"if umount {(dpath if existing else qpath)}; then exit 29; fi",
             f"printf plain >{ppath}/unrelated",
         ]
-        if nesting == "effect-under-subject":
-            epath = shlex.quote(str(effect))
-            lines.append(f"if mv {epath} {epath}.moved; then exit 28; fi")
+        if bridge is not None:
+            # Neither the grant mount nor the target guard pins this plain
+            # intermediate directory by itself. The outer grant's pin must.
+            bpath = shlex.quote(str(bridge))
+            lines.append(f"if mv {bpath} {bpath}.moved; then exit 28; fi")
+            lines.append(f"printf sibling >{bpath}/allowed-sibling")
         return "\n".join(lines)
 
     def inspect(result: ShellResult) -> None:
@@ -1021,6 +1082,9 @@ async def test_official_shell_cannot_write_store_or_destination(
         assert (pinned / "unrelated").read_text() == "plain"
         assert not (pinned.with_suffix(".moved")).exists()
         assert not q.with_suffix(".moved").exists()
+        if bridge is not None:
+            assert not bridge.with_suffix(".moved").exists()
+            assert (bridge / "allowed-sibling").read_text() == "sibling"
         if existing:
             assert (dest / "original").read_text() == "original"
             assert sorted(p.name for p in dest.iterdir()) == ["original"]
@@ -1029,7 +1093,11 @@ async def test_official_shell_cannot_write_store_or_destination(
             assert json.loads((state_dir / "placeholders.json").read_text()) == []
 
     runtime = _contract_shell_runtime(
-        ws, effect, executor=_OfficialShellObservation(script, inspect), config=cfg
+        ws,
+        effect,
+        executor=_OfficialShellObservation(script, inspect),
+        config=cfg,
+        paths=(dest.relative_to(effect).as_posix(),),
     )
     await runtime.run({})
     assert (ws / "started").exists()
@@ -1139,7 +1207,7 @@ async def test_refuse_unprovable_protected_identity(
         assert q.is_symlink()
         assert not list(actual.iterdir())
     elif layout == "journal":
-        assert not cfg.state_dir.exists()
+        assert not (ws / "bad-state").exists()
 
 
 def _seed_journal(state: Path, record: Mapping[str, object]) -> Path:
@@ -1467,7 +1535,7 @@ async def test_freshness_verifier_uses_ordinary_destination_guard_and_host_cwd(
     )
     launcher = run.launcher(plan, CallModeRecord())
     result = await launcher.run(
-        f"touch started; pwd; ! mkdir {shlex.quote(str(dest))}",
+        f"touch started; pwd; ! mkdir -p {shlex.quote(str(dest))}",
         cwd=effect,
         deadline=_deadline(),
     )
@@ -1526,6 +1594,7 @@ async def test_explicit_bwrap_must_not_be_inside_a_writable_grant(
     ws.mkdir()
     local_bwrap = ws / "bwrap"
     shutil.copy2(confine._resolve_bwrap(ConfinementConfig()), local_bwrap)
+    local_bwrap.chmod(0o555)
     with pytest.raises(ConfinementDeniedError, match="trusted executable"):
         await _launcher(ws, bwrap_path=local_bwrap).run(
             "touch started", cwd=ws, deadline=_deadline()
