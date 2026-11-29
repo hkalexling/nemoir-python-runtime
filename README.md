@@ -276,9 +276,10 @@ means it observed no payload authorization or refusal; `denied` records a
 refusal; `unconfined` records host opt-out. On interruption the observed label
 is best effort: `denied` if a denial was recorded by the time the call fails,
 otherwise what had been observed up to then. These labels are not attestation
-or proof that a handler used no other subprocesses. Older consumers with a
-fixed metadata allowlist (including the current Web runtime) reject archives
-with the new field until updated.
+or proof that a handler used no other subprocesses. Older readers that
+enforce a closed metadata key list may reject labeled archives. The current Web
+runtime verifies these archives, but its publication scanner refuses to
+republish them until its allowlist is updated.
 
 A confined live run can still write its final archive to an exposed tree, but
 if the sibling `.partial` marker would be in a declared exposed tree, the runtime
