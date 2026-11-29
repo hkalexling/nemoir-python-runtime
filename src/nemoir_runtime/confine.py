@@ -1163,9 +1163,13 @@ class _PayloadStatus:
         self.frame.extend(part)
         if self.frame.startswith(b"E") and (self.complete or len(self.frame) == _STATUS_BYTES):
             if (value := self.exec_errno) is None:
-                self.denial = _refuse("authorized shell returned an invalid exec-error frame")
+                self.denial = ConfinementDeniedError(
+                    "authorized shell returned an invalid exec-error frame"
+                )
             elif self.denial is None:
-                self.denial = _refuse(f"authorized program did not execute: {os.strerror(value)}")
+                self.denial = ConfinementDeniedError(
+                    f"authorized program did not execute: {os.strerror(value)}"
+                )
 
 
 async def _read_payload_status(control: socket.socket, status: _PayloadStatus) -> int:
@@ -1507,7 +1511,9 @@ async def _supervise(
                 try:
                     status.read(control)
                 except OSError as exc:
-                    status.denial = _refuse(f"could not validate exec-error frame EOF: {exc}")
+                    status.denial = ConfinementDeniedError(
+                        f"could not validate exec-error frame EOF: {exc}"
+                    )
                 finally:
                     control.close()
                 if status.denial is not None:
@@ -1888,6 +1894,11 @@ class ConfinedLauncher:
                 if environment:
                     payload_env.update(environment)
                 argv = (*_SHELL_EXEC, *trailing) if use_shell else trailing
+                # Custom adapters and standalone callers may not have run preflight.
+                async with asyncio.timeout_at(deadline):
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise TimeoutError
+                    await require_bwrap_available(selection, self._plan.config, mount_plan.grants)
                 return await self._run_mounted(
                     bwrap,
                     args,
@@ -1901,7 +1912,11 @@ class ConfinedLauncher:
             denial = ConfinementDeniedError(exc.message)
             self._mode.fail(denial)
             raise denial from exc
-        except (OSError, TypeError, ValueError, RuntimeError, TimeoutError) as exc:
+        except TimeoutError as exc:
+            denial = ConfinementDeniedError("shell launch deadline expired before authorization")
+            self._mode.fail(denial)
+            raise denial from exc
+        except (OSError, TypeError, ValueError, RuntimeError) as exc:
             denial = _refuse(str(exc) or "shell launch deadline expired")
             self._mode.fail(denial)
             raise denial from exc

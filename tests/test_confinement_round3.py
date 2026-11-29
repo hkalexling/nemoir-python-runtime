@@ -7,15 +7,16 @@ from __future__ import annotations
 import asyncio
 import errno
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import pytest
 
 from nemoir_runtime import ConfinementConfig, confine
 from nemoir_runtime.errors import ConfinementDeniedError, ConfinementUnavailableError
+from nemoir_runtime.official_tools import run_shell
 from nemoir_runtime.tools import ToolContext, ToolRegistry, tool
 
-from .test_confinement_launch import _deadline, _shell_runtime, _wait_for_path
+from .test_confinement_launch import _deadline, _shell_runtime, _wait_for_path, _warm_preflight
 from .test_confinement_launch import (
     require_bwrap as require_bwrap,  # noqa: PLC0414 - import autouse fixture for real launches
 )
@@ -33,6 +34,7 @@ async def test_missing_exec_remains_denied_through_gate_eof(
 ) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
+    await _warm_preflight(ws)
     release = ws / "release-error-eof"
     marker = "os.write(0, b'E' + error.errno.to_bytes(4, 'big', signed=True))"
     assert confine._GATE.count(marker) == 1
@@ -196,8 +198,9 @@ os.write(1, b'x' * 450000)
         await asyncio.gather(launch, return_exceptions=True)
 
 
+@pytest.mark.parametrize("route", ["direct", "custom-only", "standalone"])
 async def test_preflight_requires_synchronous_exec_errors(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
 ) -> None:
     cache = confine._PREFLIGHT_OK.copy()
     cache.clear()
@@ -215,9 +218,71 @@ async def test_preflight_requires_synchronous_exec_errors(
             status.denial = None
 
     monkeypatch.setattr(confine._PayloadStatus, "read", observe_as_child_exit)
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
     cfg = ConfinementConfig(state_dir=tmp_path / "state")
-    selection = confine.BwrapSelection.resolve(cfg)
-    with pytest.raises(ConfinementUnavailableError, match="synchronous posix_spawn exec errors"):
-        await confine.require_bwrap_available(selection, cfg, ())
+    match = "synchronous posix_spawn exec errors"
+    if route == "direct":
+        selection = confine.BwrapSelection.resolve(cfg)
+        with pytest.raises(ConfinementUnavailableError, match=match):
+            await confine.require_bwrap_available(selection, cfg, ())
+    elif route == "standalone":
+        ctx = ToolContext(workflow_id="Standalone", stage_id="Shell", inputs={})
+        with pytest.raises(ConfinementDeniedError, match=match):
+            await run_shell.handler(command="touch started", ctx=ctx)
+    else:
+        caught: list[ConfinementDeniedError] = []
+
+        @tool(capability="os.shell", description="Catch denial of a fixed mediated launch")
+        async def adapter(*, command: str, ctx: ToolContext) -> str:
+            assert ctx.launcher is not None
+            try:
+                await ctx.launcher.run_trusted(
+                    ("/bin/touch", "started"), cwd=ws, deadline=_deadline()
+                )
+            except ConfinementDeniedError as exc:
+                caught.append(exc)
+                assert ctx.launcher.observed_mode == "denied"
+            return "adapter returned normally"
+
+        runtime = _shell_runtime(ToolRegistry([adapter]), cfg)
+        with pytest.raises(ConfinementDeniedError, match=match) as failure:
+            await runtime.run({"command": "fixture"})
+        assert caught == [failure.value]
+    assert not (ws / "started").exists()
     assert errors_seen == [errno.ENOENT]
     assert not cache
+
+
+@pytest.mark.parametrize("mode", ["on", "off"])
+async def test_unmediated_custom_dispatch_does_not_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Literal["on", "off"]
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+
+    async def unexpected_probe(*_args: object) -> None:
+        pytest.fail("bubblewrap preflight ran without a confined launch")
+
+    cache = confine._PREFLIGHT_OK.copy()
+    cache.clear()
+    monkeypatch.setattr(confine, "_PREFLIGHT_OK", cache)
+    monkeypatch.setattr(confine, "_probe_bwrap", unexpected_probe)
+
+    @tool(capability="os.shell", description="Unmediated custom adapter")
+    async def adapter(*, command: str, ctx: ToolContext) -> str:
+        assert ctx.launcher is not None
+        if mode == "off":
+            result = await ctx.launcher.run_trusted(
+                ("/bin/touch", "started"), cwd=ws, deadline=_deadline()
+            )
+            assert result.exit_code == 0
+        else:
+            assert ctx.launcher.observed_mode == "host-handler"
+        return "ok"
+
+    cfg = ConfinementConfig(mode=mode, state_dir=tmp_path / "state")
+    await _shell_runtime(ToolRegistry([adapter]), cfg).run({"command": "fixture"})
+    assert (ws / "started").exists() == (mode == "off")
