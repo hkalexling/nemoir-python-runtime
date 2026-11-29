@@ -109,6 +109,7 @@ async def test_lost_output_reader_recovers_while_outer_wait_is_pending(
 ) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
+    await _warm_preflight(ws)
     cfg = ConfinementConfig(state_dir=tmp_path / "state")
     run = confine.RunConfinement.start(cfg, (ws,))
     launcher = run.launcher(confine.StageConfinementPlan(cfg, (ws,)), confine.CallModeRecord())
@@ -167,6 +168,7 @@ os.write(1, b'x' * 450000)
         assert reader_task is not None
         assert stdout is not None
         assert outer is not None
+        assert not replacement_started.is_set()
         reader_task.cancel()
         await asyncio.gather(reader_task, return_exceptions=True)
         (ws / "write").touch()
@@ -253,6 +255,108 @@ async def test_preflight_requires_synchronous_exec_errors(
     assert not (ws / "started").exists()
     assert errors_seen == [errno.ENOENT]
     assert not cache
+
+
+@pytest.mark.parametrize("probe_state", ["setup-denial", "waiting-at-ready", "expected-enoent"])
+@pytest.mark.parametrize("handled", [False, True], ids=["propagated", "handled"])
+async def test_cold_preflight_interruption_preserves_only_known_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe_state: str, *, handled: bool
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    cache = confine._PREFLIGHT_OK.copy()
+    cache.clear()
+    monkeypatch.setattr(confine, "_PREFLIGHT_OK", cache)
+    checkpoint, reaped, release, joined = (asyncio.Event() for _ in range(4))
+    processes: list[asyncio.subprocess.Process] = []
+    events: list[WorkflowEvent] = []
+    interruptions: list[asyncio.CancelledError] = []
+    fails = probe_state == "setup-denial"
+    reaches_negative_leg = probe_state == "expected-enoent"
+    ready, read, watch_reap = confine._wait_ready, confine._PayloadStatus.read, confine._watch_reap
+    refusal = "injected probe setup denial after READY"
+
+    async def at_ready(control: socket.socket) -> None:
+        await ready(control)
+        if fails:
+            raise ConfinementDeniedError(refusal)
+        if not reaches_negative_leg:
+            checkpoint.set()
+            await release.wait()
+
+    def at_status(status: confine._PayloadStatus, control: socket.socket) -> None:
+        read(status, control)
+        if status.exec_errno == errno.ENOENT:
+            checkpoint.set()
+
+    async def hold_reap(child: asyncio.subprocess.Process, failures: list[Exception]) -> None:
+        processes.append(child)
+        await watch_reap(child, failures)
+        if reaches_negative_leg and child is processes[0]:
+            return  # Finish the successful positive leg normally.
+        reaped.set()
+        if fails:
+            checkpoint.set()  # Setup was refused and teardown is joining us.
+        await release.wait()
+        joined.set()
+
+    monkeypatch.setattr(confine, "_wait_ready", at_ready)
+    monkeypatch.setattr(confine._PayloadStatus, "read", at_status)
+    monkeypatch.setattr(confine, "_watch_reap", hold_reap)
+
+    @tool(capability="os.shell", description="Observe interruption during a cold real probe")
+    async def adapter(*, command: str, ctx: ToolContext) -> str:
+        assert ctx.launcher is not None
+        try:
+            await ctx.launcher.run(command, cwd=ws, deadline=_deadline(10))
+        except asyncio.CancelledError as exc:
+            assert joined.is_set(), "the launcher propagated cancellation before joining teardown"
+            interruptions.append(exc)
+            if not handled:
+                raise
+        return "adapter returned normally"
+
+    async def sink(event: WorkflowEvent) -> None:
+        events.append(event)
+
+    cfg = ConfinementConfig(state_dir=tmp_path / "state")
+    runtime = _shell_runtime(ToolRegistry([adapter]), cfg)
+    task = asyncio.create_task(runtime.run({"command": "touch started"}, event_sink=sink))
+    try:
+        async with asyncio.timeout(3):
+            await checkpoint.wait()
+            task.cancel()
+            await reaped.wait()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        if not handled:
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif fails:
+            with pytest.raises(ConfinementDeniedError, match=refusal):
+                await task
+        else:
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    assert len(interruptions) == 1
+    assert len(processes) == (2 if reaches_negative_leg else 1)
+    assert all(child.returncode is not None for child in processes)
+    assert not cache
+    assert not (ws / "started").exists()
+    completed = handled and not fails
+    (call,) = [e for e in events if e.kind in {"tool_call_failed", "tool_call_completed"}]
+    assert call.kind == ("tool_call_completed" if completed else "tool_call_failed")
+    assert call.metadata["confinement"] == ("denied" if fails else "host-handler")
+    if not handled:
+        assert call.metadata["error_type"] == "Cancelled"
+    assert any(e.kind == "run_completed" for e in events) == completed
 
 
 @pytest.mark.parametrize("mode", ["on", "off"])

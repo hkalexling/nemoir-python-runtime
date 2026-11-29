@@ -350,9 +350,11 @@ async def test_preflight_rechecks_gate_even_when_bwrap_is_cached(
     verify_gate = confine._check_trusted_gate
     changed = False
 
-    async def observe(path: Path, config: ConfinementConfig) -> None:
+    async def observe(
+        path: Path, config: ConfinementConfig, verdict: confine._ProbeVerdict
+    ) -> None:
         calls.append(path)
-        await probe(path, config)
+        await probe(path, config, verdict)
 
     def changing_identity(
         base: tuple[confine._Mount, ...], binds: tuple[Path, ...]

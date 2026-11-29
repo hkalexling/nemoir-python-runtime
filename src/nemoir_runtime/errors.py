@@ -16,7 +16,7 @@ class ConfinementError(NemoIRRuntimeError):
 
 
 class ConfinementDeniedError(ConfinementError):
-    """The launcher did not authorize the payload."""
+    """The launcher refused setup or the authorized program failed to execute."""
 
 
 class ConfinementUnavailableError(ConfinementError):

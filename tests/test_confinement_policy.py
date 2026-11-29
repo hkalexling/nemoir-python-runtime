@@ -85,9 +85,11 @@ async def test_preflight_checks_every_registered_official_handler_before_start(
     calls: list[Path] = []
     probe = confine._probe_bwrap
 
-    async def observe_probe(path: Path, config: ConfinementConfig) -> None:
+    async def observe_probe(
+        path: Path, config: ConfinementConfig, verdict: confine._ProbeVerdict
+    ) -> None:
         calls.append(path)
-        await probe(path, config)
+        await probe(path, config, verdict)
 
     monkeypatch.setattr(confine, "_probe_bwrap", observe_probe)
     events: list[WorkflowEvent] = []
@@ -211,6 +213,32 @@ async def test_off_bypasses_resolution_probe_and_state_and_reports_opt_out(
     else:
         message = f"nemoir: shell confinement is OFF for workflow ShellTest run {started.run_id}"
         assert stderr == message + " (host opt-out)\n"
+
+
+async def test_opt_out_honors_explicit_cwd_when_ambient_cwd_was_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    transient = tmp_path / "transient"
+    transient.mkdir()
+    monkeypatch.setenv("NEMOIR_SHELL_CONFINEMENT", "off")
+
+    class CheckCwd:
+        async def execute(self, ctx: StageContext) -> dict[str, object]:
+            result = await ctx.call_tool("os.shell", {"command": "pwd"})
+            assert isinstance(result, ShellResult)
+            assert result.exit_code == 0
+            assert result.stdout.strip() == str(workspace)
+            return {}
+
+    monkeypatch.chdir(transient)
+    transient.rmdir()
+    try:
+        runtime = _shell_runtime(ToolRegistry([run_shell]), executor=CheckCwd())
+        await runtime.run({"cwd": str(workspace)})
+    finally:
+        os.chdir(workspace)
 
 
 async def test_one_warning_per_run_and_environment_is_latched_at_construction(
@@ -353,10 +381,12 @@ async def test_real_successful_preflight_caches_executable_identity_and_namespac
     probe = confine._probe_bwrap
     profiles: list[bool] = []
 
-    async def count(path: Path, config: ConfinementConfig) -> None:
+    async def count(
+        path: Path, config: ConfinementConfig, verdict: confine._ProbeVerdict
+    ) -> None:
         assert path == exe
         profiles.append(config.share_net)
-        await probe(path, config)
+        await probe(path, config, verdict)
 
     monkeypatch.setattr(confine, "_probe_bwrap", count)
     config = ConfinementConfig(bwrap_path=exe)
