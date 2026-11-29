@@ -1163,9 +1163,13 @@ class _PayloadStatus:
         self.frame.extend(part)
         if self.frame.startswith(b"E") and (self.complete or len(self.frame) == _STATUS_BYTES):
             if (value := self.exec_errno) is None:
-                self.denial = _refuse("authorized shell returned an invalid exec-error frame")
+                self.denial = ConfinementDeniedError(
+                    "authorized shell returned an invalid exec-error frame"
+                )
             elif self.denial is None:
-                self.denial = _refuse(f"authorized program did not execute: {os.strerror(value)}")
+                self.denial = ConfinementDeniedError(
+                    f"authorized program did not execute: {os.strerror(value)}"
+                )
 
 
 async def _read_payload_status(control: socket.socket, status: _PayloadStatus) -> int:
@@ -1507,7 +1511,9 @@ async def _supervise(
                 try:
                     status.read(control)
                 except OSError as exc:
-                    status.denial = _refuse(f"could not validate exec-error frame EOF: {exc}")
+                    status.denial = ConfinementDeniedError(
+                        f"could not validate exec-error frame EOF: {exc}"
+                    )
                 finally:
                     control.close()
                 if status.denial is not None:
