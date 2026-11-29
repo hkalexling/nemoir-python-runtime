@@ -148,6 +148,38 @@ The `user.elicit` and `user.confirm` tools use the console and will raise on
 non-interactive environments.  Provide your own tool implementations for such
 deployments.
 
+### Linux shell confinement
+
+Official `run_shell` and `run_check` use bubblewrap by default. A live workflow
+that can reach `os.shell` and registers either official handler checks availability
+before stages start. It needs Linux with unprivileged user namespaces, pidfds,
+and a bubblewrap that supports `--info-fd` and `--disable-userns`. A mediated
+setup failure raises, rather than returning a shell exit code. Trusted custom
+handlers may use `ToolContext.launcher`; subprocesses they start themselves
+are not confined. This is a direct filesystem-write and process-lifetime
+boundary, not a general host sandbox.
+
+Host code can set `WorkflowRuntime(..., confinement=ConfinementConfig(mode="off"))`
+(import `ConfinementConfig` from `nemoir_runtime`). Generated hosts can set
+`NEMOIR_SHELL_CONFINEMENT=off` before constructing the runtime; explicit
+configuration takes precedence. Opting out restores legacy **unconfined**
+behavior. The run records it in its archive, or warns once on stderr if no
+archive is recorded. Workflow inputs and run options cannot select this mode.
+Taped replay does not start processes or require bubblewrap.
+
+`ConfinementConfig` supports trusted writable roots, read-only extras, an
+environment allowlist, and shared networking. Without explicit configuration,
+`NEMOIR_SHELL_RO_PATHS` uses the OS path separator and `NEMOIR_SHELL_ENV_ALLOW`
+uses comma-separated variable names. The private placeholder journal defaults
+to `$XDG_STATE_HOME/nemoir` or `~/.local/state/nemoir`; keep it outside mounted
+trees. Preserved subjects use read-only mounts over the literal prefixes of
+includes, even when exclusions make the actual nm1 selection smaller.
+
+New audit events can carry closed-enum `metadata.confinement` labels. Those
+labels describe observed launcher use, not exclusivity or attestation. Older
+consumers with a fixed metadata allowlist (including the current Web runtime)
+reject archives containing the new field until they are updated.
+
 ## Reasoning channel
 
 `WorkflowEventChannel` includes a dedicated `"reasoning"` value for **raw

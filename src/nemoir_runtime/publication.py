@@ -40,6 +40,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from nemoir_runtime.canonical import parse_json_strict, sha256_tag, to_canonical_bytes
+from nemoir_runtime.confine import CALL_MODES, RUN_POLICIES
 from nemoir_runtime.contract_trace import (
     CONTRACT_NAMESPACE,
     KIND_EFFECT_DESCRIPTOR,
@@ -199,6 +200,7 @@ _METADATA_KEYS = frozenset(
         "category",
         "code_bytes",
         "command_id",
+        "confinement",
         "content_omitted",
         "cost_usd",
         "denied",
@@ -270,6 +272,7 @@ _ARGS_MARKER_KEYS = frozenset(
 )
 _METADATA_BOOLS = frozenset({"approval", "content_omitted", "denied"})
 _METADATA_ENUMS: dict[str, frozenset[str]] = {
+    "confinement": RUN_POLICIES | CALL_MODES,
     "exit_class": frozenset({"success", "failure", "signal", "timeout"}),
     "policy_kind": frozenset({"before", "deny"}),
     "value_type": frozenset({"string", "number", "boolean", "object", "array", "null", "binary"}),

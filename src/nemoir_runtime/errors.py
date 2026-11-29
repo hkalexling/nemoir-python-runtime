@@ -12,6 +12,7 @@ class ConfinementError(NemoIRRuntimeError):
 
     def __init__(self, message: str) -> None:
         super().__init__(f"{self.diagnostic} {message}")
+        self.message = message
 
 
 class ConfinementDeniedError(ConfinementError):

@@ -20,7 +20,7 @@ from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast, get_args
 
 from .errors import ConfinementDeniedError, ConfinementError, ConfinementUnavailableError
 from .subjects import Nm1Error, is_selected, validate_path, validate_provider, walk_tree_metadata
@@ -50,6 +50,13 @@ _BASE_ENV = {
     "TMPDIR": _PRIVATE_TMP,
     "LANG": "C.UTF-8",
 }
+_BWRAP_CANDIDATES = (Path("/usr/bin/bwrap"), Path("/bin/bwrap"))
+_PREFLIGHT_TIMEOUT = 5.0
+
+RunPolicy = Literal["bwrap", "bwrap-shared-net", "off"]
+ObservedMode = Literal["bwrap", "host-handler", "denied", "unconfined"]
+RUN_POLICIES: frozenset[str] = frozenset(get_args(RunPolicy))
+CALL_MODES: frozenset[str] = frozenset(get_args(ObservedMode))
 
 
 def _default_state_dir() -> Path:
@@ -59,6 +66,13 @@ def _default_state_dir() -> Path:
 
 @dataclass(frozen=True)
 class ConfinementConfig:
+    """Host-only settings for Linux shell mediation (enabled by default).
+
+    Explicit configuration takes precedence over runtime environment defaults.
+    Setting ``mode="off"`` permits legacy, unconfined subprocesses. Do not
+    derive these settings from workflow inputs, options, or model arguments.
+    """
+
     mode: Literal["on", "off"] = "on"
     bwrap_path: Path | None = None
     state_dir: Path = field(default_factory=_default_state_dir)
@@ -77,6 +91,24 @@ class ConfinementConfig:
         object.__setattr__(self, "state_dir", Path(self.state_dir))
         if self.bwrap_path is not None:
             object.__setattr__(self, "bwrap_path", Path(self.bwrap_path))
+
+    @classmethod
+    def from_host_environment(cls) -> ConfinementConfig:
+        """Read once during runtime construction, never at dispatch."""
+        if os.environ.get("NEMOIR_SHELL_CONFINEMENT") == "off":
+            return cls(mode="off")
+        ro_paths = os.environ.get("NEMOIR_SHELL_RO_PATHS", "").split(os.pathsep)
+        env_allowlist = os.environ.get("NEMOIR_SHELL_ENV_ALLOW", "").split(",")
+        return cls(
+            ro_paths=tuple(Path(p) for p in ro_paths if p),
+            env_allowlist=tuple(name.strip() for name in env_allowlist if name.strip()),
+        )
+
+    @property
+    def policy(self) -> RunPolicy:
+        if self.mode == "off":
+            return "off"
+        return "bwrap-shared-net" if self.share_net else "bwrap"
 
 
 @dataclass(frozen=True)
@@ -464,12 +496,10 @@ def _build_mount_plan(
             if any(_overlaps(p, source) for source in ro_sources):
                 msg = f"read-only bind overlaps a path excluded from the verifier: {p}"
                 raise _refuse(msg)
-    executables = (
-        (bwrap,) if plan.config.bwrap_path is None else (bwrap, Path(plan.config.bwrap_path))
-    )
+    _check_bwrap_location(bwrap, plan.config, (*grants, *plan.grants))
     for root in grants:
-        if any(_overlaps(root, path) for path in (*base_targets, *ro_sources, *executables)):
-            msg = f"writable grant overlaps a trusted executable or read-only bind: {root}"
+        if any(_overlaps(root, path) for path in (*base_targets, *ro_sources)):
+            msg = f"writable grant overlaps a trusted base or read-only bind: {root}"
             raise _refuse(msg)
     private = (*plan.private_paths, plan.config.state_dir)
     if plan.store_root is not None:
@@ -526,11 +556,7 @@ def _resolve_bwrap(config: ConfinementConfig) -> Path:
     if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
         msg = "Linux pidfd support is required"
         raise ConfinementUnavailableError(msg)
-    choices = (
-        (config.bwrap_path,)
-        if config.bwrap_path is not None
-        else (Path("/usr/bin/bwrap"), Path("/bin/bwrap"))
-    )
+    choices = (config.bwrap_path,) if config.bwrap_path is not None else _BWRAP_CANDIDATES
     for choice in choices:
         path = Path(choice)
         if not path.is_absolute():
@@ -548,14 +574,55 @@ def _resolve_bwrap(config: ConfinementConfig) -> Path:
                 info = resolved.stat()
         except FileNotFoundError:
             continue
-        if (
-            stat.S_ISREG(info.st_mode)
-            and info.st_uid in {0, os.getuid()}
-            and os.access(resolved, os.X_OK)
-        ):
+        if _is_trusted_executable(resolved, info):
             return resolved
     msg = "no trusted bubblewrap executable found"
     raise ConfinementUnavailableError(msg)
+
+
+def _is_trusted_executable(path: Path, info: os.stat_result) -> bool:
+    return (
+        stat.S_ISREG(info.st_mode) and info.st_uid in {0, os.getuid()} and os.access(path, os.X_OK)
+    )
+
+
+def _check_bwrap_location(bwrap: Path, config: ConfinementConfig, grants: Sequence[Path]) -> None:
+    paths = (bwrap,) if config.bwrap_path is None else (bwrap, config.bwrap_path)
+    for raw in (*grants, *config.writable_roots):
+        root = Path(raw).resolve()
+        if any(_overlaps(root, path) for path in paths):
+            msg = f"writable grant overlaps the trusted executable: {root}"
+            raise _refuse(msg)
+
+
+@dataclass(frozen=True)
+class BwrapSelection:
+    """Resolve without probing; save an actionable error for the live boundary."""
+
+    path: Path | None
+    error: str = ""
+
+    @classmethod
+    def resolve(cls, config: ConfinementConfig) -> BwrapSelection:
+        try:
+            return cls(_resolve_bwrap(config))
+        except ConfinementError as exc:
+            return cls(None, exc.message)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return cls(None, str(exc))
+
+    def require(self) -> Path:
+        if self.path is None:
+            raise ConfinementUnavailableError(self.error)
+        return self.path
+
+    def checked(self) -> tuple[Path, os.stat_result]:
+        path = self.require()
+        current, info = _inspect(path)
+        if current != path or info is None or not _is_trusted_executable(path, info):
+            msg = f"selected bubblewrap is no longer a trusted executable: {path}"
+            raise ConfinementUnavailableError(msg)
+        return path, info
 
 
 _JOURNAL = "placeholders.json"
@@ -777,9 +844,6 @@ class LaunchResult:
     stderr: str
     timed_out: bool
     truncated: bool
-
-
-ObservedMode = Literal["bwrap", "host-handler", "denied", "unconfined"]
 
 
 @dataclass
@@ -1119,6 +1183,53 @@ async def _supervise(
     )
 
 
+# Cache successes only. Include the namespace profile as a separate lane for
+# the same executable identity: shared-net success cannot prove isolated-net.
+_PREFLIGHT_OK: set[tuple[Path, int, int, int, bool]] = set()
+
+
+async def _probe_bwrap(bwrap: Path, config: ConfinementConfig) -> None:
+    """Actually run the real flags and the same gate, without host grants."""
+    base = _base_mounts()
+    binds = tuple(_host_bind(m.target, directory=True) for m in base if m.option == "--ro-bind")
+    _check_trusted_gate(base, binds)
+    probe_config = ConfinementConfig(state_dir=config.state_dir, share_net=config.share_net)
+    args = MountPlan(base, (), (), (), (), Path("/")).render(probe_config)
+    result = await _supervise(
+        bwrap,
+        args,
+        ("/bin/sh", "-c", _GATE + _SHELL_EXEC, "nemoir-gate", "true"),
+        asyncio.get_running_loop().time() + _PREFLIGHT_TIMEOUT,
+        CallModeRecord(),
+        _LaunchOwnership(),
+    )
+    if result.exit_code != 0:
+        msg = "bubblewrap gate probe did not complete successfully"
+        raise ConfinementUnavailableError(msg)
+
+
+async def require_bwrap_available(
+    selection: BwrapSelection,
+    config: ConfinementConfig,
+    grants: Sequence[Path],
+) -> None:
+    bwrap = selection.require()
+    try:
+        _, info = selection.checked()
+        # The probe invokes a host executable; do not run a grant-owned file.
+        _check_bwrap_location(bwrap, config, grants)
+        key = (bwrap, info.st_dev, info.st_ino, info.st_mtime_ns, config.share_net)
+        if key not in _PREFLIGHT_OK:
+            await _probe_bwrap(bwrap, config)
+            _PREFLIGHT_OK.add(key)
+    except ConfinementError as exc:
+        msg = f"bubblewrap preflight failed for {bwrap}: {exc.message}"
+        raise ConfinementUnavailableError(msg) from exc
+    except (OSError, ValueError, RuntimeError) as exc:
+        msg = f"bubblewrap preflight failed for {bwrap}: {exc}"
+        raise ConfinementUnavailableError(msg) from exc
+
+
 async def _run_legacy(
     exec_line: str,
     trailing: Sequence[str],
@@ -1173,9 +1284,15 @@ class RunConfinement:
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     journal: PlaceholderJournal | None = None
+    selection: BwrapSelection | None = None
 
     @classmethod
-    def start(cls, config: ConfinementConfig, grants: Sequence[Path]) -> RunConfinement:
+    def start(
+        cls,
+        config: ConfinementConfig,
+        grants: Sequence[Path],
+        selection: BwrapSelection | None = None,
+    ) -> RunConfinement:
         if config.mode == "off":
             return cls()
         try:
@@ -1189,7 +1306,7 @@ class RunConfinement:
             raise _refuse(msg) from exc
         journal = PlaceholderJournal(config.state_dir)
         journal.recover()
-        return cls(journal=journal)
+        return cls(journal=journal, selection=selection)
 
     @property
     def has_outstanding_placeholder(self) -> bool:
@@ -1200,7 +1317,7 @@ class RunConfinement:
             raise _unverified(path)
 
     def launcher(self, plan: StageConfinementPlan, record: CallModeRecord) -> ConfinedLauncher:
-        return ConfinedLauncher(plan, record, self.lock, self.journal)
+        return ConfinedLauncher(plan, record, self.lock, self.journal, self.selection)
 
 
 class ConfinedLauncher:
@@ -1210,10 +1327,12 @@ class ConfinedLauncher:
         mode: CallModeRecord,
         lock: asyncio.Lock,
         journal: PlaceholderJournal | None = None,
+        selection: BwrapSelection | None = None,
     ) -> None:
         self._plan = plan
         self._lock = lock
         self._journal = journal
+        self._selection = selection
         self._revoked = False
         self._tasks: set[asyncio.Task[LaunchResult]] = set()
         self._mode = mode
@@ -1310,7 +1429,8 @@ class ConfinedLauncher:
             async with asyncio.timeout_at(deadline):
                 await self._lock.acquire()
             try:
-                bwrap = _resolve_bwrap(self._plan.config)
+                selection = self._selection or BwrapSelection.resolve(self._plan.config)
+                bwrap, _ = selection.checked()
                 mount_plan = _build_mount_plan(self._plan, cwd, ro_binds, bwrap)
                 args = mount_plan.render(self._plan.config)
                 return await self._run_mounted(
@@ -1323,7 +1443,7 @@ class ConfinedLauncher:
             finally:
                 self._lock.release()
         except ConfinementUnavailableError as exc:
-            denial = ConfinementDeniedError(str(exc).removeprefix(f"{exc.diagnostic} "))
+            denial = ConfinementDeniedError(exc.message)
             self._mode.fail(denial)
             raise denial from exc
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:

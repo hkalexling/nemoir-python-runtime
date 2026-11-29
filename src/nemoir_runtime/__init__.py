@@ -41,6 +41,7 @@ from nemoir_runtime.commit import (
     PublicationMediator,
     PublishedSnapshot,
 )
+from nemoir_runtime.confine import ConfinementConfig
 from nemoir_runtime.contract_trace import (
     CONFIRMATION_DENIAL_REASONS,
     CONFIRMATION_OUTCOMES,
@@ -271,6 +272,7 @@ __all__ = [
     "CommitAdmission",
     "CommitPublicationError",
     "CommitResult",
+    "ConfinementConfig",
     "ConfinementDeniedError",
     "ConfinementError",
     "ConfinementUnavailableError",

@@ -57,6 +57,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from nemoir_runtime.canonical import parse_json_strict, sha256_tag, to_canonical_bytes
+from nemoir_runtime.confine import CALL_MODES, RUN_POLICIES
 from nemoir_runtime.contract_trace import CONTRACT_NAMESPACE, validate_contract_record
 
 if TYPE_CHECKING:
@@ -287,6 +288,20 @@ def stable_error(exc: BaseException) -> tuple[str, str]:
     if not re.fullmatch(r"[a-z][a-z0-9_]*", code) or len(code) > _MAX_ERROR_CODE_LEN:
         code = "unknown_error"
     return code, type_name
+
+
+def _confinement_labels(kind: str, capability: object) -> frozenset[str]:
+    if kind == "run_started":
+        return RUN_POLICIES
+    if kind in {"tool_call_completed", "tool_call_failed"} and capability == "os.shell":
+        return CALL_MODES
+    return frozenset()
+
+
+def _copy_confinement_label(event: WorkflowEvent, metadata: dict[str, Any]) -> None:
+    label = (event.metadata or {}).get("confinement")
+    if isinstance(label, str) and label in _confinement_labels(event.kind, event.capability):
+        metadata["confinement"] = label
 
 
 def _value_type(value: Any) -> str:
@@ -2375,10 +2390,12 @@ class TraceRecorder:
     def _project_run_started(self, event: WorkflowEvent) -> dict[str, Any]:
         record = self._base(event)
         manifest = self._manifest
-        record["metadata"] = {
+        metadata = {
             "workflow_id": getattr(manifest, "workflow_id", "unknown"),
             "entry": getattr(manifest, "entry_stage_id", "unknown"),
         }
+        _copy_confinement_label(event, metadata)
+        record["metadata"] = metadata
         return record
 
     def _project_stage_started(self, event: WorkflowEvent) -> dict[str, Any]:
@@ -2510,6 +2527,7 @@ class TraceRecorder:
         if started is not None:
             duration = int((self._now() - started).total_seconds() * 1000)
             metadata["duration_ms"] = max(0, duration)
+        _copy_confinement_label(event, metadata)
         record["metadata"] = metadata
         return record
 
@@ -2529,7 +2547,9 @@ class TraceRecorder:
         _, error_type = self._tool_errors.get(call_id, ("tool_failed", "ToolExecutionError"))
         # Kind-fixed code per redaction-policy §9; taxonomy in error_type.
         record["error"] = "tool_failed"
-        record["metadata"] = {"error_type": error_type}
+        metadata = {"error_type": error_type}
+        _copy_confinement_label(event, metadata)
+        record["metadata"] = metadata
         return record
 
     def _policy_ref(self, policy_id: Any) -> str | None:
@@ -3833,8 +3853,8 @@ def verify_archive(path: str | Path) -> VerificationReport:
             if not isinstance(ev, dict):
                 errors.append(f"public/events.ndjson:{idx} must be an object")
                 continue
-            kind = ev.get("kind")  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
-            if kind not in allowed_kinds:
+            kind = cast("dict[str, object]", ev).get("kind")
+            if not isinstance(kind, str) or kind not in allowed_kinds:
                 errors.append(f"public/events.ndjson:{idx} invalid kind {kind!r}")
                 continue
             extra_ev = set(ev.keys()) - allowed_keys  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
@@ -3948,6 +3968,13 @@ def verify_archive(path: str | Path) -> VerificationReport:
                 meta = ev.get("metadata")  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
                 if not isinstance(meta, dict):
                     errors.append(f"public/events.ndjson:{idx} invalid metadata")
+                elif "confinement" in meta:
+                    label = cast("dict[str, object]", meta)["confinement"]
+                    capability = cast("dict[str, object]", ev).get("capability")
+                    if not isinstance(label, str) or label not in _confinement_labels(
+                        kind, capability
+                    ):
+                        errors.append(f"public/events.ndjson:{idx} invalid confinement label")
             if "args" in ev and not isinstance(ev.get("args"), dict):  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
                 errors.append(f"public/events.ndjson:{idx} invalid args")
             if "output" in ev and not isinstance(ev.get("output"), dict):  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]

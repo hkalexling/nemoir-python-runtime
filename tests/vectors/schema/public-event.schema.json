@@ -86,6 +86,9 @@
     "metadata": {
       "type": "object",
       "properties": {
+        "confinement": {
+          "enum": ["bwrap", "bwrap-shared-net", "off", "host-handler", "unconfined", "denied"]
+        },
         "workflow_id": {
           "type": "string",
           "minLength": 1,

@@ -605,7 +605,7 @@ def _shell_runtime(
         manifest=manifest,
         tools=tools,
         stage_executor=executor or _CallShell(),
-        _confinement=config,
+        confinement=config,
     )
 
 
@@ -681,14 +681,14 @@ async def test_dispatch_revokes_and_reaps_a_still_active_launch(
     assert (tmp_path / "started").exists()
 
 
-async def test_official_tool_unavailable_is_denied(
+async def test_official_tool_unavailable_identified_at_preflight(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.chdir(tmp_path)
     runtime = _shell_runtime(
         ToolRegistry([run_shell]), ConfinementConfig(bwrap_path=tmp_path / "missing")
     )
-    with pytest.raises(ConfinementDeniedError, match="no trusted bubblewrap"):
+    with pytest.raises(ConfinementUnavailableError, match="no trusted bubblewrap"):
         await runtime.run({"command": "touch started"})
     assert not (tmp_path / "started").exists()
 
@@ -739,7 +739,8 @@ async def test_cancelled_shell_dispatch_records_failure_after_teardown(
         ]
     (failure,) = [record for record in records if record["kind"] == "tool_call_failed"]
     assert failure["metadata"]["error_type"] == "Cancelled"
-    assert "confinement" not in failure["metadata"]  # Unit C projects the observed mode.
+    assert failed.metadata["confinement"] == "bwrap"
+    assert failure["metadata"]["confinement"] == "bwrap"
 
 
 async def test_policy_shell_in_verifier_only_sees_own_session(
@@ -921,7 +922,7 @@ def _contract_shell_runtime(
         stage_executor=executor or _CallShell(),
         contract=contract,
         host_config=ContractHostConfig(roots={"r": root}, effect_workspace_root=effect_root),
-        _confinement=config,
+        confinement=config,
     )
 
 
@@ -1057,8 +1058,9 @@ async def test_overlapping_destinations_and_shared_placeholder(
     seen: list[list[dict[str, object]]] = []
 
     async def inspect_journal(*a: Any, **kw: Any) -> asyncio.subprocess.Process:
-        journal = state / "placeholders.json"
-        seen.append(json.loads(journal.read_text()) if journal.exists() else [])
+        if a[a.index("--chdir") + 1] != "/":  # observe the call, not the no-grant preflight
+            journal = state / "placeholders.json"
+            seen.append(json.loads(journal.read_text()) if journal.exists() else [])
         return await spawn(*a, **kw)
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", inspect_journal)
@@ -1366,8 +1368,11 @@ async def test_stream_close_before_release_cleans_placeholder_without_payload(
         parked.set()
         await asyncio.Future[None]()
 
+    cfg = ConfinementConfig(state_dir=state)
+    runtime = _contract_shell_runtime(ws, effect, config=cfg)
+    # Do not park the added run-start preflight in this dispatch-only test.
+    await confine.require_bwrap_available(confine.BwrapSelection.resolve(cfg), cfg, (ws, effect))
     monkeypatch.setattr(confine, "_authorize", hold_ready)
-    runtime = _contract_shell_runtime(ws, effect, config=ConfinementConfig(state_dir=state))
     stream = cast(
         "AsyncGenerator[WorkflowEvent, None]", runtime.stream({"command": "touch started"})
     )

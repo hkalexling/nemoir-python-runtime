@@ -7,6 +7,7 @@ import dataclasses
 import inspect
 import math
 import os
+import sys
 import uuid
 
 # `Iterable`/`Mapping` are imported at runtime, not only for type checking:
@@ -46,11 +47,13 @@ from nemoir_runtime.commit import (
     PublicationMediator,
 )
 from nemoir_runtime.confine import (
+    BwrapSelection,
     CallModeRecord,
     ConfinementConfig,
     RunConfinement,
     StageConfinementPlan,
     declared_exposed_roots,
+    require_bwrap_available,
 )
 from nemoir_runtime.contract_trace import (
     ContractEventSink,
@@ -87,6 +90,7 @@ from nemoir_runtime.errors import (
     WorkflowValidationError,
 )
 from nemoir_runtime.events import WorkflowEvent, WorkflowEventEmitter, WorkflowEventSink
+from nemoir_runtime.official_tools import run_check, run_shell
 from nemoir_runtime.snapshots import (
     COMMIT_BINDING_LIVE_ADMISSION,
     COMMIT_BINDING_SNAPSHOT_HANDLE,
@@ -3126,13 +3130,20 @@ class WorkflowRuntime:
         contract: ContractSpec | None = None,
         host_config: ContractHostConfig | None = None,
         contract_trace_factory: ContractTraceFactory | None = None,
-        _confinement: ConfinementConfig | None = None,
+        confinement: ConfinementConfig | None = None,
         _taped_replay: bool = False,
     ) -> None:
-        # Trusted runtime settings, never RunOptions or workflow inputs. Unit C
-        # exposes the host opt-out and adds the live capability preflight.
-        self._confinement = _confinement if _confinement is not None else ConfinementConfig()
+        # Select trusted host policy first, before even resolving an executable.
+        # RunOptions, workflow inputs and tool arguments do not affect it.
+        self._confinement = (
+            confinement if confinement is not None else ConfinementConfig.from_host_environment()
+        )
         self._live_shell = not _taped_replay and _shell_reachable(manifest)
+        self._bwrap = (
+            BwrapSelection.resolve(self._confinement)
+            if self._live_shell and self._confinement.mode == "on"
+            else None
+        )
         self._manifest = manifest
         self._tools = tools
         self._stage_executor = stage_executor
@@ -3355,10 +3366,15 @@ class WorkflowRuntime:
         steps = 0
         run_id = uuid.uuid4().hex
         rec = resolve_recorder(trace_recorder)
+        if self._bwrap is not None and any(
+            tool.handler is run_shell.handler or tool.handler is run_check.handler
+            for tool in self._tools.tools_for_capabilities({"os.shell"})
+        ):
+            await require_bwrap_available(self._bwrap, self._confinement, self._shell_grants)
         # Recover before building the store, emitting run_started, or scanning
         # any subject. Custom shell handlers can choose to use the launcher.
         confinement = (
-            RunConfinement.start(self._confinement, self._shell_grants)
+            RunConfinement.start(self._confinement, self._shell_grants, self._bwrap)
             if self._live_shell
             else None
         )
@@ -3387,10 +3403,17 @@ class WorkflowRuntime:
             else:
                 emitter = WorkflowEventEmitter(run_id=run_id, sink=event_sink)
 
-            await emitter.emit(
-                "run_started",
-                metadata={"workflow_id": self._manifest.workflow_id, "entry": current_id},
-            )
+            workflow_id = self._manifest.workflow_id
+            run_metadata = {"workflow_id": workflow_id, "entry": current_id}
+            if self._live_shell:
+                run_metadata["confinement"] = self._confinement.policy
+                if self._confinement.mode == "off" and not isinstance(rec, TraceRecorder):
+                    print(  # noqa: T201 - host safety notice when no archive records the opt-out
+                        f"nemoir: shell confinement is OFF for workflow {workflow_id} "
+                        f"run {run_id} (host opt-out)",
+                        file=sys.stderr,
+                    )
+            await emitter.emit("run_started", metadata=run_metadata)
         except BaseException as exc:
             # The run-scoped enforcement owns a scratch directory from the
             # moment it is built, but the run's own try/finally starts only
@@ -4621,6 +4644,7 @@ class WorkflowRuntime:
                 capability=capability,
                 tool_name=resolved_name,
                 error=str(_active_exception()),
+                metadata={"confinement": mode.mode} if mode is not None else None,
             )
             raise
         except BaseException as exc:
@@ -4638,9 +4662,8 @@ class WorkflowRuntime:
                 note_on=exc,
                 recorder=rec,
             )
-            if launcher is not None:
-                # The launcher is already revoked and teardown is confirmed.
-                # Unit C will project mode.mode into the closed trace schema.
+            if mode is not None:
+                # Revocation and teardown precede observation, even on cancellation.
                 try:
                     rec.record_tool_error(tool_call_id, exc)
                 except BaseException as rec_exc:
@@ -4652,7 +4675,7 @@ class WorkflowRuntime:
                         capability=capability,
                         tool_name=resolved_name,
                         error="Interrupted shell call",
-                        metadata={"error_type": "Cancelled"},
+                        metadata={"error_type": "Cancelled", "confinement": mode.mode},
                     )
                 except BaseException as event_exc:
                     exc.add_note(f"interrupted-tool event failed: {event_exc!r}")
@@ -4671,12 +4694,15 @@ class WorkflowRuntime:
             recorder=rec,
         )
         rec.record_tool_result(tool_call_id, result, args=dict(tool_args))
+        completed_metadata = {"result_preview": _safe_result_preview(result)}
+        if mode is not None:
+            completed_metadata["confinement"] = mode.mode
         await emitter.emit(
             "tool_call_completed",
             stage_id=stage.id,
             capability=capability,
             tool_name=resolved_name,
-            metadata={"result_preview": _safe_result_preview(result)},
+            metadata=completed_metadata,
         )
         return result
 
