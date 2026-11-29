@@ -15,6 +15,8 @@ def isolate_confinement_state(
 ) -> None:
     # A sibling of workspace tmp_path, never under a test's writable grant.
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("nemoir-state")))
+    for name in ("NEMOIR_SHELL_CONFINEMENT", "NEMOIR_SHELL_RO_PATHS", "NEMOIR_SHELL_ENV_ALLOW"):
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture  # type: ignore[reportUnknownMemberType,reportUntypedFunctionDecorator]

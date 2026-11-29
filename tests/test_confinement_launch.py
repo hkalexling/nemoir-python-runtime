@@ -33,6 +33,7 @@ from nemoir_runtime.errors import (
     ConfinementUnavailableError,
 )
 from nemoir_runtime.official_tools import ShellResult, read_file, run_check, run_shell
+from nemoir_runtime.publication import PublicationError, scan_publication
 from nemoir_runtime.replay import replay_trace
 from nemoir_runtime.runtime import (
     ContractHostConfig,
@@ -741,6 +742,8 @@ async def test_cancelled_shell_dispatch_records_failure_after_teardown(
     assert failure["metadata"]["error_type"] == "Cancelled"
     assert failed.metadata["confinement"] == "bwrap"
     assert failure["metadata"]["confinement"] == "bwrap"
+    with pytest.raises(PublicationError, match="interrupted runs carry partial evidence"):
+        scan_publication(recorder.config.path)
 
 
 async def test_policy_shell_in_verifier_only_sees_own_session(
@@ -1563,6 +1566,7 @@ async def test_actual_taped_replay_never_touches_state_or_runs_payload(
     invalid_parent = tmp_path / "state-not-a-directory"
     invalid_parent.write_text("keep")
     monkeypatch.setenv("XDG_STATE_HOME", str(invalid_parent))
+    monkeypatch.setattr(confine, "_BWRAP_CANDIDATES", (tmp_path / "missing-bwrap",))
     report = await replay_trace(recorder.config.path, "confinement-test")
     assert report.matched, report.divergences
     assert not started.exists()
