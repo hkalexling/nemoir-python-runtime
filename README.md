@@ -213,19 +213,23 @@ A trusted shell adapter can use these methods on `ToolContext.launcher` during
 its call:
 
 ```python
-async def run(command: str, *, cwd: Path, deadline: float) -> LaunchResult: ...
-async def run_trusted(
+def run(
+    command: str, *, cwd: Path, deadline: float,
+) -> Coroutine[object, object, LaunchResult]: ...
+def run_trusted(
     argv: Sequence[str], *, cwd: Path, deadline: float,
     ro_binds: Sequence[Path] = (), env: Mapping[str, str] | None = None,
-) -> LaunchResult: ...
+) -> Coroutine[object, object, LaunchResult]: ...
 ```
 
-`run` runs shell text. `run_trusted` executes fixed host-supplied argv without a
-shell; never derive `argv`, `ro_binds`, or `env` from model-chosen values. Its
-extra binds are read-only in confined mode, and `env` is applied to the payload,
-not the gate. `deadline` is absolute time in seconds on the running asyncio
-loop's clock (for example, `asyncio.get_running_loop().time() + 30`). In confined
-mode it covers waiting for the launch lock, setup and execution. Expiry before
+Both methods register the submission immediately and return a coroutine you can
+`await` directly or schedule with `asyncio.create_task`. `run` runs shell text.
+`run_trusted` executes fixed host-supplied argv without a shell; never derive
+`argv`, `ro_binds`, or `env` from model-chosen values. Its extra binds are
+read-only in confined mode, and `env` is applied to the payload, not the gate.
+`deadline` is absolute time in seconds on the running asyncio loop's clock
+(for example, `asyncio.get_running_loop().time() + 30`). In confined mode it
+covers waiting for the launch lock, setup and execution. Expiry before
 authorization raises a denial unless cancellation interrupts the launch; after
 authorization the launcher can return a result with `timed_out=True`. Teardown
 still joins its witnesses and may outlast the deadline.
@@ -246,13 +250,18 @@ All three errors below are exported from `nemoir_runtime` and carry diagnostic
 | `ConfinementUnavailableError` (`ConfinementError`) | Availability checks, including official run-start preflight, cannot establish the required Linux, bubblewrap or gate support. |
 | `ConfinementDeniedError` (`ConfinementError`) | A launch is refused during validation or setup (including an unavailable probe discovered at launch), or the authorized program fails to execute. |
 
-A shell adapter must not swallow an interrupted launcher call: if either launcher
-method exits without returning a `LaunchResult` (including during preflight), the
-enclosing tool call fails even if the adapter returns normally after a later
-successful launch. On normal handler return, dispatch raises the recorded denial,
-if any, or a `ConfinementError`; cancellation that propagates from the handler
-remains cancellation. This rule also applies to unconfined launcher calls in
-opt-out mode.
+A tool call cannot complete if either launcher entry point was invoked during
+its shell dispatch and that submission did not deliver a `LaunchResult`. This
+includes use of a launcher saved from a previous call, cancellation before a
+scheduled coroutine starts, and returning before a scheduled launch runs. A
+later successful submission does not clear an incomplete one. On normal handler
+return, dispatch raises the recorded denial, if any, or a `ConfinementError`;
+cancellation that propagates from the handler remains cancellation. This rule
+also applies to unconfined launcher calls in opt-out mode.
+
+Handlers and adapters are trusted host code. Invoking a launcher only after the
+shell dispatch has ended, or from another thread or event loop, is outside this
+accounting. A saved launcher remains revoked after its dispatch ends.
 
 #### Trace labels and archive markers
 

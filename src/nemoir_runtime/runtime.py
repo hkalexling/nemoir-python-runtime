@@ -52,6 +52,7 @@ from nemoir_runtime.confine import (
     ConfinementConfig,
     RunConfinement,
     StageConfinementPlan,
+    bind_shell_call,
     declared_exposed_roots,
     require_bwrap_available,
 )
@@ -4609,11 +4610,14 @@ class WorkflowRuntime:
         )
         try:
             try:
-                try:
-                    result = await self._tools.call(capability, tool_args, ctx, tool_name=tool_name)
-                finally:
-                    if launcher is not None:
-                        await launcher.aclose()
+                with bind_shell_call(mode):
+                    try:
+                        result = await self._tools.call(
+                            capability, tool_args, ctx, tool_name=tool_name
+                        )
+                    finally:
+                        if launcher is not None:
+                            await launcher.aclose()
             except Exception as handler_error:
                 terminal = mode.terminal_error if mode is not None else None
                 if terminal is not None and terminal is not handler_error:

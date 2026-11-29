@@ -20,6 +20,7 @@ import socket
 import stat
 from collections import defaultdict, deque
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
@@ -1005,8 +1006,8 @@ class CallModeRecord:
     launches: int = 0
     denial: ConfinementDeniedError | None = None
     failure: ConfinementError | None = None
-    # Include in-flight launches. Only a launch returning its own result can
-    # remove its entry, so a later success cannot erase an earlier failure.
+    # Include submissions whose coroutines have not started. Only a submission
+    # returning its own result can remove its entry.
     incomplete_launches: int = 0
 
     def fail(self, exc: ConfinementError) -> None:
@@ -1028,6 +1029,29 @@ class CallModeRecord:
         if self.denial is not None:
             return "denied"
         return "bwrap" if self.launches else "host-handler"
+
+
+@dataclass
+class _ShellCallBinding:
+    record: CallModeRecord | None
+
+
+_SHELL_CALL: ContextVar[_ShellCallBinding | None] = ContextVar("shell_call", default=None)
+
+
+@contextmanager
+def bind_shell_call(record: CallModeRecord | None) -> Generator[None, None, None]:
+    if record is None:
+        yield
+        return
+    binding = _ShellCallBinding(record)
+    token = _SHELL_CALL.set(binding)
+    try:
+        yield
+    finally:
+        # Child tasks inherit the binding, so resetting only this context is not enough.
+        binding.record = None
+        _SHELL_CALL.reset(token)
 
 
 class _Output:
@@ -1850,11 +1874,13 @@ class ConfinedLauncher:
         plan = StageConfinementPlan(ConfinementConfig(), (cwd,))
         return cls(plan, CallModeRecord(), asyncio.Lock())
 
-    async def run(self, command: str, *, cwd: Path, deadline: float) -> LaunchResult:
-        """Run a command with an absolute asyncio-loop deadline (in seconds)."""
-        return await self._submit((command,), cwd, deadline, (), use_shell=True)
+    def run(
+        self, command: str, *, cwd: Path, deadline: float
+    ) -> Coroutine[object, object, LaunchResult]:
+        """Submit a command with an absolute asyncio-loop deadline (in seconds)."""
+        return self._submit((command,), cwd, deadline, (), use_shell=True)
 
-    async def run_trusted(
+    def run_trusted(
         self,
         argv: Sequence[str],
         *,
@@ -1862,13 +1888,13 @@ class ConfinedLauncher:
         deadline: float,
         ro_binds: Sequence[Path] = (),
         env: Mapping[str, str] | None = None,
-    ) -> LaunchResult:
-        """Run a host adapter's fixed argv, not a shell command.
+    ) -> Coroutine[object, object, LaunchResult]:
+        """Submit a host adapter's fixed argv, not a shell command.
 
         Model-chosen values must never flow into argv, ro_binds or env. Extra
         environment is supplied to the program itself only after authorization.
         """
-        return await self._submit(argv, cwd, deadline, ro_binds, use_shell=False, environment=env)
+        return self._submit(argv, cwd, deadline, ro_binds, use_shell=False, environment=env)
 
     @staticmethod
     def _trusted_args(argv: Sequence[str]) -> tuple[str, ...]:
@@ -1895,12 +1921,7 @@ class ConfinedLauncher:
                 raise ValueError(msg)
         return extra
 
-    def _require_active(self) -> None:
-        if self._revoked:
-            msg = "shell launcher is no longer active"
-            raise ConfinementError(msg)
-
-    async def _submit(
+    def _submit(
         self,
         trailing: Sequence[str],
         cwd: Path,
@@ -1909,9 +1930,38 @@ class ConfinedLauncher:
         *,
         use_shell: bool,
         environment: Mapping[str, str] | None = None,
+    ) -> Coroutine[object, object, LaunchResult]:
+        binding = _SHELL_CALL.get()
+        calling_record = binding.record if binding is not None else None
+        accepted = not self._revoked and (calling_record is None or calling_record is self._mode)
+        if calling_record is not None:
+            calling_record.incomplete_launches += 1
+        elif accepted:  # Unbound launchers (e.g. standalone use) use their own record.
+            self._mode.incomplete_launches += 1
+        return self._run_submission(
+            trailing,
+            cwd,
+            deadline,
+            ro_binds,
+            accepted=accepted,
+            use_shell=use_shell,
+            environment=environment,
+        )
+
+    async def _run_submission(
+        self,
+        trailing: Sequence[str],
+        cwd: Path,
+        deadline: float,
+        ro_binds: Sequence[Path],
+        *,
+        accepted: bool,
+        use_shell: bool,
+        environment: Mapping[str, str] | None,
     ) -> LaunchResult:
-        self._mode.incomplete_launches += 1
-        self._require_active()
+        if not accepted or self._revoked:
+            msg = "shell launcher is no longer active"
+            raise ConfinementError(msg)
         if not use_shell:
             try:
                 trailing = self._trusted_args(trailing)
@@ -1938,6 +1988,7 @@ class ConfinedLauncher:
 
     async def aclose(self) -> None:
         """Revoke the capability and confirm any launch a host handler left active."""
+        # Submissions without a task are already counted and cannot start after this.
         self._revoked = True
         tasks = tuple(self._tasks)
         for task in tasks:
