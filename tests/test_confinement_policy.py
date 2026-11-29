@@ -85,9 +85,11 @@ async def test_preflight_checks_every_registered_official_handler_before_start(
     calls: list[Path] = []
     probe = confine._probe_bwrap
 
-    async def observe_probe(path: Path, config: ConfinementConfig) -> None:
+    async def observe_probe(
+        path: Path, config: ConfinementConfig, verdict: confine._ProbeVerdict
+    ) -> None:
         calls.append(path)
-        await probe(path, config)
+        await probe(path, config, verdict)
 
     monkeypatch.setattr(confine, "_probe_bwrap", observe_probe)
     events: list[WorkflowEvent] = []
@@ -353,10 +355,12 @@ async def test_real_successful_preflight_caches_executable_identity_and_namespac
     probe = confine._probe_bwrap
     profiles: list[bool] = []
 
-    async def count(path: Path, config: ConfinementConfig) -> None:
+    async def count(
+        path: Path, config: ConfinementConfig, verdict: confine._ProbeVerdict
+    ) -> None:
         assert path == exe
         profiles.append(config.share_net)
-        await probe(path, config)
+        await probe(path, config, verdict)
 
     monkeypatch.setattr(confine, "_probe_bwrap", count)
     config = ConfinementConfig(bwrap_path=exe)

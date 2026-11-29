@@ -1305,12 +1305,51 @@ class _LaunchOwnership:
     needs_confirmation: bool = False
 
 
+_POSITIVE_PROBE_ERROR = "bubblewrap gate probe did not complete successfully"
+_NEGATIVE_PROBE_ERROR = (
+    "bubblewrap gate did not report ENOENT for a missing executable; "
+    "synchronous posix_spawn exec errors are required"
+)
+
+
+@dataclass
+class _ProbeVerdict:
+    # Never count probe authorization as a payload launch. Only a known
+    # capability failure can affect the dispatch's observed mode.
+    negative: bool = False
+    failure: ConfinementError | None = None
+
+    def observe(
+        self,
+        status: _PayloadStatus,
+        primary: BaseException | None,
+        exit_code: int | None,
+        *,
+        timed_out: bool,
+        pending_eof: bool,
+    ) -> None:
+        failure = status.denial or (primary if isinstance(primary, ConfinementError) else None)
+        if self.negative:
+            # An exact ENOENT frame is not a refusal, even while waiting for
+            # EOF to decide whether this leg passed. Recheck after teardown.
+            if status.denial is not None and status.exec_errno == errno.ENOENT and (
+                pending_eof or status.eof
+            ):
+                return
+            if failure is not None or timed_out or exit_code is not None:
+                self.failure = ConfinementUnavailableError(_NEGATIVE_PROBE_ERROR)
+        elif failure is not None:
+            self.failure = failure
+        elif timed_out or exit_code not in (None, 0):
+            self.failure = ConfinementUnavailableError(_POSITIVE_PROBE_ERROR)
+
+
 async def _supervise(
     bwrap: Path,
     options: Sequence[str],
     gate_argv: Sequence[str],
     deadline: float,
-    mode: CallModeRecord,
+    record: CallModeRecord | _ProbeVerdict,
     ownership: _LaunchOwnership,
     *,
     status: _PayloadStatus | None = None,
@@ -1422,6 +1461,14 @@ async def _supervise(
         if cancellation is not None:
             raise cancellation
 
+    def record_verdict(primary: BaseException | None, *, pending_eof: bool) -> None:
+        if isinstance(record, _ProbeVerdict):
+            record.observe(status, primary, exit_code, timed_out=timed_out, pending_eof=pending_eof)
+        elif status.denial is not None:
+            record.fail(status.denial)
+        elif isinstance(primary, ConfinementDeniedError):
+            record.fail(primary)
+
     try:
         async with asyncio.timeout_at(deadline):
             if asyncio.get_running_loop().time() >= deadline:
@@ -1463,10 +1510,11 @@ async def _supervise(
             await _wait_ready(control)
             if failures:
                 msg = "bubblewrap setup lost a required confirmation watcher"
-                raise ConfinementDeniedError(msg) from failures[0]  # noqa: TRY301
+                raise ConfinementDeniedError(msg) from failures[0]
             await _authorize(control, deadline)
             released = True
-            mode.launches += 1
+            if isinstance(record, CallModeRecord):
+                record.launches += 1
             control.shutdown(socket.SHUT_WR)
             exit_code = await _read_payload_status(control, status)
             await confirm()
@@ -1475,7 +1523,6 @@ async def _supervise(
             denial = ConfinementDeniedError(
                 "bubblewrap setup deadline expired before authorization"
             )
-            mode.fail(denial)
             raise denial from exc
         timed_out = True
     except (OSError, ValueError, RuntimeError) as exc:
@@ -1485,19 +1532,14 @@ async def _supervise(
             msg = f"supervising the authorized shell failed: {exc}"
             raise ConfinementError(msg) from exc
         denial = ConfinementDeniedError(f"could not set up bubblewrap: {exc}")
-        mode.fail(denial)
         raise denial from exc
-    except ConfinementDeniedError as exc:
-        # Preserve a setup denial even if its cleanup is later cancelled.
-        mode.fail(exc)
-        raise
     finally:
         pending_error_eof = status.denial is not None and not status.complete
-        if status.denial is not None:
-            mode.fail(status.denial)
+        primary = sys.exception()
+        # Preserve a known failure before cancellation can win out at the join.
+        record_verdict(primary, pending_eof=pending_error_eof)
         if not pending_error_eof:
             control.close()  # EOF without the exact GO frame never authorizes.
-        primary = sys.exception()
         try:
             await finish_teardown()
         except asyncio.CancelledError as exc:
@@ -1516,8 +1558,7 @@ async def _supervise(
                     )
                 finally:
                     control.close()
-                if status.denial is not None:
-                    mode.fail(status.denial)
+                record_verdict(primary, pending_eof=False)
             close_spawn_fds()
             if info_r is not None:
                 os.close(info_r)
@@ -1548,7 +1589,7 @@ async def _supervise(
 _PREFLIGHT_OK: set[tuple[Path, int, int, int, bool, tuple[_ExecutableIdentity, ...]]] = set()
 
 
-async def _probe_bwrap(bwrap: Path, config: ConfinementConfig) -> None:
+async def _probe_bwrap(bwrap: Path, config: ConfinementConfig, verdict: _ProbeVerdict) -> None:
     """Actually run the real flags and the same gate, without host grants."""
     base = _base_mounts()
     binds = tuple(_host_bind(m.target, directory=True) for m in base if m.option == "--ro-bind")
@@ -1560,28 +1601,24 @@ async def _probe_bwrap(bwrap: Path, config: ConfinementConfig) -> None:
         args,
         _gate_argv((*_SHELL_EXEC, "true")),
         asyncio.get_running_loop().time() + _PREFLIGHT_TIMEOUT,
-        CallModeRecord(),
+        verdict,
         _LaunchOwnership(),
     )
     if result.exit_code != 0:
-        msg = "bubblewrap gate probe did not complete successfully"
-        raise ConfinementUnavailableError(msg)
+        raise ConfinementUnavailableError(_POSITIVE_PROBE_ERROR)
 
     # This probe has a fresh /tmp with no host grants. If libc instead starts
     # a child that exits 127, the gate reports S, not E, and is unsuitable.
     missing = f"{_PRIVATE_TMP}/nemoir-probe-missing"
     status = _PayloadStatus()
-    msg = (
-        "bubblewrap gate did not report ENOENT for a missing executable; "
-        "synchronous posix_spawn exec errors are required"
-    )
+    verdict.negative = True
     try:
         await _supervise(
             bwrap,
             args,
             _gate_argv((missing,)),
             asyncio.get_running_loop().time() + _PREFLIGHT_TIMEOUT,
-            CallModeRecord(),
+            verdict,
             _LaunchOwnership(),
             status=status,
         )
@@ -1592,16 +1629,19 @@ async def _probe_bwrap(bwrap: Path, config: ConfinementConfig) -> None:
             and status.exec_errno == errno.ENOENT
         ):
             return
-        raise ConfinementUnavailableError(msg) from exc
-    raise ConfinementUnavailableError(msg)
+        raise ConfinementUnavailableError(_NEGATIVE_PROBE_ERROR) from exc
+    raise ConfinementUnavailableError(_NEGATIVE_PROBE_ERROR)
 
 
 async def require_bwrap_available(
     selection: BwrapSelection,
     config: ConfinementConfig,
     grants: Sequence[Path],
+    *,
+    mode: CallModeRecord | None = None,
 ) -> None:
     bwrap = selection.require()
+    verdict = _ProbeVerdict()
     try:
         _, info = selection.checked()
         # The probe invokes a host executable; do not run a grant-owned file.
@@ -1611,8 +1651,13 @@ async def require_bwrap_available(
         gate_identity = _check_trusted_gate(base, binds)
         key = (bwrap, info.st_dev, info.st_ino, info.st_mtime_ns, config.share_net, gate_identity)
         if key not in _PREFLIGHT_OK:
-            await _probe_bwrap(bwrap, config)
+            await _probe_bwrap(bwrap, config, verdict)
             _PREFLIGHT_OK.add(key)
+    except asyncio.CancelledError:
+        if mode is not None and verdict.failure is not None:
+            msg = f"bubblewrap preflight failed for {bwrap}: {verdict.failure.message}"
+            mode.fail(ConfinementDeniedError(msg))
+        raise
     except ConfinementError as exc:
         msg = f"bubblewrap preflight failed for {bwrap}: {exc.message}"
         raise ConfinementUnavailableError(msg) from exc
@@ -1898,7 +1943,9 @@ class ConfinedLauncher:
                 async with asyncio.timeout_at(deadline):
                     if asyncio.get_running_loop().time() >= deadline:
                         raise TimeoutError
-                    await require_bwrap_available(selection, self._plan.config, mount_plan.grants)
+                    await require_bwrap_available(
+                        selection, self._plan.config, mount_plan.grants, mode=self._mode
+                    )
                 return await self._run_mounted(
                     bwrap,
                     args,
