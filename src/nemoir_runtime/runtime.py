@@ -79,6 +79,7 @@ from nemoir_runtime.effects import (
     EffectMediator,
 )
 from nemoir_runtime.errors import (
+    ConfinementError,
     ContractDeniedError,
     DataUnavailableError,
     MaxStepsExceededError,
@@ -4618,10 +4619,17 @@ class WorkflowRuntime:
                 if terminal is not None and terminal is not handler_error:
                     raise terminal from handler_error
                 raise
-            if mode is not None and (terminal := mode.terminal_error) is not None:
-                # Refused setup or unresolved cleanup remains authoritative
-                # even when a trusted adapter returned or translated it.
-                raise terminal  # noqa: TRY301
+            if mode is not None:
+                terminal = mode.terminal_error
+                if mode.incomplete_launches and mode.denial is None:
+                    launch = "unconfined" if mode.opted_out else "confined"
+                    message = f"{launch} launch was interrupted before it produced a result"
+                    if terminal is not None:
+                        # Keep diagnostics from known non-denial failures (e.g. cleanup).
+                        message = f"{message}: {terminal.message}"
+                    raise ConfinementError(message) from terminal  # noqa: TRY301
+                if terminal is not None:
+                    raise terminal  # noqa: TRY301
         except Exception as exc:
             # The handler failed after the permits were consumed: record the
             # external outcome first, without letting a trace failure replace
@@ -4657,7 +4665,7 @@ class WorkflowRuntime:
             except asyncio.CancelledError:
                 raise
             except BaseException as event_exc:
-                if mode is None or mode.terminal_error is None:
+                if mode is None or (mode.terminal_error is None and not mode.incomplete_launches):
                     raise
                 exc.add_note(f"tool_call_failed event emission failed: {event_exc!r}")
             raise

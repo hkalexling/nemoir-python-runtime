@@ -746,9 +746,13 @@ async def test_dispatch_revokes_and_reaps_a_still_active_launch(
         await _wait_for_path(tmp_path / "started")
         return "returned without awaiting launcher"
 
-    await _shell_runtime(ToolRegistry([shell_adapter])).run(
-        {"command": "touch started; exec sleep 30"}
-    )
+    with pytest.raises(
+        ConfinementError,
+        match="confined launch was interrupted before it produced a result",
+    ):
+        await _shell_runtime(ToolRegistry([shell_adapter])).run(
+            {"command": "touch started; exec sleep 30"}
+        )
     (task,) = launches
     assert task.cancelled()
     assert (tmp_path / "started").exists()

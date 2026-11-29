@@ -174,9 +174,9 @@ Host code can set `WorkflowRuntime(..., confinement=ConfinementConfig(mode="off"
 (import `ConfinementConfig` from `nemoir_runtime`). Generated hosts can set
 `NEMOIR_SHELL_CONFINEMENT=off` before constructing the runtime; explicit
 configuration takes precedence. Opting out restores legacy **unconfined**
-behavior for the official shell handlers in that runtime. Trusted adapters using
-`ToolContext.launcher.run_trusted(...)` still execute the program directly in
-this mode, including when they supply extra environment variables. A missing
+process execution for the official shell handlers in that runtime. Trusted adapters
+using `ToolContext.launcher.run_trusted(...)` still execute the program directly
+in this mode, including when they supply extra environment variables. A missing
 program raises `RuntimeError` (`failed to spawn process`) rather than
 returning exit status 127. The run records opt-out in its archive, or warns
 once on stderr if no archive is recorded. Workflow inputs and run options
@@ -226,9 +226,9 @@ extra binds are read-only in confined mode, and `env` is applied to the payload,
 not the gate. `deadline` is absolute time in seconds on the running asyncio
 loop's clock (for example, `asyncio.get_running_loop().time() + 30`). In confined
 mode it covers waiting for the launch lock, setup and execution. Expiry before
-authorization is a denial; an authorized payload that runs out of time can
-return `timed_out=True`. Teardown still joins its witnesses and may outlast the
-deadline.
+authorization raises a denial unless cancellation interrupts the launch; after
+authorization the launcher can return a result with `timed_out=True`. Teardown
+still joins its witnesses and may outlast the deadline.
 
 On a cache miss, availability is checked before a confined payload can launch:
 with no host grants, a real gate must run a shell successfully and a second gate
@@ -246,12 +246,13 @@ All three errors below are exported from `nemoir_runtime` and carry diagnostic
 | `ConfinementUnavailableError` (`ConfinementError`) | Availability checks, including official run-start preflight, cannot establish the required Linux, bubblewrap or gate support. |
 | `ConfinementDeniedError` (`ConfinementError`) | A launch is refused during validation or setup (including an unavailable probe discovered at launch), or the authorized program fails to execute. |
 
-An adapter cannot turn a denied launch into a successful call by catching the
-error. If cancellation wins during teardown, a refusal already established by
-launch setup, an exec-error frame, or the availability probe remains recorded as
-`denied`. The failure event still reports cancellation if the adapter lets it
-propagate; if the adapter catches it and returns, the call raises the recorded
-denial. Cancellation alone does not establish a refusal.
+A shell adapter must not swallow an interrupted launcher call: if either launcher
+method exits without returning a `LaunchResult` (including during preflight), the
+enclosing tool call fails even if the adapter returns normally after a later
+successful launch. On normal handler return, dispatch raises the recorded denial,
+if any, or a `ConfinementError`; cancellation that propagates from the handler
+remains cancellation. This rule also applies to unconfined launcher calls in
+opt-out mode.
 
 #### Trace labels and archive markers
 
@@ -263,10 +264,12 @@ denial. Cancellation alone does not establish a refusal.
 
 On a shell call, `bwrap` means the launcher authorized a payload; `host-handler`
 means it observed no payload authorization or refusal; `denied` records a
-refusal; `unconfined` records host opt-out. These labels are not attestation or
-proof that a handler used no other subprocesses. Older consumers with a fixed
-metadata allowlist (including the current Web runtime) reject archives with the
-new field until updated.
+refusal; `unconfined` records host opt-out. On interruption the observed label
+is best effort: `denied` if a denial was recorded by the time the call fails,
+otherwise what had been observed up to then. These labels are not attestation
+or proof that a handler used no other subprocesses. Older consumers with a
+fixed metadata allowlist (including the current Web runtime) reject archives
+with the new field until updated.
 
 A confined live run can still write its final archive to an exposed tree, but
 if the sibling `.partial` marker would be in a declared exposed tree, the runtime

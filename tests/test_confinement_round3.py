@@ -12,7 +12,11 @@ from typing import TYPE_CHECKING, Literal
 import pytest
 
 from nemoir_runtime import ConfinementConfig, confine
-from nemoir_runtime.errors import ConfinementDeniedError, ConfinementUnavailableError
+from nemoir_runtime.errors import (
+    ConfinementDeniedError,
+    ConfinementError,
+    ConfinementUnavailableError,
+)
 from nemoir_runtime.official_tools import run_shell
 from nemoir_runtime.tools import ToolContext, ToolRegistry, tool
 
@@ -441,7 +445,11 @@ async def test_cold_preflight_interruption_preserves_only_known_denial(
             with pytest.raises(ConfinementDeniedError, match=refusal):
                 await task
         else:
-            await task
+            with pytest.raises(
+                ConfinementError,
+                match="confined launch was interrupted before it produced a result",
+            ):
+                await task
     finally:
         release.set()
         if not task.done():
@@ -455,13 +463,12 @@ async def test_cold_preflight_interruption_preserves_only_known_denial(
     assert all(child.returncode is not None for child in processes)
     assert not cache
     assert not (ws / "started").exists()
-    completed = handled and not fails
     (call,) = [e for e in events if e.kind in {"tool_call_failed", "tool_call_completed"}]
-    assert call.kind == ("tool_call_completed" if completed else "tool_call_failed")
+    assert call.kind == "tool_call_failed"
     assert call.metadata["confinement"] == ("denied" if fails else "host-handler")
     if not handled:
         assert call.metadata["error_type"] == "Cancelled"
-    assert any(e.kind == "run_completed" for e in events) == completed
+    assert not any(e.kind == "run_completed" for e in events)
 
 
 async def test_cancelled_probe_records_a_late_spawn_failure(

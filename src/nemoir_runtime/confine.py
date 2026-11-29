@@ -1005,6 +1005,9 @@ class CallModeRecord:
     launches: int = 0
     denial: ConfinementDeniedError | None = None
     failure: ConfinementError | None = None
+    # Include in-flight launches. Only a launch returning its own result can
+    # remove its entry, so a later success cannot erase an earlier failure.
+    incomplete_launches: int = 0
 
     def fail(self, exc: ConfinementError) -> None:
         if isinstance(exc, ConfinementDeniedError):
@@ -1865,25 +1868,7 @@ class ConfinedLauncher:
         Model-chosen values must never flow into argv, ro_binds or env. Extra
         environment is supplied to the program itself only after authorization.
         """
-        self._require_active()
-        try:
-            trailing = self._trusted_args(argv)
-            extra_env = self._trusted_environment(env)
-            extra_binds = tuple(Path(bind) for bind in ro_binds)
-        except (AttributeError, TypeError, ValueError) as exc:
-            if self._plan.config.mode == "off":
-                raise
-            denial = ConfinementDeniedError(str(exc))
-            self._mode.fail(denial)
-            raise denial from exc
-        return await self._submit(
-            trailing,
-            cwd,
-            deadline,
-            extra_binds,
-            use_shell=False,
-            environment=extra_env,
-        )
+        return await self._submit(argv, cwd, deadline, ro_binds, use_shell=False, environment=env)
 
     @staticmethod
     def _trusted_args(argv: Sequence[str]) -> tuple[str, ...]:
@@ -1925,7 +1910,19 @@ class ConfinedLauncher:
         use_shell: bool,
         environment: Mapping[str, str] | None = None,
     ) -> LaunchResult:
+        self._mode.incomplete_launches += 1
         self._require_active()
+        if not use_shell:
+            try:
+                trailing = self._trusted_args(trailing)
+                environment = self._trusted_environment(environment)
+                ro_binds = tuple(Path(bind) for bind in ro_binds)
+            except (AttributeError, TypeError, ValueError) as exc:
+                if self._plan.config.mode == "off":
+                    raise
+                denial = ConfinementDeniedError(str(exc))
+                self._mode.fail(denial)
+                raise denial from exc
         task = asyncio.create_task(
             self._launch(
                 trailing, cwd, deadline, ro_binds, use_shell=use_shell, environment=environment
@@ -1933,9 +1930,11 @@ class ConfinedLauncher:
         )
         self._tasks.add(task)
         try:
-            return await task
+            result = await task
         finally:
             self._tasks.discard(task)
+        self._mode.incomplete_launches -= 1
+        return result
 
     async def aclose(self) -> None:
         """Revoke the capability and confirm any launch a host handler left active."""
