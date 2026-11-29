@@ -21,6 +21,7 @@ import sys
 from collections import defaultdict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, TypeVar, cast, get_args
 
@@ -28,7 +29,7 @@ from .errors import ConfinementDeniedError, ConfinementError, ConfinementUnavail
 from .subjects import Nm1Error, is_selected, validate_path, validate_provider, walk_tree_metadata
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Coroutine, Generator, Mapping, Sequence
 
     from .subjects import SubjectProvider
 
@@ -1259,32 +1260,6 @@ async def _discard_to_eof(reader: asyncio.StreamReader, failures: list[Exception
             await asyncio.sleep(0.01)
 
 
-async def _join_witness(
-    waiter: asyncio.Task[None] | None,
-    recover: Callable[[], Awaitable[None]],
-    failures: list[Exception],
-) -> bool:
-    """True if a cancelled witness's proof had to be re-established."""
-    if waiter is None:
-        await recover()
-        return False
-    try:
-        await asyncio.shield(waiter)
-    except asyncio.CancelledError:
-        owner = asyncio.current_task()
-        if not waiter.cancelled() or (owner is not None and owner.cancelling()):
-            # Cancelling the owner is handled by its termination/finally path.
-            raise
-        # The witness itself was lost. Re-establish the proof in the owner,
-        # without relying on another independently cancellable watcher task.
-        await recover()
-        return True
-    except Exception as exc:
-        failures.append(exc)
-        await recover()
-    return False
-
-
 def _verify_init_origin(pid: int, outer_pid: int) -> None:
     # Reject a stale/reused child PID rather than signal an unrelated
     # process. bwrap may have intermediate parent processes.
@@ -1342,9 +1317,8 @@ async def _supervise(
     init_fd: int | None = None
     spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
     proc: asyncio.subprocess.Process | None = None
-    init_waiter: asyncio.Task[None] | None = None
-    reap_waiter: asyncio.Task[None] | None = None
-    drains: tuple[tuple[asyncio.StreamReader, asyncio.Task[None]], ...] = ()
+    witnesses: dict[asyncio.Task[None], Callable[[], Coroutine[object, object, None]]] = {}
+    lost_witness = False
     failures: list[Exception] = []
     info_r = info_w = None
     control, gate = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1356,41 +1330,46 @@ async def _supervise(
             os.close(info_w)
             info_w = None
 
+    def watch(
+        observation: Coroutine[object, object, None],
+        recover: Callable[[], Coroutine[object, object, None]],
+    ) -> None:
+        witnesses[asyncio.create_task(observation)] = recover
+
     async def spawned() -> None:
-        nonlocal proc, drains, reap_waiter
+        nonlocal proc
         if proc is None and spawn is not None:
             child = await asyncio.shield(spawn)
             proc = child
             close_spawn_fds()
-            reap_waiter = asyncio.create_task(_watch_reap(child, failures))
-            pipes = ((child.stdout, output.stdout), (child.stderr, output.stderr))
-            drains = tuple(
-                (reader, asyncio.create_task(_watch_pipe(output, reader, chunks, failures)))
-                for reader, chunks in pipes
-                if reader is not None
-            )
-            if child.stdout is None or child.stderr is None:
-                failures.append(ConfinementError("bubblewrap output pipes are unavailable"))
+            watch(_watch_reap(child, failures), partial(_confirm_reaped, child))
+            for reader, chunks in ((child.stdout, output.stdout), (child.stderr, output.stderr)):
+                if reader is None:
+                    failures.append(ConfinementError("bubblewrap output pipes are unavailable"))
+                else:
+                    watch(
+                        _watch_pipe(output, reader, chunks, failures),
+                        partial(_discard_to_eof, reader, failures),
+                    )
 
     async def confirm() -> None:
-        lost_witness = False
-        fd, child = init_fd, proc
-        if fd is not None:
-            lost_witness |= await _join_witness(
-                init_waiter,
-                lambda: _confirm_init_by_poll(fd, failures),
-                failures,
-            )
-        if child is not None:
-            lost_witness |= await _join_witness(
-                reap_waiter, lambda: _confirm_reaped(child), failures
-            )
-        for reader, drain in drains:
-            lost_witness |= await _join_witness(
-                drain,
-                lambda reader=reader: _discard_to_eof(reader, failures),
-                failures,
-            )
+        nonlocal lost_witness
+        # Process.wait() on some asyncio transports can depend on a paused
+        # pipe reaching EOF. Recover each lost witness without waiting for
+        # the others. The tasks remain owned across deadline/cancellation.
+        while witnesses:
+            done, _ = await asyncio.wait(witnesses, return_when=asyncio.FIRST_COMPLETED)
+            for waiter in done:
+                recover = witnesses.pop(waiter)
+                if waiter.cancelled():
+                    lost_witness = True
+                elif (failure := waiter.exception()) is not None:
+                    if not isinstance(failure, Exception):
+                        failure = ConfinementError(repr(failure))
+                    failures.append(failure)
+                else:
+                    continue
+                witnesses[asyncio.create_task(recover())] = recover
         ownership.needs_confirmation = False
         if lost_witness:
             # Propagate only *after* every proof is joined. The outer finally
@@ -1471,7 +1450,10 @@ async def _supervise(
             assert proc is not None  # noqa: S101 - populated by successful spawn
             init_fd = _open_init_pidfd(init_pid, proc.pid)
             started = asyncio.Event()
-            init_waiter = asyncio.create_task(_watch_init(init_fd, failures, started))
+            watch(
+                _watch_init(init_fd, failures, started),
+                partial(_confirm_init_by_poll, init_fd, failures),
+            )
             await started.wait()
             await _wait_ready(control)
             if failures:
