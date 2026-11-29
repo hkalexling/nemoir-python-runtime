@@ -165,7 +165,9 @@ async def test_real_gate_token_protocol(tmp_path: Path, writes: list[bytes]) -> 
             executable,
             *args,
             "--",
-            *confine._gate_argv((*confine._SHELL_EXEC, "touch started; printf 'ran'")),
+            *confine._gate_argv(
+                (*confine._SHELL_EXEC, "touch started; printf 'ran'"), cwd=tmp_path
+            ),
             stdin=child.fileno(),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -328,7 +330,7 @@ async def test_adapter_env_not_present_in_real_gate(
     )
     gate_env, payload_out = result.stdout.split("\n")
     environment = dict(record.split("=", 1) for record in gate_env.rstrip("\0").split("\0"))
-    assert environment.pop("PWD", str(tmp_path)) == str(tmp_path)  # bwrap sets PWD on --chdir
+    assert environment.pop("PWD", "/") == "/"  # bwrap starts the gate at its fixed cwd
     assert environment == confine._BASE_ENV
     assert payload_out == "later"
     assert (tmp_path / "started").exists()
@@ -1141,7 +1143,7 @@ async def test_overlapping_destinations_and_shared_placeholder(
     seen: list[list[dict[str, object]]] = []
 
     async def inspect_journal(*a: Any, **kw: Any) -> asyncio.subprocess.Process:
-        if a[a.index("--chdir") + 1] != "/":  # observe the call, not the no-grant preflight
+        if str(ws) in a[: a.index("--info-fd")]:  # observe the grant, not the no-grant preflight
             journal = state / "placeholders.json"
             seen.append(json.loads(journal.read_text()) if journal.exists() else [])
         return await spawn(*a, **kw)

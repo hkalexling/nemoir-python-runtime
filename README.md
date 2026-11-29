@@ -152,13 +152,20 @@ deployments.
 
 Official `run_shell` and `run_check` use bubblewrap by default. A live workflow
 that can reach `os.shell` and registers either official handler checks availability
-before stages start. It needs Linux with unprivileged user namespaces, pidfds,
-bubblewrap with `--info-fd` and `--disable-userns`, and a trusted system
-`/usr/bin/python3` with its standard library. The gate in the read-only system
-base authorizes an exact byte frame and returns the payload's signed wait
-status, without passing its control socket to the payload. A configured
-bubblewrap must not be writable by the runtime user or have multiple links.
-Mediated setup failure raises rather than returning a shell exit code. Trusted custom
+before stages start. It needs Linux with unprivileged user namespaces and
+pidfds; bubblewrap with `--info-fd`, `--disable-userns`, and `--as-pid-1`; and
+system `/usr/bin/python3` with its standard library (including `ctypes` and
+`os.posix_spawn` with synchronous exec errors, as on modern glibc). A runtime
+virtual environment alone is not sufficient. The installed interpreters,
+stdlib, and native libraries in the read-only system base must be trusted
+and immutable to the payload's host uid.
+
+The gate starts in `/` with a fixed environment, authorizes an exact byte
+frame, and returns the executed payload's signed wait status. The payload
+receives its own cwd and environment only after authorization and does not
+inherit the gate's control socket. A configured bubblewrap must not be
+writable by the runtime user or have multiple links. Mediated setup failure
+raises rather than returning a shell exit code. Trusted custom
 handlers may use `ToolContext.launcher`; subprocesses they start themselves
 are not confined. This is a direct filesystem-write and process-lifetime
 boundary, not a general host sandbox.

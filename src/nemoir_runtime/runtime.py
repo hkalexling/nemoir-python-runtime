@@ -4652,7 +4652,7 @@ class WorkflowRuntime:
                     capability=capability,
                     tool_name=resolved_name,
                     error=str(_active_exception()),
-                    metadata={"confinement": mode.mode} if mode is not None else None,
+                    metadata={"confinement": mode.mode} if mode is not None else {},
                 )
             except asyncio.CancelledError:
                 raise

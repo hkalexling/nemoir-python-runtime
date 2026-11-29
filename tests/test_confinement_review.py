@@ -11,7 +11,7 @@ import pwd
 import shlex
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 
@@ -268,7 +268,10 @@ async def test_output_processing_error_discards_to_eof_and_joins_other_pipe(
     assert f"injected {broken} processing error" in str(exc)
 
 
-@pytest.mark.parametrize("fault", ["translated", "sink-failure", "empty-argv", "bad-environment"])
+@pytest.mark.parametrize(
+    "fault",
+    ["translated", "sink-failure", "empty-argv", "bad-environment", "bad-bind"],
+)
 async def test_setup_denial_wins_over_handler_and_observer_failures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -276,18 +279,26 @@ async def test_setup_denial_wins_over_handler_and_observer_failures(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     failures: list[WorkflowEvent] = []
+    invalid_setup = fault in {"empty-argv", "bad-environment", "bad-bind"}
+
+    def unexpected_plan(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("malformed trusted arguments reached mount planning")
+
+    if invalid_setup:
+        monkeypatch.setattr(confine, "_build_mount_plan", unexpected_plan)
 
     @tool(capability="os.shell", description="Host error adapter")
     async def custom(*, command: str, ctx: ToolContext) -> str:
         assert ctx.launcher is not None
         launch = ctx.launcher
-        if fault in {"empty-argv", "bad-environment"}:
+        if invalid_setup:
             with pytest.raises(ConfinementDeniedError):
                 await launch.run_trusted(
                     () if fault == "empty-argv" else ("/bin/true",),
                     cwd=tmp_path,
                     deadline=_deadline(),
                     env={"invalid-name": "literal"} if fault == "bad-environment" else None,
+                    ro_binds=cast("tuple[Path, ...]", (None,)) if fault == "bad-bind" else (),
                 )
             return "unreachable success"
         try:
@@ -306,7 +317,7 @@ async def test_setup_denial_wins_over_handler_and_observer_failures(
                 msg = "observer unavailable"
                 raise OSError(msg)
 
-    config = ConfinementConfig(bwrap_path=tmp_path / "absent")
+    config = ConfinementConfig(bwrap_path=None if invalid_setup else tmp_path / "absent")
     recorder = TraceRecorder.create(tmp_path / "denial.nemotrace")
     with pytest.raises(ConfinementDeniedError) as denial:
         await _shell_runtime(ToolRegistry([custom]), config).run(
@@ -496,7 +507,7 @@ async def test_journal_barrier_order(tmp_path: Path, monkeypatch: pytest.MonkeyP
             events.append(("replace", dst))
 
     async def spawned(*a: Any, **kw: Any) -> asyncio.subprocess.Process:
-        if a[a.index("--chdir") + 1] == str(ws):
+        if str(ws) in a[: a.index("--info-fd")]:
             events.append(("spawn", "payload"))
         return await spawn(*a, **kw)
 
@@ -576,7 +587,7 @@ async def test_journal_failure_prevents_spawn_and_a_second_digest(
         return digest(root, provider)
 
     async def spawned(*a: Any, **kw: Any) -> asyncio.subprocess.Process:
-        if a[a.index("--chdir") + 1] == str(ws):
+        if str(ws) in a[: a.index("--info-fd")]:
             seen.append("spawn")
         return await spawn(*a, **kw)
 

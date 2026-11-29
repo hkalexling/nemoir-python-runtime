@@ -28,7 +28,7 @@ from .errors import ConfinementDeniedError, ConfinementError, ConfinementUnavail
 from .subjects import Nm1Error, is_selected, validate_path, validate_provider, walk_tree_metadata
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Generator, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 
     from .subjects import SubjectProvider
 
@@ -36,13 +36,14 @@ _READY = b"NEMOIR-READY\n"
 _GO = b"NEMOIR-GO\n"
 # The gate is namespace PID 1. It never evaluates argv as text. The sole
 # control socket stays in the non-dumpable gate: only stdin=/dev/null and the
-# two output pipes reach the payload. Popen.wait returns the signed wait
-# status, unlike bubblewrap's or a shell wrapper's conventional 128+signal.
+# two output pipes reach the payload. The kernel-backed posix_spawn reports
+# exec failure separately; waitpid gives the executed child's signed status.
 _GATE_PYTHON = Path("/usr/bin/python3")
 _GATE = r"""
+import _signal as signal
 import ctypes
+import errno
 import os
-import subprocess
 import sys
 
 # Linux PR_SET_DUMPABLE. No payload may inspect/change the gate's memory or
@@ -50,6 +51,20 @@ import sys
 libc = ctypes.CDLL(None, use_errno=True)
 if libc.prctl(4, 0, 0, 0, 0) != 0:
     raise SystemExit(125)
+# Linux only delivers same-namespace signals to PID 1 if it installed a
+# handler for them. Remove CPython's SIGINT handler as well as inherited
+# dispositions (notably SIGCHLD), and give the child ordinary defaults.
+for signum in signal.valid_signals() - {signal.SIGKILL, signal.SIGSTOP}:
+    signal.signal(signum, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_SETMASK, ())
+# No descriptor except 0, 1, 2 is needed. listdir's own fd is already closed.
+for name in os.listdir('/proc/self/fd'):
+    if int(name) > 2:
+        try:
+            os.close(int(name))
+        except OSError as error:
+            if error.errno != errno.EBADF:
+                raise
 os.write(0, b"NEMOIR-READY\n")
 expected = b"NEMOIR-GO\n"
 frame = bytearray()
@@ -60,21 +75,62 @@ while len(frame) <= len(expected):
     frame.extend(piece)
 if frame != expected:
     raise SystemExit(125)
+
+# Payload cwd/env are data, never used for interpreter startup. Search PATH
+# from the payload env rather than posix_spawnp's caller environment.
+cwd, count = sys.argv[1:3]
+end = 3 + int(count)
+env = dict(entry.split('=', 1) for entry in sys.argv[3:end])
+argv = sys.argv[end:]
+actions = [(os.POSIX_SPAWN_OPEN, 0, '/dev/null', os.O_RDONLY, 0)]
+
+def spawn():
+    program = argv[0]
+    if '/' in program:
+        return os.posix_spawn(program, argv, env, file_actions=actions)
+    failure = FileNotFoundError(errno.ENOENT, 'program not found')
+    for directory in os.get_exec_path(env):
+        try:
+            return os.posix_spawn(os.path.join(directory, program), argv, env, file_actions=actions)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except PermissionError as error:
+            failure = error
+    raise failure
+
 try:
-    with subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, close_fds=True) as payload:
-        status = payload.wait()
-except FileNotFoundError:
-    status = 127
-except OSError:
-    status = 126
-os.write(0, status.to_bytes(4, "big", signed=True))
+    os.chdir(cwd)
+    pid = spawn()
+except OSError as error:
+    os.write(0, b'E' + error.errno.to_bytes(4, 'big', signed=True))
+else:
+    _, status = os.waitpid(pid, 0)
+    os.write(0, b'S' + os.waitstatus_to_exitcode(status).to_bytes(4, 'big', signed=True))
 """
 _SHELL_EXEC = ("/bin/sh", "-c", "--")
-_STATUS_BYTES = 4
+_STATUS_BYTES = 5
+_MAX_EXIT_STATUS = 255
 
 
-def _gate_argv(payload: Sequence[str]) -> tuple[str, ...]:
-    return (str(_GATE_PYTHON), "-I", "-S", "-c", _GATE, *payload)
+def _gate_argv(
+    payload: Sequence[str],
+    *,
+    cwd: Path = Path("/"),
+    environment: Mapping[str, str] | None = None,
+) -> tuple[str, ...]:
+    env = _BASE_ENV if environment is None else environment
+    entries = tuple(f"{key}={value}" for key, value in env.items())
+    return (
+        str(_GATE_PYTHON),
+        "-I",
+        "-S",
+        "-c",
+        _GATE,
+        str(cwd),
+        str(len(entries)),
+        *entries,
+        *payload,
+    )
 
 
 _OUTPUT_LIMIT = 200_000
@@ -396,7 +452,20 @@ def _resolve_base_path(
     return current
 
 
-def _check_trusted_gate(base: tuple[_Mount, ...], binds: tuple[Path, ...]) -> None:
+_ExecutableIdentity = tuple[Path, int, int, int, int]
+
+
+def _check_trusted_gate(
+    base: tuple[_Mount, ...],
+    binds: tuple[Path, ...],
+) -> tuple[_ExecutableIdentity, ...]:
+    # The platform must provide a trusted immutable system package tree,
+    # including stdlib and native libraries. A writable base root is never
+    # admissible, even if the interpreter binary itself looks trusted.
+    for root in binds:
+        if root.stat().st_uid != 0 or os.access(root, os.W_OK):
+            msg = f"gate base dependency tree is not trusted: {root}"
+            raise _refuse(msg)
     symlinks = {mount.target: mount.source for mount in base if mount.option == "--symlink"}
     for alias in symlinks:
         # In particular, a runtime-configured workspace cannot supply the
@@ -404,16 +473,22 @@ def _check_trusted_gate(base: tuple[_Mount, ...], binds: tuple[Path, ...]) -> No
         if not _resolve_base_path(alias, symlinks, binds).is_dir():
             msg = f"base alias does not name a trusted directory: {alias}"
             raise _refuse(msg)
+    identities: list[_ExecutableIdentity] = []
     for program in (_GATE_PYTHON, Path("/bin/sh")):
         interpreter = _resolve_base_path(program, symlinks, binds)
+        info = interpreter.stat()
         if (
-            not interpreter.is_file()
-            or interpreter.stat().st_uid != 0
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != 0
             or not os.access(interpreter, os.X_OK)
             or os.access(interpreter, os.W_OK)
         ):
             msg = f"trusted base interpreter must be root-owned and not writable: {interpreter}"
             raise _refuse(msg)
+        identities.append(
+            (interpreter, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+        )
+    return tuple(identities)
 
 
 def _host_environment(config: ConfinementConfig) -> dict[str, str]:
@@ -491,8 +566,11 @@ class MountPlan:
         ]
         for mount in self.mounts:
             argv.extend(mount.render())
-        argv.extend(("--clearenv", "--chdir", str(self.cwd)))
-        for key, value in _host_environment(config).items():
+        # The interpreter never starts in a model-selected directory or with
+        # an allowlisted loader/startup variable. The gate applies those
+        # values solely to the authorized program after GO.
+        argv.extend(("--clearenv", "--chdir", "/"))
+        for key, value in _BASE_ENV.items():
             argv.extend(("--setenv", key, value))
         return argv
 
@@ -1065,7 +1143,15 @@ async def _read_payload_status(control: socket.socket) -> int:
     if len(frame) != _STATUS_BYTES:
         msg = "authorized shell did not return an exact payload wait status"
         raise ConfinementError(msg)
-    return int.from_bytes(frame, "big", signed=True)
+    kind = frame[0]
+    value = int.from_bytes(frame[1:], "big", signed=True)
+    if kind == ord("E") and value > 0:
+        msg = f"authorized program did not execute: {os.strerror(value)}"
+        raise ConfinementDeniedError(msg)
+    if kind != ord("S") or not -signal.NSIG < value <= _MAX_EXIT_STATUS:
+        msg = "authorized shell returned an invalid status frame"
+        raise ConfinementError(msg)
+    return value
 
 
 async def _poll_init_exit(fd: int) -> None:
@@ -1078,6 +1164,21 @@ async def _poll_init_exit(fd: int) -> None:
         await asyncio.sleep(0.01)  # Poll a kernel descriptor, not an Event.
 
 
+async def _confirm_init_by_poll(fd: int, failures: list[Exception]) -> None:
+    # Never report completion or close the pidfd without proof of exit.
+    first_poll_error = True
+    while True:
+        try:
+            await _poll_init_exit(fd)
+        except Exception as exc:
+            if first_poll_error:
+                failures.append(exc)
+                first_poll_error = False
+            await asyncio.sleep(0.01)
+        else:
+            return
+
+
 async def _watch_init(fd: int, failures: list[Exception], started: asyncio.Event) -> None:
     # _readable registers with the event loop before its first suspension.
     # Waking our owner here ensures registration has been attempted before GO.
@@ -1086,18 +1187,13 @@ async def _watch_init(fd: int, failures: list[Exception], started: asyncio.Event
         await _readable(fd)
     except Exception as exc:
         failures.append(exc)
-        # Never close the pidfd or report completion without proof of exit.
-        first_poll_error = True
-        while True:
-            try:
-                await _poll_init_exit(fd)
-            except Exception as poll_error:
-                if first_poll_error:
-                    failures.append(poll_error)
-                    first_poll_error = False
-                await asyncio.sleep(0.01)
-            else:
-                return
+        await _confirm_init_by_poll(fd, failures)
+
+
+async def _confirm_reaped(child: asyncio.subprocess.Process) -> None:
+    # The transport's returncode is set by the actual child-reaping watcher.
+    while child.returncode is None:  # noqa: ASYNC110 - independently observe the reap
+        await asyncio.sleep(0.01)
 
 
 async def _watch_reap(child: asyncio.subprocess.Process, failures: list[Exception]) -> None:
@@ -1105,9 +1201,7 @@ async def _watch_reap(child: asyncio.subprocess.Process, failures: list[Exceptio
         await child.wait()
     except Exception as exc:
         failures.append(exc)
-        # The transport's returncode is set by the actual child-reaping watcher.
-        while child.returncode is None:  # noqa: ASYNC110 - independently observe the reap
-            await asyncio.sleep(0.01)
+        await _confirm_reaped(child)
 
 
 async def _watch_pipe(
@@ -1120,7 +1214,10 @@ async def _watch_pipe(
         await output.drain(reader, chunks)
     except Exception as exc:
         failures.append(exc)
-    # If decoding or capture failed, discard instead of abandoning the pipe.
+    await _discard_to_eof(reader, failures)
+
+
+async def _discard_to_eof(reader: asyncio.StreamReader, failures: list[Exception]) -> None:
     # A persistent I/O error is not evidence of EOF: fail closed by waiting.
     while not reader.at_eof():
         try:
@@ -1129,6 +1226,32 @@ async def _watch_pipe(
             if not failures:
                 failures.append(exc)
             await asyncio.sleep(0.01)
+
+
+async def _join_witness(
+    waiter: asyncio.Task[None] | None,
+    recover: Callable[[], Awaitable[None]],
+    failures: list[Exception],
+) -> bool:
+    """True if a cancelled witness's proof had to be re-established."""
+    if waiter is None:
+        await recover()
+        return False
+    try:
+        await asyncio.shield(waiter)
+    except asyncio.CancelledError:
+        owner = asyncio.current_task()
+        if not waiter.cancelled() or (owner is not None and owner.cancelling()):
+            # Cancelling the owner is handled by its termination/finally path.
+            raise
+        # The witness itself was lost. Re-establish the proof in the owner,
+        # without relying on another independently cancellable watcher task.
+        await recover()
+        return True
+    except Exception as exc:
+        failures.append(exc)
+        await recover()
+    return False
 
 
 def _verify_init_origin(pid: int, outer_pid: int) -> None:
@@ -1187,7 +1310,7 @@ async def _supervise(
     proc: asyncio.subprocess.Process | None = None
     init_waiter: asyncio.Task[None] | None = None
     reap_waiter: asyncio.Task[None] | None = None
-    drains: tuple[asyncio.Task[None], ...] = ()
+    drains: tuple[tuple[asyncio.StreamReader, asyncio.Task[None]], ...] = ()
     failures: list[Exception] = []
     info_r = info_w = None
     control, gate = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -1208,7 +1331,7 @@ async def _supervise(
             reap_waiter = asyncio.create_task(_watch_reap(child, failures))
             pipes = ((child.stdout, output.stdout), (child.stderr, output.stderr))
             drains = tuple(
-                asyncio.create_task(_watch_pipe(output, reader, chunks, failures))
+                (reader, asyncio.create_task(_watch_pipe(output, reader, chunks, failures)))
                 for reader, chunks in pipes
                 if reader is not None
             )
@@ -1216,21 +1339,44 @@ async def _supervise(
                 failures.append(ConfinementError("bubblewrap output pipes are unavailable"))
 
     async def confirm() -> None:
-        if init_waiter is not None:
-            await asyncio.shield(init_waiter)
-        if reap_waiter is not None:
-            await asyncio.shield(reap_waiter)
-        for drain in drains:
-            await asyncio.shield(drain)
+        lost_witness = False
+        fd, child = init_fd, proc
+        if fd is not None:
+            lost_witness |= await _join_witness(
+                init_waiter,
+                lambda: _confirm_init_by_poll(fd, failures),
+                failures,
+            )
+        if child is not None:
+            lost_witness |= await _join_witness(
+                reap_waiter, lambda: _confirm_reaped(child), failures
+            )
+        for reader, drain in drains:
+            lost_witness |= await _join_witness(
+                drain,
+                lambda reader=reader: _discard_to_eof(reader, failures),
+                failures,
+            )
         ownership.needs_confirmation = False
+        if lost_witness:
+            # Propagate only *after* every proof is joined. The outer finally
+            # will close the pidfd and the caller's journal may be cleared.
+            raise asyncio.CancelledError
 
     async def terminate_and_confirm() -> None:
         try:
             await spawned()
-        except (OSError, ValueError):
+        except (OSError, TypeError, ValueError):
             # Spawn itself failed. There is no process to reap.
             ownership.needs_confirmation = False
             return
+        except asyncio.CancelledError:
+            if spawn is None or not spawn.cancelled():
+                raise
+            # create_subprocess_exec owns cleanup if itself cancelled; the
+            # unopened control channel cannot have authorized a payload.
+            ownership.needs_confirmation = False
+            raise
         if proc is None:
             return
         try:
@@ -1246,6 +1392,18 @@ async def _supervise(
             failures.append(exc)
         await confirm()
 
+    async def finish_teardown() -> None:
+        cancellation = None
+        while ownership.needs_confirmation:
+            try:
+                await _settle(terminate_and_confirm())
+            except asyncio.CancelledError as exc:
+                # The cleanup task itself can also be cancelled (loop
+                # shutdown). Retry unfinished confirmation with a new owner.
+                cancellation = exc
+        if cancellation is not None:
+            raise cancellation
+
     try:
         async with asyncio.timeout_at(deadline):
             if asyncio.get_running_loop().time() >= deadline:
@@ -1254,7 +1412,6 @@ async def _supervise(
             info_r, info_w = os.pipe2(os.O_CLOEXEC)
             os.set_blocking(info_r, False)
             # Place --info-fd before the command, never among payload args.
-            ownership.needs_confirmation = True
             spawn = asyncio.create_task(
                 asyncio.create_subprocess_exec(
                     str(bwrap),
@@ -1272,6 +1429,7 @@ async def _supervise(
                     cwd="/",
                 )
             )
+            ownership.needs_confirmation = True
             await spawned()
             init_pid = await _read_info(info_r)
             os.close(info_r)
@@ -1314,8 +1472,7 @@ async def _supervise(
         control.close()  # EOF without the exact GO frame never authorizes.
         primary = sys.exception()
         try:
-            if ownership.needs_confirmation:
-                await _settle(terminate_and_confirm())
+            await finish_teardown()
         except asyncio.CancelledError as exc:
             for failure in failures:
                 exc.add_note(f"shell confirmation: {failure!r}")
@@ -1343,7 +1500,7 @@ async def _supervise(
 
 # Cache successes only. Include the namespace profile as a separate lane for
 # the same executable identity: shared-net success cannot prove isolated-net.
-_PREFLIGHT_OK: set[tuple[Path, int, int, int, bool]] = set()
+_PREFLIGHT_OK: set[tuple[Path, int, int, int, bool, tuple[_ExecutableIdentity, ...]]] = set()
 
 
 async def _probe_bwrap(bwrap: Path, config: ConfinementConfig) -> None:
@@ -1376,7 +1533,10 @@ async def require_bwrap_available(
         _, info = selection.checked()
         # The probe invokes a host executable; do not run a grant-owned file.
         _check_bwrap_location(bwrap, config, grants)
-        key = (bwrap, info.st_dev, info.st_ino, info.st_mtime_ns, config.share_net)
+        base = _base_mounts()
+        binds = tuple(_host_bind(m.target, directory=True) for m in base if m.option == "--ro-bind")
+        gate_identity = _check_trusted_gate(base, binds)
+        key = (bwrap, info.st_dev, info.st_ino, info.st_mtime_ns, config.share_net, gate_identity)
         if key not in _PREFLIGHT_OK:
             await _probe_bwrap(bwrap, config)
             _PREFLIGHT_OK.add(key)
@@ -1394,6 +1554,7 @@ async def _run_legacy(
     trailing: Sequence[str],
     cwd: Path,
     deadline: float,
+    environment: Mapping[str, str] | None,
 ) -> LaunchResult:
     """Explicit host opt-out only; preserve the old shell ABI and behavior."""
     seconds = deadline - asyncio.get_running_loop().time()
@@ -1409,6 +1570,7 @@ async def _run_legacy(
             proc = await asyncio.create_subprocess_exec(
                 *trailing,
                 cwd=cwd,
+                env={**os.environ, **environment} if environment else None,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
             )
@@ -1533,22 +1695,30 @@ class ConfinedLauncher:
         """Run a host adapter's fixed argv, not a shell command.
 
         Model-chosen values must never flow into argv, ro_binds or env. Extra
-        environment is installed by env(1) only *after* the gate authorizes.
+        environment is supplied to the program itself only after authorization.
         """
         self._require_active()
         try:
-            trailing = self._trusted_args(argv, env)
-            extra_binds = tuple(ro_binds)
+            trailing = self._trusted_args(argv)
+            extra_env = self._trusted_environment(env)
+            extra_binds = tuple(Path(bind) for bind in ro_binds)
         except (AttributeError, TypeError, ValueError) as exc:
             if self._plan.config.mode == "off":
                 raise
             denial = ConfinementDeniedError(str(exc))
             self._mode.fail(denial)
             raise denial from exc
-        return await self._submit(trailing, cwd, deadline, extra_binds, use_shell=False)
+        return await self._submit(
+            trailing,
+            cwd,
+            deadline,
+            extra_binds,
+            use_shell=False,
+            environment=extra_env,
+        )
 
     @staticmethod
-    def _trusted_args(argv: Sequence[str], env: Mapping[str, str] | None) -> tuple[str, ...]:
+    def _trusted_args(argv: Sequence[str]) -> tuple[str, ...]:
         parts = tuple(argv)
         if not parts or isinstance(argv, str) or not parts[0]:
             msg = "trusted launch requires nonempty argv with a program name"
@@ -1558,12 +1728,19 @@ class ConfinedLauncher:
         ):
             msg = "trusted launch arguments must be strings without NULs"
             raise ValueError(msg)
-        if not env:
-            return parts
-        if any(re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) is None for name in env):
-            msg = "invalid trusted adapter environment name"
-            raise ValueError(msg)
-        return ("/usr/bin/env", "--", *(f"{key}={value}" for key, value in env.items()), *parts)
+        return parts
+
+    @staticmethod
+    def _trusted_environment(env: Mapping[str, str] | None) -> dict[str, str]:
+        extra = dict(env) if env is not None else {}
+        for name, value in cast("dict[object, object]", extra).items():
+            if not isinstance(name, str) or re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name) is None:
+                msg = "invalid trusted adapter environment name"
+                raise ValueError(msg)
+            if not isinstance(value, str) or "\0" in value:
+                msg = "trusted adapter environment values must be strings without NULs"
+                raise ValueError(msg)
+        return extra
 
     def _require_active(self) -> None:
         if self._revoked:
@@ -1578,10 +1755,13 @@ class ConfinedLauncher:
         ro_binds: Sequence[Path],
         *,
         use_shell: bool,
+        environment: Mapping[str, str] | None = None,
     ) -> LaunchResult:
         self._require_active()
         task = asyncio.create_task(
-            self._launch(trailing, cwd, deadline, ro_binds, use_shell=use_shell)
+            self._launch(
+                trailing, cwd, deadline, ro_binds, use_shell=use_shell, environment=environment
+            )
         )
         self._tasks.add(task)
         try:
@@ -1606,12 +1786,17 @@ class ConfinedLauncher:
         ro_binds: Sequence[Path],
         *,
         use_shell: bool,
+        environment: Mapping[str, str] | None,
     ) -> LaunchResult:
         if self._plan.config.mode == "off":
             # Do not resolve bwrap or inspect confinement paths in this mode.
             async with self._lock:
                 return await _run_legacy(
-                    use_shell=use_shell, trailing=trailing, cwd=cwd, deadline=deadline
+                    use_shell=use_shell,
+                    trailing=trailing,
+                    cwd=cwd,
+                    deadline=deadline,
+                    environment=environment,
                 )
         if deadline <= asyncio.get_running_loop().time():
             msg = "shell launch deadline expired before mount validation"
@@ -1631,11 +1816,16 @@ class ConfinedLauncher:
                     self._plan, cwd, ro_binds, bwrap, state_dir=state_dir
                 )
                 args = mount_plan.render(self._plan.config)
+                payload_env = _host_environment(self._plan.config)
+                payload_env["PWD"] = str(mount_plan.cwd)
+                if environment:
+                    payload_env.update(environment)
+                argv = (*_SHELL_EXEC, *trailing) if use_shell else trailing
                 return await self._run_mounted(
                     bwrap,
                     args,
                     mount_plan.placeholders,
-                    _gate_argv((*_SHELL_EXEC, *trailing) if use_shell else trailing),
+                    _gate_argv(argv, cwd=mount_plan.cwd, environment=payload_env),
                     deadline,
                 )
             finally:
@@ -1644,7 +1834,7 @@ class ConfinedLauncher:
             denial = ConfinementDeniedError(exc.message)
             self._mode.fail(denial)
             raise denial from exc
-        except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
+        except (OSError, TypeError, ValueError, RuntimeError, TimeoutError) as exc:
             denial = _refuse(str(exc) or "shell launch deadline expired")
             self._mode.fail(denial)
             raise denial from exc
