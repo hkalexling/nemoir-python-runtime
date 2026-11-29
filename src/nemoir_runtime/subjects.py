@@ -52,7 +52,7 @@ from nemoir_runtime.canonical import hash_record, sha256_tag, to_canonical_bytes
 from nemoir_runtime.errors import WorkflowValidationError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
 SUBJECT_SCHEMA_ID = "agent-workflow.subject/v1"
 CANONICALIZER_NM1 = "nm1"
@@ -725,7 +725,7 @@ def _open_root_directory(root: Path) -> int:
         _scan(f"root '{root}' cannot be resolved as a directory: {exc}")
 
 
-def _open_directory_nofollow(name: str, *, dir_fd: int, relative: str) -> int:
+def _open_directory_nofollow(name: str, *, dir_fd: int | None, relative: str) -> int:
     """Open one scanned directory relative to its parent's descriptor.
 
     ``O_NOFOLLOW`` refuses a directory entry that became a symlink after the
@@ -738,12 +738,29 @@ def _open_directory_nofollow(name: str, *, dir_fd: int, relative: str) -> int:
         _scan(f"cannot open directory '{relative}': {exc}")
 
 
+def walk_tree_metadata(root: Path, visit: Callable[[str, os.stat_result], None]) -> None:
+    """Walk a validated directory with no-follow metadata reads only.
+
+    ``visit`` sees each non-directory entry, including symlinks as links.
+    Unlike snapshot capture this does not apply nm1 path or entry rules and
+    never opens or hashes a file. Confinement uses it to check link counts.
+    """
+    _require_directory_fd_traversal()
+    fd = _open_directory_nofollow(str(root), dir_fd=None, relative=str(root))
+    try:
+        _walk(fd, "", [], metadata_visitor=visit)
+    finally:
+        os.close(fd)
+
+
 def _walk(
     directory_fd: int,
     prefix: str,
     entries: list[Nm1Entry],
     capture: dict[str, bytes] | None = None,
     directories: dict[str, tuple[int, int]] | None = None,
+    *,
+    metadata_visitor: Callable[[str, os.stat_result], None] | None = None,
 ) -> None:
     if directories is not None:
         info = os.fstat(directory_fd)
@@ -767,21 +784,33 @@ def _walk(
                 _scan(f"cannot read directory '{prefix or '.'}': {exc}")
             relative = f"{prefix}/{item.name}" if prefix else item.name
             try:
-                is_symlink = item.is_symlink()
-                is_directory = not is_symlink and item.is_dir(follow_symlinks=False)
-                is_file = (
-                    not is_symlink and not is_directory and item.is_file(follow_symlinks=False)
-                )
+                if metadata_visitor is not None:
+                    info = os.stat(item.name, dir_fd=directory_fd, follow_symlinks=False)
+                    is_directory = stat.S_ISDIR(info.st_mode)
+                    if not is_directory:
+                        metadata_visitor(relative, info)
+                        continue
+                    is_file = False  # This branch only reaches directory recursion.
+                else:
+                    if item.is_symlink():
+                        _scan(f"symlink entry rejected by nm1: '{relative}'")
+                    is_directory = item.is_dir(follow_symlinks=False)
+                    is_file = not is_directory and item.is_file(follow_symlinks=False)
             except OSError as exc:
                 _scan(f"cannot inspect '{relative}': {exc}")
-            if is_symlink:
-                _scan(f"symlink entry rejected by nm1: '{relative}'")
             if is_directory:
                 child_fd = _open_directory_nofollow(
                     item.name, dir_fd=directory_fd, relative=relative
                 )
                 try:
-                    _walk(child_fd, relative, entries, capture, directories)
+                    _walk(
+                        child_fd,
+                        relative,
+                        entries,
+                        capture,
+                        directories,
+                        metadata_visitor=metadata_visitor,
+                    )
                 finally:
                     os.close(child_fd)
                 continue

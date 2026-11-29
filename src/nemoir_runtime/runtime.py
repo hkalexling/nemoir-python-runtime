@@ -3354,7 +3354,13 @@ class WorkflowRuntime:
         steps = 0
         run_id = uuid.uuid4().hex
         rec = resolve_recorder(trace_recorder)
-        confinement = RunConfinement() if self._live_shell else None
+        # Recover before building the store, emitting run_started, or scanning
+        # any subject. Custom shell handlers can choose to use the launcher.
+        confinement = (
+            RunConfinement.start(self._confinement, self._shell_grants)
+            if self._live_shell
+            else None
+        )
         private_paths = self._confinement_private_paths(rec)
         contract_run = self._start_contract_run(run_id, rec)
         try:
@@ -3527,8 +3533,14 @@ class WorkflowRuntime:
                                 raw_output = await self._deterministic_executor.execute(ctx)
                             else:
                                 raw_output = await self._stage_executor.execute(ctx)
+                            if confinement is not None:
+                                confinement.require_quiescent()
                         except Exception as body_exc:
-                            if preserves_checked and contract_run is not None:
+                            if (
+                                preserves_checked
+                                and contract_run is not None
+                                and not (confinement and confinement.has_outstanding_placeholder)
+                            ):
                                 # The body failed and the run stops with its
                                 # own error; a preserved subject it changed
                                 # before failing is still cleared and recorded,
@@ -4587,10 +4599,10 @@ class WorkflowRuntime:
             finally:
                 if launcher is not None:
                     await launcher.aclose()
-            if mode is not None and mode.denial is not None:
+            if mode is not None and mode.failure is not None:
                 # A trusted adapter may catch the exception, but it cannot
-                # turn a refused setup into a shell exit or verifier verdict.
-                raise mode.denial  # noqa: TRY301
+                # turn a refused setup or unresolved cleanup into success.
+                raise mode.failure  # noqa: TRY301
         except Exception as exc:
             # The handler failed after the permits were consumed: record the
             # external outcome first, without letting a trace failure replace

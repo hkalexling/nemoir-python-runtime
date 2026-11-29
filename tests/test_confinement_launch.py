@@ -10,10 +10,11 @@ import shlex
 import socket
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from nemoir_runtime import confine
+from nemoir_runtime import confine, runtime as runtime_module
 from nemoir_runtime.confine import (
     CallModeRecord,
     ConfinedLauncher,
@@ -26,7 +27,7 @@ from nemoir_runtime.errors import (
     ConfinementUnavailableError,
 )
 from nemoir_runtime.events import WorkflowEvent
-from nemoir_runtime.official_tools import read_file, run_shell
+from nemoir_runtime.official_tools import ShellResult, read_file, run_check, run_shell
 from nemoir_runtime.runtime import (
     ContractHostConfig,
     ContractSpec,
@@ -34,25 +35,34 @@ from nemoir_runtime.runtime import (
     ExprSpec,
     InputSpec,
     PolicySpec,
+    PublishSnapshotSpec,
     RefSpec,
     RequiredCapabilitySpec,
     StageContext,
     StageExecutionSpec,
+    StageExecutor,
     StageSpec,
     TriggerSpec,
     WorkflowManifest,
     WorkflowRuntime,
     WriteSpec,
 )
+from nemoir_runtime.replay import replay_trace
+from nemoir_runtime.snapshots import SnapshotStore, VerifierSession
 from nemoir_runtime.subjects import SubjectProvider
-from nemoir_runtime.tools import ToolContext, ToolRegistry, tool
+from nemoir_runtime.tools import Tool, ToolContext, ToolRegistry, tool
 from nemoir_runtime.trace import HostProvenance, TraceRecorder, verify_archive
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _require_bwrap() -> None:
+def _require_bwrap(tmp_path_factory: pytest.TempPathFactory) -> None:
     try:
-        executable = confine._resolve_bwrap(ConfinementConfig())
+        executable = confine._resolve_bwrap(
+            ConfinementConfig(state_dir=tmp_path_factory.mktemp("probe-state")),
+        )
         subprocess.run(
             [
                 executable,
@@ -720,3 +730,600 @@ async def test_policy_shell_in_verifier_only_sees_own_session(
     assert len(seen) == 1
     assert not (live / "started").exists()
     assert not (live / "cache").exists()
+
+
+def _test_stage(stage_id: str, **options: Any) -> StageSpec:
+    return StageSpec(id=stage_id, prompt="", reads=(), transitions=(), **options)
+
+
+def _verifier_stage() -> StageSpec:
+    return _test_stage(
+        "Verify",
+        writes=(WriteSpec("stdout", "string", optional=False),),
+        requires=frozenset({"os.shell"}),
+        execution=StageExecutionSpec(
+            kind="tool",
+            capability="os.shell",
+            args={
+                "command": ExprSpec(kind="literal", value="touch started; cat source.txt"),
+            },
+        ),
+    )
+
+
+def _contract_shell_runtime(
+    root: Path,
+    effect_root: Path,
+    *,
+    entry: str = "Edit",
+    shell: Tool = run_shell,
+    executor: StageExecutor | None = None,
+    paths: tuple[str, ...] = ("out/published/candidate",),
+    config: ConfinementConfig | None = None,
+) -> WorkflowRuntime:
+    pub_ids = tuple(f"Publish{i}" for i, _ in enumerate(paths))
+    contract = ContractSpec(
+        ir_sha256="sha256:" + "8" * 64,
+        required_features=("obligation_freshness/v1", "version_bound_subjects/v1"),
+        subject_providers=(SubjectProvider(provider_id="c", root_id="r", include=("source.txt",)),),
+        stages=(
+            ContractStageSpec(stage_id="Edit", preserves=("c",)),
+            ContractStageSpec(
+                stage_id="Verify", verifier_for="c", verdict="passed" if paths else None
+            ),
+            *(
+                ContractStageSpec(
+                    stage_id=stage_id,
+                    commit_requires=("c",),
+                    commit_binding="snapshot_handle",
+                    publish=PublishSnapshotSpec(
+                        ExprSpec(kind="literal", type="path", value=path), "c"
+                    ),
+                )
+                for stage_id, path in zip(pub_ids, paths, strict=True)
+            ),
+        ),
+    )
+    verify = _verifier_stage()
+    if paths:
+        verify = _test_stage(
+            "Verify",
+            writes=(WriteSpec("passed", "bool", optional=False),),
+            requires=frozenset({"os.shell"}),
+            execution=StageExecutionSpec(
+                kind="tool",
+                capability="os.shell",
+                args={
+                    "command": ExprSpec(kind="literal", value="test -f source.txt"),
+                },
+            ),
+        )
+    manifest = WorkflowManifest(
+        workflow_id="PublicationShell",
+        entry_stage_id=entry,
+        exit_stage_ids=frozenset({"Edit", "Verify", *pub_ids}),
+        inputs=(InputSpec("command", "string"),),
+        capabilities=frozenset({"os.shell", "fs.publish_snapshot"} if paths else {"os.shell"}),
+        policies=(),
+        stages=(
+            _test_stage("Edit", writes=(), requires=frozenset({"os.shell"})),
+            verify,
+            *(_test_stage(pub, writes=(), requires=frozenset()) for pub in pub_ids),
+        ),
+    )
+    tools = ToolRegistry([shell, run_check] if paths else [shell])
+    return WorkflowRuntime(
+        manifest=manifest,
+        tools=tools,
+        stage_executor=executor or _CallShell(),
+        contract=contract,
+        host_config=ContractHostConfig(roots={"r": root}, effect_workspace_root=effect_root),
+        _confinement=config,
+    )
+
+
+class _OfficialShellObservation:
+    def __init__(self, script: Callable[[], str], inspect: Callable[[ShellResult], None]) -> None:
+        self._script = script
+        self._inspect = inspect
+
+    async def execute(self, ctx: StageContext) -> dict[str, object]:
+        result = await ctx.call_tool("os.shell", {"command": self._script()})
+        self._inspect(result)
+        return {}
+
+
+def _workspace_layout(tmp_path: Path, nesting: str) -> tuple[Path, Path]:
+    workspace = tmp_path / "subject"
+    effect = tmp_path / "effect"
+    if nesting == "effect-under-subject":
+        effect = workspace / "contained-effect"
+    elif nesting == "subject-under-effect":
+        workspace = effect / "contained-subject"
+    workspace.mkdir(parents=True, exist_ok=True)
+    (workspace / "source.txt").write_text("content")
+    (effect / "out").mkdir(parents=True, exist_ok=True)
+    return workspace, effect
+
+
+@pytest.mark.parametrize("nesting", ["siblings", "effect-under-subject", "subject-under-effect"])
+@pytest.mark.parametrize("existing", [False, True], ids=["missing-D", "existing-D"])
+async def test_official_shell_cannot_write_store_or_destination(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    nesting: str,
+    *,
+    existing: bool,
+) -> None:
+    ws, effect = _workspace_layout(tmp_path, nesting)
+    monkeypatch.chdir(ws)
+    state_dir = tmp_path / "state"
+    pinned = effect / "out"
+    q = pinned / "published"
+    dest = q / "candidate"
+    if existing:
+        dest.mkdir(parents=True)
+        (dest / "original").write_text("original")
+    cfg = ConfinementConfig(state_dir=state_dir)
+    stores: list[Path] = []
+    original_store_init = SnapshotStore.__init__
+
+    def remember_store(store: SnapshotStore, **kwargs: Any) -> None:
+        original_store_init(store, **kwargs)
+        stores.append(store.scratch_root)
+        (store.scratch_root / "sentinel").write_text("store-original")
+
+    monkeypatch.setattr(SnapshotStore, "__init__", remember_store)
+
+    def script() -> str:
+        store = shlex.quote(str(stores[-1]))
+        qpath, dpath, ppath = (shlex.quote(str(p)) for p in (q, dest, pinned))
+        # Every protected operation must fail, but unrelated writes succeed.
+        lines = [
+            "set -e",
+            "touch started",
+            f"test ! -e {store}",
+            f"if (printf changed >{store}/sentinel); then exit 21; fi",
+            f"if mkdir -p {dpath}/child; then exit 22; fi",
+            f"if (printf changed >{dpath}/original); then exit 23; fi",
+            f"if mv {qpath} {qpath}.moved; then exit 24; fi",
+            f"if mv {ppath} {ppath}.moved; then exit 25; fi",
+            f"if rmdir {qpath}; then exit 26; fi",
+            f"if (printf changed >{qpath}/new); then exit 27; fi" if not existing else ":",
+            f"printf plain >{ppath}/unrelated",
+        ]
+        if nesting == "effect-under-subject":
+            epath = shlex.quote(str(effect))
+            lines.append(f"if mv {epath} {epath}.moved; then exit 28; fi")
+        return "\n".join(lines)
+
+    def inspect(result: ShellResult) -> None:
+        assert result.exit_code == 0, result.stderr
+        assert (stores[-1] / "sentinel").read_text() == "store-original"
+        assert sorted(p.name for p in stores[-1].iterdir()) == ["sentinel"]
+        assert (pinned / "unrelated").read_text() == "plain"
+        assert not (pinned.with_suffix(".moved")).exists()
+        assert not q.with_suffix(".moved").exists()
+        if existing:
+            assert (dest / "original").read_text() == "original"
+            assert sorted(p.name for p in dest.iterdir()) == ["original"]
+        else:
+            assert not q.exists()
+            assert json.loads((state_dir / "placeholders.json").read_text()) == []
+
+    runtime = _contract_shell_runtime(
+        ws, effect, executor=_OfficialShellObservation(script, inspect), config=cfg
+    )
+    await runtime.run({})
+    assert (ws / "started").exists()
+
+
+@pytest.mark.parametrize("shared_missing", [False, True], ids=["overlapping", "shared-placeholder"])
+async def test_overlapping_destinations_and_shared_placeholder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    shared_missing: bool,
+) -> None:
+    ws, effect = _workspace_layout(tmp_path, "siblings")
+    monkeypatch.chdir(ws)
+    q = effect / "out" / "published"
+    paths = (
+        ("out/published/one", "out/published/two")
+        if shared_missing
+        else (
+            "out/published",
+            "out/published/one",
+        )
+    )
+    if not shared_missing:
+        (q / "one").mkdir(parents=True)
+        (q / "one" / "original").write_text("keep")
+    state = tmp_path / "state"
+    spawn = asyncio.create_subprocess_exec
+    seen: list[list[dict[str, object]]] = []
+
+    async def inspect_journal(*a: Any, **kw: Any) -> asyncio.subprocess.Process:
+        journal = state / "placeholders.json"
+        seen.append(json.loads(journal.read_text()) if journal.exists() else [])
+        return await spawn(*a, **kw)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", inspect_journal)
+    probe = f"touch started; ! mkdir {shlex.quote(str(q / 'two'))}"
+
+    def assert_shell(result: ShellResult) -> None:
+        assert result.exit_code == 0, result.stderr
+
+    await _contract_shell_runtime(
+        ws,
+        effect,
+        paths=paths,
+        config=ConfinementConfig(state_dir=state),
+        executor=_OfficialShellObservation(lambda: probe, assert_shell),
+    ).run({})
+    assert (ws / "started").exists()
+    (entries,) = seen
+    if shared_missing:
+        (record,) = entries
+        assert record["state"] == "identified"
+        assert record["path"] == str(q)
+        assert not q.exists()
+        assert json.loads((state / "placeholders.json").read_text()) == []
+    else:
+        assert not entries
+        assert (q / "one" / "original").read_text() == "keep"
+    assert not (q / "two").exists()
+
+
+@pytest.mark.parametrize("path", ["/proc", "/dev", "/tmp"])
+async def test_refuse_grants_replacing_private_system_mounts(tmp_path: Path, path: str) -> None:
+    launcher = _launcher(tmp_path, writable_roots=(Path(path),))
+    with pytest.raises(ConfinementDeniedError, match="private system mount"):
+        await launcher.run("touch started", cwd=tmp_path, deadline=_deadline())
+    assert not (tmp_path / "started").exists()
+
+
+@pytest.mark.parametrize("layout", ["symlink", "hardlink", "store", "journal"])
+async def test_refuse_unprovable_protected_identity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str,
+) -> None:
+    ws, effect = _workspace_layout(tmp_path, "siblings")
+    monkeypatch.chdir(ws)
+    q = effect / "out" / "published"
+    cfg = ConfinementConfig(
+        state_dir=ws / "bad-state" if layout == "journal" else tmp_path / "state"
+    )
+    if layout == "symlink":
+        actual = effect / "actual"
+        actual.mkdir()
+        q.symlink_to(actual, target_is_directory=True)
+        message = "symlink component"
+    elif layout == "hardlink":
+        (q / "candidate").mkdir(parents=True)
+        original = q / "candidate" / "original"
+        original.write_text("keep")
+        os.link(original, ws / "alias")
+        message = "multiply linked file"
+    elif layout == "store":
+        # Force the run-owned store under a grant, not just a fake plan value.
+        monkeypatch.setattr("nemoir_runtime.snapshots.tempfile.tempdir", str(ws))
+        message = "private runtime path overlaps"
+    else:
+        message = "journal state directory overlaps"
+    with pytest.raises(ConfinementDeniedError, match=message):
+        await _contract_shell_runtime(ws, effect, config=cfg).run({"command": "touch started"})
+    assert not (ws / "started").exists()
+    if layout == "hardlink":
+        assert original.read_text() == "keep"
+    elif layout == "symlink":
+        assert q.is_symlink()
+        assert not list(actual.iterdir())
+    elif layout == "journal":
+        assert not cfg.state_dir.exists()
+
+
+def _seed_journal(state: Path, record: dict[str, object]) -> Path:
+    state.mkdir(mode=0o700)
+    result = state / "placeholders.json"
+    result.write_text(json.dumps([record]))
+    return result
+
+
+def _identified(path: Path) -> dict[str, object]:
+    info = path.stat()
+    return {"path": str(path), "state": "identified", "st_dev": info.st_dev, "st_ino": info.st_ino}
+
+
+@pytest.mark.parametrize("handler", ["official", "custom-only"])
+@pytest.mark.parametrize("checkpoint", ["snapshot", "preserves"])
+@pytest.mark.parametrize("crash", ["before-mkdir", "before-identify", "identified"])
+async def test_run_start_recovery_before_any_subject_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    handler: str,
+    checkpoint: str,
+    crash: str,
+) -> None:
+    ws, effect = _workspace_layout(tmp_path, "siblings")
+    monkeypatch.chdir(ws)
+    state = tmp_path / "state"
+    q = ws / "stale"
+    if crash != "before-mkdir":
+        q.mkdir()
+    record = _identified(q) if crash == "identified" else {"path": str(q), "state": "pending"}
+    journal = _seed_journal(state, record)
+    if crash == "identified":
+        # Crash before rename of a later update: the durable record wins.
+        (state / "placeholders.json.tmp").write_text("uncommitted")
+    gone_at: list[str] = []
+    seen_events: list[WorkflowEvent] = []
+    sandbox_payload_started: list[bool] = []
+    create_snapshot = SnapshotStore.create_snapshot
+    live_digest = runtime_module.live_subject_digest
+    close_session = VerifierSession.close
+
+    def watched_capture(store: SnapshotStore, *args: Any, **kw: Any) -> Any:
+        assert not q.exists()
+        gone_at.append("snapshot")
+        return create_snapshot(store, *args, **kw)
+
+    def watched_digest(*args: Any, **kw: Any) -> str:
+        assert not q.exists()
+        gone_at.append("preserves")
+        return live_digest(*args, **kw)
+
+    def watched_close(session: VerifierSession) -> None:
+        sandbox_payload_started.append((session.sandbox / "started").exists())
+        close_session(session)
+
+    monkeypatch.setattr(SnapshotStore, "create_snapshot", watched_capture)
+    monkeypatch.setattr(runtime_module, "live_subject_digest", watched_digest)
+    monkeypatch.setattr(VerifierSession, "close", watched_close)
+
+    @tool(
+        capability="os.shell",
+        description="Custom-only shell; no availability required",
+        returns={"stdout": str},
+    )
+    async def custom(*, command: str, ctx: ToolContext) -> dict[str, str]:
+        assert ctx.launcher is not None
+        assert ctx.launcher.observed_mode == "host-handler"
+        (ws / "custom-started").touch()
+        return {"stdout": "host-only"}
+
+    async def sink(event: WorkflowEvent) -> None:
+        seen_events.append(event)
+
+    custom_only = handler == "custom-only"
+    cfg = ConfinementConfig(
+        state_dir=state, bwrap_path=tmp_path / "missing-bwrap" if custom_only else None
+    )
+    runtime = _contract_shell_runtime(
+        ws,
+        effect,
+        paths=(),
+        shell=custom if custom_only else run_shell,
+        entry="Verify" if checkpoint == "snapshot" else "Edit",
+        config=cfg,
+    )
+    assert json.loads(journal.read_text()) == [record]  # construction is not recovery
+    if crash == "before-identify":
+        with pytest.raises(ConfinementError, match=f"inspect {q}: unverified NemoIR placeholder"):
+            await runtime.run({"command": "touch started"}, event_sink=sink)
+        assert q.is_dir()
+        assert json.loads(journal.read_text()) == [record]
+        assert not gone_at
+        assert not seen_events
+        assert not (ws / "started").exists()
+        assert not (ws / "custom-started").exists()
+    else:
+        await runtime.run({"command": "touch started"}, event_sink=sink)
+        assert not q.exists()
+        assert json.loads(journal.read_text()) == []
+        assert not (state / "placeholders.json.tmp").exists()
+        assert gone_at == (["snapshot"] if checkpoint == "snapshot" else ["preserves"] * 2)
+        assert seen_events[0].kind == "run_started"
+        if custom_only:
+            assert (ws / "custom-started").exists()
+        elif checkpoint == "preserves":
+            assert (ws / "started").exists()
+        else:
+            assert any(sandbox_payload_started)
+
+
+@pytest.mark.parametrize("mismatch", ["replaced", "nonempty", "not-directory", "symlink", "absent"])
+async def test_recovery_never_deletes_unverified_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mismatch: str,
+) -> None:
+    ws, effect = _workspace_layout(tmp_path, "siblings")
+    monkeypatch.chdir(ws)
+    q = effect / "out" / "failed-run"
+    q.mkdir()
+    state = tmp_path / "state"
+    record = _identified(q)
+    journal = _seed_journal(state, record)
+    if mismatch == "nonempty":
+        (q / "unrelated").write_text("keep")
+    else:
+        q.rename(q.with_suffix(".original"))  # retain the old inode, so it cannot be reused
+        if mismatch == "replaced":
+            q.mkdir()
+        elif mismatch == "not-directory":
+            q.write_text("keep")
+        elif mismatch == "symlink":
+            q.symlink_to(q.with_suffix(".original"))
+    before = q.lstat() if q.exists() else None
+    with pytest.raises(ConfinementError, match=f"inspect {q}: unverified NemoIR placeholder"):
+        await _contract_shell_runtime(ws, effect, config=ConfinementConfig(state_dir=state)).run(
+            {"command": "touch started"},
+        )
+    assert json.loads(journal.read_text()) == [record]
+    assert not (ws / "started").exists()
+    assert (q.lstat() if q.exists() else None) == before
+    if mismatch == "nonempty":
+        assert (q / "unrelated").read_text() == "keep"
+
+
+@pytest.mark.parametrize("layout", ["wrong-mode", "symlink", "read-only-exposure"])
+async def test_state_dir_validated_before_journal_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    layout: str,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    state = tmp_path / "state"
+    if layout == "symlink":
+        target = tmp_path / "target"
+        target.mkdir(mode=0o700)
+        state.symlink_to(target)
+    else:
+        state.mkdir(mode=0o700)
+    settings = {}
+    if layout == "read-only-exposure":
+        settings = {"ro_paths": (state,)}
+    elif layout == "wrong-mode":
+        state.chmod(0o755)
+
+    def must_not_read(*args: Any, **kwargs: Any) -> Any:
+        pytest.fail("journal was read before validating its private directory")
+
+    monkeypatch.setattr(confine.PlaceholderJournal, "_load", must_not_read)
+    with pytest.raises(ConfinementError, match="NIR-EC040"):
+        await _shell_runtime(
+            ToolRegistry([run_shell]), ConfinementConfig(state_dir=state, **settings)
+        ).run(
+            {"command": "touch started"},
+        )
+    assert not (ws / "started").exists()
+
+
+async def test_cleanup_failure_keeps_journal_and_stops_before_next_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws, effect = _workspace_layout(tmp_path, "siblings")
+    monkeypatch.chdir(ws)
+    state = tmp_path / "state"
+    parent = effect / "out"
+    q = parent / "published"
+    dest = q / "candidate"
+    digest = runtime_module.live_subject_digest
+    calls: list[Path] = []
+
+    def watch_digest(root: Path, provider: SubjectProvider) -> str:
+        calls.append(root)
+        assert not q.exists()
+        return digest(root, provider)
+
+    monkeypatch.setattr(runtime_module, "live_subject_digest", watch_digest)
+    probe = f"touch started; chmod 500 {shlex.quote(str(parent))}; ! mkdir {shlex.quote(str(dest))}"
+    try:
+        with pytest.raises(ConfinementError, match=f"inspect {q}: unverified NemoIR placeholder"):
+            await _contract_shell_runtime(
+                ws, effect, config=ConfinementConfig(state_dir=state)
+            ).run(
+                {"command": probe},
+            )
+        assert (ws / "started").exists()
+        assert not dest.exists()
+        assert not list(q.iterdir())
+        assert json.loads((state / "placeholders.json").read_text()) == [_identified(q)]
+        assert calls == [ws]
+    finally:
+        parent.chmod(0o700)
+
+
+async def test_stream_close_before_release_cleans_placeholder_without_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws, effect = _workspace_layout(tmp_path, "siblings")
+    monkeypatch.chdir(ws)
+    q = effect / "out" / "published"
+    state = tmp_path / "state"
+    parked = asyncio.Event()
+
+    async def hold_ready(control: socket.socket, deadline: float) -> None:
+        parked.set()
+        await asyncio.Future[None]()
+
+    monkeypatch.setattr(confine, "_authorize", hold_ready)
+    runtime = _contract_shell_runtime(ws, effect, config=ConfinementConfig(state_dir=state))
+    stream = runtime.stream({"command": "touch started"})
+    try:
+        async with asyncio.timeout(5):
+            async for event in stream:
+                if event.kind == "tool_call_started":
+                    break
+            await parked.wait()
+            assert q.is_dir()
+            assert not (ws / "started").exists()
+    finally:
+        await stream.aclose()
+    assert not (ws / "started").exists()
+    assert not q.exists()
+    assert json.loads((state / "placeholders.json").read_text()) == []
+
+
+async def test_internal_opt_out_never_touches_state_or_resolves_bwrap(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    invalid_parent = tmp_path / "not-a-directory"
+    invalid_parent.write_text("keep")
+    cfg = ConfinementConfig(
+        mode="off", bwrap_path=tmp_path / "missing", state_dir=invalid_parent / "state"
+    )
+    runtime = _shell_runtime(ToolRegistry([run_shell]), cfg)
+    started = tmp_path / "started-outside-grant"
+    await runtime.run({"command": f"touch {shlex.quote(str(started))}"})
+    assert started.exists()
+    assert invalid_parent.read_text() == "keep"
+
+
+async def test_actual_taped_replay_never_touches_state_or_runs_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    monkeypatch.chdir(ws)
+    manifest = WorkflowManifest(
+        workflow_id="TapeConfinement",
+        entry_stage_id="Verify",
+        exit_stage_ids=frozenset({"Verify"}),
+        inputs=(),
+        policies=(),
+        capabilities=frozenset({"os.shell"}),
+        stages=(_verifier_stage(),),
+    )
+    (ws / "source.txt").write_text("hello")
+    recorder = TraceRecorder.create(
+        tmp_path / "tape.nemotrace",
+        profile="replay",
+        provenance=HostProvenance(),
+        vault_passphrase="confinement-test",
+    )
+    runtime = WorkflowRuntime(
+        manifest=manifest, tools=ToolRegistry([run_shell]), stage_executor=_CallShell()
+    )
+    await runtime.run({}, trace_recorder=recorder)
+    started = ws / "started"
+    assert started.exists()
+    started.unlink()
+    invalid_parent = tmp_path / "state-not-a-directory"
+    invalid_parent.write_text("keep")
+    monkeypatch.setenv("XDG_STATE_HOME", str(invalid_parent))
+    report = await replay_trace(recorder.config.path, "confinement-test")
+    assert report.matched, report.divergences
+    assert not started.exists()
+    assert invalid_parent.read_text() == "keep"

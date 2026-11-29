@@ -17,13 +17,17 @@ import signal
 import socket
 import stat
 from collections.abc import Awaitable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, TypeVar
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 from .errors import ConfinementDeniedError, ConfinementError, ConfinementUnavailableError
+from .subjects import Nm1Error, walk_tree_metadata
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from .subjects import SubjectProvider
 
 _READY = b"NEMOIR-READY\n"
@@ -134,35 +138,22 @@ def _host_bind(path: Path, *, directory: bool) -> Path:
 def _check_destination_links(path: Path, info: os.stat_result) -> None:
     """No file contents are read. Child traversal is relative to a no-follow fd."""
 
-    def check_file(entry: Path, metadata: os.stat_result) -> None:
+    def check_file(relative: str, metadata: os.stat_result) -> None:
         if stat.S_ISREG(metadata.st_mode) and metadata.st_nlink > 1:
-            msg = f"multiply linked file in publication destination: {entry}"
+            msg = f"multiply linked file in publication destination: {path / relative}"
             raise _refuse(msg)
 
-    check_file(path, info)
-    if not stat.S_ISDIR(info.st_mode):
-        return
-
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-
-    def walk(fd: int, parent: Path) -> None:
-        with os.scandir(fd) as entries:
-            for entry in entries:
-                metadata = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
-                target = parent / entry.name
-                check_file(target, metadata)
-                if stat.S_ISDIR(metadata.st_mode):
-                    child = os.open(entry.name, flags, dir_fd=fd)
-                    try:
-                        walk(child, target)
-                    finally:
-                        os.close(child)
-
-    root = os.open(path, flags)
-    try:
-        walk(root, path)
-    finally:
-        os.close(root)
+    if stat.S_ISDIR(info.st_mode):
+        try:
+            walk_tree_metadata(path, check_file)
+        except Nm1Error as exc:
+            msg = f"cannot inspect destination link counts at {path}: {exc.message}"
+            raise _refuse(msg) from exc
+    elif stat.S_ISREG(info.st_mode):
+        check_file("", info)
+    else:
+        msg = f"unsupported publication destination: {path}"
+        raise _refuse(msg)
 
 
 @dataclass(frozen=True)
@@ -281,7 +272,7 @@ class MountPlan:
                     for ancestor in guard.parents:
                         if ancestor == grant:
                             break
-                        if ancestor not in pins and ancestor not in guards:
+                        if ancestor not in pins and not any(_contains(g, ancestor) for g in guards):
                             msg = f"unprotected ancestor: {ancestor}"
                             raise _refuse(msg)
 
@@ -327,6 +318,10 @@ def _build_mount_plan(
     )
     _check_trusted_gate(base, base_binds)
     ro_sources = (*base_binds, *extras)
+    destinations = dict(_inspect(path) for path in plan.destinations)
+    for target, info in destinations.items():
+        if info is not None:
+            _check_destination_links(target, info)
     verifier = plan.verifier_sandbox
     if verifier is None:
         grants = _shallow_first(
@@ -340,7 +335,7 @@ def _build_mount_plan(
         grants = (verifier,)
         cwd = verifier
         excluded = (*plan.live_roots, *plan.other_subject_roots)
-        excluded = (*excluded, *(p for p in plan.destinations if _inspect(p)[1] is not None))
+        excluded = (*excluded, *(path for path, info in destinations.items() if info is not None))
         for p in excluded:
             _inspect(p)
             if any(_overlaps(p, source) for source in ro_sources):
@@ -377,18 +372,12 @@ def _build_mount_plan(
     placeholders: set[Path] = set()
     pins: set[Path] = set()
     if verifier is None:
-        for destination in plan.destinations:
-            target, info = _inspect(destination)
+        for target, info in destinations.items():
             if not any(_contains(grant, target) for grant in grants):
                 msg = f"publication destination is outside the grants: {target}"
                 raise _refuse(msg)
             if info is None:
                 placeholders.add(target)
-            elif stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode):
-                _check_destination_links(target, info)
-            else:
-                msg = f"unsupported publication destination: {target}"
-                raise _refuse(msg)
             guards.add(target)
             for grant in grants:
                 if _contains(grant, target) and grant != target:
@@ -440,6 +429,218 @@ def _resolve_bwrap(config: ConfinementConfig) -> Path:
     raise ConfinementUnavailableError(msg)
 
 
+_JOURNAL = "placeholders.json"
+_JOURNAL_TEMP = _JOURNAL + ".tmp"
+_STATE_MODE = 0o700
+
+
+@dataclass(frozen=True)
+class _Placeholder:
+    path: Path
+    identity: tuple[int, int] | None = None
+
+    def record(self) -> dict[str, str | int]:
+        result: dict[str, str | int] = {"path": str(self.path), "state": "pending"}
+        if self.identity is not None:
+            result.update(state="identified", st_dev=self.identity[0], st_ino=self.identity[1])
+        return result
+
+
+def _unverified(path: Path) -> ConfinementError:
+    return ConfinementError(f"inspect {path}: unverified NemoIR placeholder")
+
+
+@contextmanager
+def _directory_fd(path: Path) -> Iterator[int]:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+class PlaceholderJournal:
+    """Durable identity records, under the design's single-run ownership assumption."""
+
+    def __init__(self, state_dir: Path) -> None:
+        self.state_dir = state_dir
+        self._entries: dict[Path, _Placeholder] = {}
+
+    @contextmanager
+    def _state_fd(self, *, create: bool = False) -> Iterator[int]:
+        first_missing, info = _inspect(self.state_dir)
+        if info is None and create:
+            self.state_dir.mkdir(mode=_STATE_MODE, parents=True)
+            for ancestor in self.state_dir.parents:
+                with _directory_fd(ancestor) as parent:
+                    os.fsync(parent)
+                if ancestor == first_missing.parent:
+                    break
+        with _directory_fd(self.state_dir) as fd:
+            actual = os.fstat(fd)
+            if (
+                actual.st_uid != os.getuid()
+                or stat.S_IMODE(actual.st_mode) != _STATE_MODE
+                or (
+                    info is not None
+                    and (info.st_dev, info.st_ino) != (actual.st_dev, actual.st_ino)
+                )
+            ):
+                msg = f"journal state directory must be owned by the uid with mode 0700: {self.state_dir}"
+                raise _refuse(msg)
+            yield fd
+
+    @staticmethod
+    def _verify_record_file(info: os.stat_result) -> None:
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            msg = "unverified placeholder journal file"
+            raise ValueError(msg)
+
+    def _load(self, state_fd: int) -> dict[Path, _Placeholder]:
+        try:
+            fd = os.open(
+                _JOURNAL,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                dir_fd=state_fd,
+            )
+        except FileNotFoundError:
+            return {}
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            self._verify_record_file(os.fstat(f.fileno()))
+            records: object = json.load(f)
+        if not isinstance(records, list):
+            msg = "placeholder journal must be an array"
+            raise ValueError(msg)
+        entries: dict[Path, _Placeholder] = {}
+        for item in cast("list[object]", records):
+            if not isinstance(item, dict):
+                msg = "invalid placeholder journal entry"
+                raise ValueError(msg)
+            record = cast("dict[str, object]", item)
+            value = record.get("path")
+            if not isinstance(value, str):
+                msg = "placeholder journal entry has no path"
+                raise ValueError(msg)
+            path = Path(value)
+            if path in entries:
+                raise _unverified(path)
+            if record.get("state") == "pending" and record.keys() == {"path", "state"}:
+                entries[path] = _Placeholder(path)
+                continue
+            dev, ino = record.get("st_dev"), record.get("st_ino")
+            if (
+                record.get("state") != "identified"
+                or record.keys() != {"path", "state", "st_dev", "st_ino"}
+                or type(dev) is not int
+                or type(ino) is not int
+                or dev < 0
+                or ino <= 0
+            ):
+                raise _unverified(path)
+            entries[path] = _Placeholder(path, (dev, ino))
+        return entries
+
+    def _write(self) -> None:
+        try:
+            with self._state_fd() as state_fd:
+                fd = os.open(
+                    _JOURNAL_TEMP,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=state_fd,
+                )
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump([entry.record() for entry in self._entries.values()], f)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(_JOURNAL_TEMP, _JOURNAL, src_dir_fd=state_fd, dst_dir_fd=state_fd)
+                os.fsync(state_fd)
+        except OSError as exc:
+            msg = f"cannot persist placeholder journal at {self.state_dir}: {exc}"
+            raise ConfinementError(msg) from exc
+
+    def recover(self) -> None:
+        """Inspect interrupted entries before a live run is allowed to scan subjects."""
+        try:
+            with self._state_fd(create=True) as state_fd:
+                self._entries = self._load(state_fd)
+                try:
+                    temp = os.stat(_JOURNAL_TEMP, dir_fd=state_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    # Only the renamed journal is authoritative. A crash can
+                    # leave an uncommitted temporary file from any update.
+                    self._verify_record_file(temp)
+                    os.unlink(_JOURNAL_TEMP, dir_fd=state_fd)
+                    os.fsync(state_fd)
+        except (OSError, ValueError) as exc:
+            msg = f"cannot read placeholder journal at {self.state_dir}: {exc}"
+            raise ConfinementError(msg) from exc
+        for entry in tuple(self._entries.values()):
+            if entry.identity is None:
+                if self._inspect_entry(entry.path) is not None:
+                    raise _unverified(entry.path)
+                self._clear(entry.path)
+            else:
+                self.remove(entry.path)
+
+    @staticmethod
+    def _inspect_entry(path: Path) -> os.stat_result | None:
+        try:
+            return _inspect(path)[1]
+        except (ConfinementError, OSError) as exc:
+            raise _unverified(path) from exc
+
+    @property
+    def outstanding(self) -> Path | None:
+        return next(iter(self._entries), None)
+
+    def _clear(self, path: Path) -> None:
+        entry = self._entries.pop(path)
+        try:
+            self._write()
+        except BaseException:
+            self._entries[path] = entry
+            raise
+
+    def create(self, path: Path) -> None:
+        first_missing, info = _inspect(path)
+        if path in self._entries or first_missing != path or info is not None:
+            raise _unverified(path)
+        self._entries[path] = _Placeholder(path)
+        self._write()
+        try:
+            with _directory_fd(path.parent) as parent:
+                os.mkdir(path.name, _STATE_MODE, dir_fd=parent)
+                info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+                # Persist the parent mutation as well as the journal ordering:
+                # a power loss must not roll back mkdir after identification.
+                os.fsync(parent)
+        except OSError as exc:
+            msg = f"cannot create journaled placeholder at {path}: {exc}"
+            raise ConfinementError(msg) from exc
+        self._entries[path] = _Placeholder(path, (info.st_dev, info.st_ino))
+        self._write()
+
+    def remove(self, path: Path) -> None:
+        entry = self._entries[path]
+        info = self._inspect_entry(path)
+        if (
+            info is None
+            or not stat.S_ISDIR(info.st_mode)
+            or (info.st_dev, info.st_ino) != entry.identity
+        ):
+            raise _unverified(path)
+        try:
+            with _directory_fd(path.parent) as parent:
+                os.rmdir(path.name, dir_fd=parent)  # also requires an empty directory
+                os.fsync(parent)
+        except OSError as exc:
+            raise _unverified(path) from exc
+        self._clear(path)
+
+
 @dataclass(frozen=True)
 class LaunchResult:
     exit_code: int | None
@@ -453,7 +654,16 @@ class LaunchResult:
 class CallModeRecord:
     opted_out: bool = False
     launches: int = 0
-    denial: ConfinementError | None = None
+    denial: ConfinementDeniedError | None = None
+    failure: ConfinementError | None = None
+
+    def fail(self, exc: ConfinementError) -> None:
+        if isinstance(exc, ConfinementDeniedError):
+            self.denial = exc
+        # Any unsafe teardown/journal state must also stop the enclosing call,
+        # but it is not a setup denial for the observed-mode taxonomy.
+        if self.failure is None or not isinstance(exc, ConfinementDeniedError):
+            self.failure = exc
 
     @property
     def mode(self) -> Literal["bwrap", "host-handler", "denied", "unconfined"]:
@@ -593,12 +803,20 @@ def _open_init_pidfd(pid: int, outer_pid: int) -> int:
         raise
 
 
+@dataclass
+class _LaunchOwnership:
+    # Once spawn starts, no placeholder can be removed until teardown has
+    # been confirmed (or spawn was known to have failed).
+    needs_confirmation: bool = False
+
+
 async def _supervise(
     bwrap: Path,
     options: Sequence[str],
     gate_argv: Sequence[str],
     deadline: float,
     mode: CallModeRecord,
+    ownership: _LaunchOwnership,
 ) -> LaunchResult:
     output = _Output()
     released = timed_out = confirmed = False
@@ -619,13 +837,15 @@ async def _supervise(
     async def spawned() -> None:
         nonlocal proc, drains
         if proc is None and spawn is not None:
-            proc = await asyncio.shield(spawn)
+            child = await asyncio.shield(spawn)
+            proc = child
             close_spawn_fds()
-            assert proc.stdout is not None
-            assert proc.stderr is not None
+            if child.stdout is None or child.stderr is None:
+                msg = "bubblewrap output pipes are unavailable"
+                raise ConfinementDeniedError(msg)
             drains = (
-                asyncio.create_task(output.drain(proc.stdout, output.stdout)),
-                asyncio.create_task(output.drain(proc.stderr, output.stderr)),
+                asyncio.create_task(output.drain(child.stdout, output.stdout)),
+                asyncio.create_task(output.drain(child.stderr, output.stderr)),
             )
 
     async def confirm() -> None:
@@ -634,12 +854,14 @@ async def _supervise(
         assert proc is not None
         await proc.wait()
         await asyncio.gather(*(asyncio.shield(drain) for drain in drains))
+        ownership.needs_confirmation = False
 
     async def terminate_and_confirm() -> None:
         try:
             await spawned()
-        except OSError:
+        except (OSError, ValueError):
             # Spawn itself failed. There is no process to reap.
+            ownership.needs_confirmation = False
             return
         if proc is None:
             return
@@ -651,6 +873,12 @@ async def _supervise(
                 proc.kill()
         except ProcessLookupError:
             pass
+        except OSError as exc:
+            # Unexpected signaling failure is not permission to abandon an
+            # authorized process. Wait for the kernel to confirm exit anyway.
+            await confirm()
+            msg = f"could not terminate bubblewrap: {exc}"
+            raise ConfinementError(msg) from exc
         await confirm()
 
     try:
@@ -661,6 +889,7 @@ async def _supervise(
             info_r, info_w = os.pipe2(os.O_CLOEXEC)
             os.set_blocking(info_r, False)
             # Place --info-fd before the command, never among payload args.
+            ownership.needs_confirmation = True
             spawn = asyncio.create_task(
                 asyncio.create_subprocess_exec(
                     str(bwrap),
@@ -774,9 +1003,41 @@ class RunConfinement:
     """Ownership shared by every stage visit and dispatch in one live run."""
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    journal: PlaceholderJournal | None = None
+
+    @classmethod
+    def start(cls, config: ConfinementConfig, grants: Sequence[Path]) -> RunConfinement:
+        if config.mode == "off":
+            return cls()
+        try:
+            _inspect(config.state_dir)
+            exposed = (
+                *grants,
+                *config.writable_roots,
+                *config.ro_paths,
+                *(mount.target for mount in _base_mounts() if mount.option == "--ro-bind"),
+            )
+            for path in exposed:
+                if _overlaps(config.state_dir, Path(path).resolve()):
+                    msg = f"journal state directory overlaps an exposed tree: {config.state_dir}"
+                    raise _refuse(msg)
+        except (OSError, RuntimeError) as exc:
+            msg = f"cannot validate journal state directory {config.state_dir}: {exc}"
+            raise _refuse(msg) from exc
+        journal = PlaceholderJournal(config.state_dir)
+        journal.recover()
+        return cls(journal=journal)
+
+    @property
+    def has_outstanding_placeholder(self) -> bool:
+        return self.journal is not None and self.journal.outstanding is not None
+
+    def require_quiescent(self) -> None:
+        if self.journal is not None and (path := self.journal.outstanding) is not None:
+            raise _unverified(path)
 
     def launcher(self, plan: StageConfinementPlan, record: CallModeRecord) -> ConfinedLauncher:
-        return ConfinedLauncher(plan, record, self.lock)
+        return ConfinedLauncher(plan, record, self.lock, self.journal)
 
 
 class ConfinedLauncher:
@@ -785,9 +1046,11 @@ class ConfinedLauncher:
         plan: StageConfinementPlan,
         mode: CallModeRecord,
         lock: asyncio.Lock,
+        journal: PlaceholderJournal | None = None,
     ) -> None:
         self._plan = plan
         self._lock = lock
+        self._journal = journal
         self._revoked = False
         self._tasks: set[asyncio.Task[LaunchResult]] = set()
         self._mode = mode
@@ -882,26 +1145,51 @@ class ConfinedLauncher:
                 bwrap = _resolve_bwrap(self._plan.config)
                 mount_plan = _build_mount_plan(self._plan, cwd, ro_binds, bwrap)
                 args = mount_plan.render(self._plan.config)
-                if mount_plan.placeholders:
-                    msg = "publication placeholder requires the runtime journal"
-                    raise _refuse(msg)
-                return await _supervise(
+                return await self._run_mounted(
                     bwrap,
                     args,
+                    mount_plan.placeholders,
                     ["/bin/sh", "-c", _GATE + exec_line, "nemoir-gate", *trailing],
                     deadline,
-                    self._mode,
                 )
             finally:
                 self._lock.release()
         except ConfinementUnavailableError as exc:
             denial = ConfinementDeniedError(str(exc).removeprefix(f"{exc.diagnostic} "))
-            self._mode.denial = denial
+            self._mode.fail(denial)
             raise denial from exc
         except (OSError, ValueError, RuntimeError, TimeoutError) as exc:
             denial = _refuse(str(exc) or "shell launch deadline expired")
-            self._mode.denial = denial
+            self._mode.fail(denial)
             raise denial from exc
         except ConfinementError as exc:
-            self._mode.denial = exc
+            self._mode.fail(exc)
             raise
+
+    async def _run_mounted(
+        self,
+        bwrap: Path,
+        args: Sequence[str],
+        placeholders: Sequence[Path],
+        gate_argv: Sequence[str],
+        deadline: float,
+    ) -> LaunchResult:
+        journal = self._journal
+        if placeholders and journal is None:
+            msg = "publication placeholder requires the runtime journal"
+            raise _refuse(msg)
+        created: list[Path] = []
+        ownership = _LaunchOwnership()
+        try:
+            if journal is not None:
+                for path in placeholders:
+                    journal.create(path)
+                    created.append(path)
+            return await _supervise(bwrap, args, gate_argv, deadline, self._mode, ownership)
+        except ConfinementDeniedError as exc:
+            self._mode.fail(exc)
+            raise
+        finally:
+            if not ownership.needs_confirmation and journal is not None:
+                for path in reversed(created):
+                    journal.remove(path)
