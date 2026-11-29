@@ -34,6 +34,8 @@ from .test_confinement_launch import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from nemoir_runtime.events import WorkflowEvent
 
 
@@ -125,12 +127,14 @@ async def test_independently_cancelled_init_witness_still_joins_pipes_and_closes
     witnesses: list[asyncio.Task[None]] = []
     fds: list[int] = []
 
-    async def init(fd: int, failures: list[Exception], started: asyncio.Event) -> None:
+    async def init(
+        fd: int, report_failure: Callable[[Exception], None], started: asyncio.Event
+    ) -> None:
         task = asyncio.current_task()
         assert task is not None
         witnesses.append(task)
         fds.append(fd)
-        await real_init(fd, failures, started)
+        await real_init(fd, report_failure, started)
         init_finished.set()
         await release.wait()
 
@@ -142,9 +146,9 @@ async def test_independently_cancelled_init_witness_still_joins_pipes_and_closes
         output: confine._Output,
         reader: asyncio.StreamReader,
         chunks: list[str],
-        failures: list[Exception],
+        report_failure: Callable[[Exception], None],
     ) -> None:
-        await real_pipe(output, reader, chunks, failures)
+        await real_pipe(output, reader, chunks, report_failure)
         if chunks is output.stdout:
             assert reader.at_eof()
             eof_parked.set()

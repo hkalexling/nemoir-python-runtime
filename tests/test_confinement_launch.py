@@ -426,10 +426,12 @@ async def test_cancel_before_authorization(
         await resume.wait()
         return await info(fd)
 
-    async def hold_ready(sock: socket.socket, deadline: float) -> None:
+    async def hold_ready(
+        sock: socket.socket, deadline: float, check_confirmation: Callable[[], None]
+    ) -> None:
         parked.set()
         await resume.wait()
-        await authorize(sock, deadline)
+        await authorize(sock, deadline, check_confirmation)
 
     if point == "spawn":
         monkeypatch.setattr(asyncio, "create_subprocess_exec", hold_spawn)
@@ -471,14 +473,16 @@ async def test_real_release_checkpoint_refuses_before_any_go(
             sent.append(bytes(data))
         return send(sock, data, flags)
 
-    async def at_boundary(control: socket.socket, deadline: float) -> None:
+    async def at_boundary(
+        control: socket.socket, deadline: float, check_confirmation: Callable[[], None]
+    ) -> None:
         nonlocal control_socket
         control_socket = control
         reached.set()
         if boundary == "expired-before-timer":
             # The outer timeout is still in the future. Only the final check
             # in real _authorize can notice this expired release deadline.
-            await authorize(control, asyncio.get_running_loop().time() - 1)
+            await authorize(control, asyncio.get_running_loop().time() - 1, check_confirmation)
         else:
             task = asyncio.current_task()
             assert task is not None
@@ -486,7 +490,7 @@ async def test_real_release_checkpoint_refuses_before_any_go(
             with contextlib.suppress(asyncio.CancelledError):
                 await asyncio.sleep(0)
             assert task.cancelling()
-            await authorize(control, deadline)
+            await authorize(control, deadline, check_confirmation)
 
     monkeypatch.setattr(confine, "_authorize", at_boundary)
     monkeypatch.setattr(socket.socket, "send", record_send)
@@ -1461,7 +1465,9 @@ async def test_stream_close_before_release_cleans_placeholder_without_payload(
     state = tmp_path / "state"
     parked = asyncio.Event()
 
-    async def hold_ready(control: socket.socket, deadline: float) -> None:
+    async def hold_ready(
+        control: socket.socket, deadline: float, check_confirmation: Callable[[], None]
+    ) -> None:
         parked.set()
         await asyncio.Future[None]()
 

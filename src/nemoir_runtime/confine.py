@@ -1124,7 +1124,9 @@ async def _wait_ready(control: socket.socket) -> None:
             raise ConfinementDeniedError(msg)
 
 
-async def _authorize(control: socket.socket, deadline: float) -> None:
+async def _authorize(
+    control: socket.socket, deadline: float, check_confirmation: Callable[[], None]
+) -> None:
     # This checkpoint is before sending *any* bytes. A fresh socket has room
     # for the small token, so there is no await between the checks and send.
     await asyncio.sleep(0)
@@ -1133,6 +1135,7 @@ async def _authorize(control: socket.socket, deadline: float) -> None:
         raise asyncio.CancelledError
     if asyncio.get_running_loop().time() >= deadline:
         raise TimeoutError
+    check_confirmation()
     if control.send(_GO) != len(_GO):
         msg = "short write authorizing the bubblewrap gate"
         raise ConfinementDeniedError(msg)
@@ -1172,12 +1175,16 @@ class _PayloadStatus:
                 )
 
 
-async def _read_payload_status(control: socket.socket, status: _PayloadStatus) -> int:
+async def _read_payload_status(
+    control: socket.socket, status: _PayloadStatus, observe_status: Callable[[], None]
+) -> int:
     while not status.complete:
         try:
             status.read(control)
         except BlockingIOError:
             await _readable(control.fileno())
+        else:
+            observe_status()
     if status.denial is not None:
         raise status.denial
     if len(status.frame) != _STATUS_BYTES:
@@ -1201,7 +1208,7 @@ async def _poll_init_exit(fd: int) -> None:
         await asyncio.sleep(0.01)  # Poll a kernel descriptor, not an Event.
 
 
-async def _confirm_init_by_poll(fd: int, failures: list[Exception]) -> None:
+async def _confirm_init_by_poll(fd: int, report_failure: Callable[[Exception], None]) -> None:
     # Never report completion or close the pidfd without proof of exit.
     first_poll_error = True
     while True:
@@ -1209,22 +1216,24 @@ async def _confirm_init_by_poll(fd: int, failures: list[Exception]) -> None:
             await _poll_init_exit(fd)
         except Exception as exc:
             if first_poll_error:
-                failures.append(exc)
+                report_failure(exc)
                 first_poll_error = False
             await asyncio.sleep(0.01)
         else:
             return
 
 
-async def _watch_init(fd: int, failures: list[Exception], started: asyncio.Event) -> None:
+async def _watch_init(
+    fd: int, report_failure: Callable[[Exception], None], started: asyncio.Event
+) -> None:
     # _readable registers with the event loop before its first suspension.
     # Waking our owner here ensures registration has been attempted before GO.
     started.set()
     try:
         await _readable(fd)
     except Exception as exc:
-        failures.append(exc)
-        await _confirm_init_by_poll(fd, failures)
+        report_failure(exc)
+        await _confirm_init_by_poll(fd, report_failure)
 
 
 async def _confirm_reaped(child: asyncio.subprocess.Process) -> None:
@@ -1233,11 +1242,13 @@ async def _confirm_reaped(child: asyncio.subprocess.Process) -> None:
         await asyncio.sleep(0.01)
 
 
-async def _watch_reap(child: asyncio.subprocess.Process, failures: list[Exception]) -> None:
+async def _watch_reap(
+    child: asyncio.subprocess.Process, report_failure: Callable[[Exception], None]
+) -> None:
     try:
         await child.wait()
     except Exception as exc:
-        failures.append(exc)
+        report_failure(exc)
         await _confirm_reaped(child)
 
 
@@ -1245,23 +1256,27 @@ async def _watch_pipe(
     output: _Output,
     reader: asyncio.StreamReader,
     chunks: list[str],
-    failures: list[Exception],
+    report_failure: Callable[[Exception], None],
 ) -> None:
     try:
         await output.drain(reader, chunks)
     except Exception as exc:
-        failures.append(exc)
-    await _discard_to_eof(reader, failures)
+        report_failure(exc)
+    await _discard_to_eof(reader, report_failure)
 
 
-async def _discard_to_eof(reader: asyncio.StreamReader, failures: list[Exception]) -> None:
+async def _discard_to_eof(
+    reader: asyncio.StreamReader, report_failure: Callable[[Exception], None]
+) -> None:
     # A persistent I/O error is not evidence of EOF: fail closed by waiting.
+    first_read_error = True
     while not reader.at_eof():
         try:
             await reader.read(8192)
         except Exception as exc:
-            if not failures:
-                failures.append(exc)
+            if first_read_error:
+                report_failure(exc)
+                first_read_error = False
             await asyncio.sleep(0.01)
 
 
@@ -1319,29 +1334,25 @@ class _ProbeVerdict:
     negative: bool = False
     failure: ConfinementError | None = None
 
-    def observe(
-        self,
-        status: _PayloadStatus,
-        primary: BaseException | None,
-        exit_code: int | None,
-        *,
-        timed_out: bool,
-        pending_eof: bool,
-    ) -> None:
-        failure = status.denial or (primary if isinstance(primary, ConfinementError) else None)
-        if self.negative:
-            # An exact ENOENT frame is not a refusal, even while waiting for
-            # EOF to decide whether this leg passed. Recheck after teardown.
-            if status.denial is not None and status.exec_errno == errno.ENOENT and (
-                pending_eof or status.eof
-            ):
-                return
-            if failure is not None or timed_out or exit_code is not None:
-                self.failure = ConfinementUnavailableError(_NEGATIVE_PROBE_ERROR)
-        elif failure is not None:
+    def fail(self, failure: ConfinementError) -> None:
+        if self.failure is None:
             self.failure = failure
-        elif timed_out or exit_code not in (None, 0):
-            self.failure = ConfinementUnavailableError(_POSITIVE_PROBE_ERROR)
+
+    @property
+    def response_error(self) -> str:
+        return _NEGATIVE_PROBE_ERROR if self.negative else _POSITIVE_PROBE_ERROR
+
+    def expects_exec_error(self, status: _PayloadStatus, exc: BaseException) -> bool:
+        return self.negative and exc is status.denial and status.exec_errno == errno.ENOENT
+
+    def observe_status(self, status: _PayloadStatus) -> None:
+        # A prefix inconsistent with the expected frame can never pass, even
+        # if the read is interrupted while the control socket is still open.
+        expected = b"E" + errno.ENOENT.to_bytes(4, "big") if self.negative else b"S\0\0\0\0"
+        frame = bytes(status.frame)
+        if not expected.startswith(frame) or (status.eof and frame != expected):
+            failure = None if self.negative else status.denial
+            self.fail(failure or ConfinementUnavailableError(self.response_error))
 
 
 async def _supervise(
@@ -1362,10 +1373,36 @@ async def _supervise(
     spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
     proc: asyncio.subprocess.Process | None = None
     witnesses: dict[asyncio.Task[None], Callable[[], Coroutine[object, object, None]]] = {}
-    lost_witness = False
+    lost_witness = tearing_down = False
     failures: list[Exception] = []
+    confirmation_error: ConfinementError | None = None
     info_r = info_w = None
     control, gate = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+
+    def report_witness_failure(exc: Exception) -> None:
+        nonlocal confirmation_error
+        if not failures:
+            if not released and not tearing_down:
+                confirmation_error = ConfinementDeniedError(
+                    f"bubblewrap setup lost a required confirmation watcher: {exc}"
+                )
+            else:
+                msg = f"shell confirmation reported an error: {exc}"
+                confirmation_error = ConfinementError(msg)
+            confirmation_error.__cause__ = exc
+            # Report here, not after the witness or its recovery is joined.
+            record.fail(confirmation_error)
+        failures.append(exc)
+
+    def check_confirmation() -> None:
+        if confirmation_error is not None:
+            raise confirmation_error
+
+    def observe_status() -> None:
+        if isinstance(record, _ProbeVerdict):
+            record.observe_status(status)
+        elif status.denial is not None:
+            record.fail(status.denial)
 
     def close_spawn_fds() -> None:
         nonlocal info_w
@@ -1383,17 +1420,25 @@ async def _supervise(
     async def spawned() -> None:
         nonlocal proc
         if proc is None and spawn is not None:
-            child = await asyncio.shield(spawn)
+            try:
+                child = await asyncio.shield(spawn)
+            except (OSError, TypeError, ValueError, RuntimeError) as exc:
+                # A shielded spawn can fail even after its owner is cancelled.
+                ownership.needs_confirmation = False
+                denial = ConfinementDeniedError(f"could not set up bubblewrap: {exc}")
+                record.fail(denial)
+                raise denial from exc
             proc = child
             close_spawn_fds()
-            watch(_watch_reap(child, failures), partial(_confirm_reaped, child))
+            watch(_watch_reap(child, report_witness_failure), partial(_confirm_reaped, child))
             for reader, chunks in ((child.stdout, output.stdout), (child.stderr, output.stderr)):
                 if reader is None:
-                    failures.append(ConfinementError("bubblewrap output pipes are unavailable"))
+                    msg = "bubblewrap output pipes are unavailable"
+                    report_witness_failure(ConfinementError(msg))
                 else:
                     watch(
-                        _watch_pipe(output, reader, chunks, failures),
-                        partial(_discard_to_eof, reader, failures),
+                        _watch_pipe(output, reader, chunks, report_witness_failure),
+                        partial(_discard_to_eof, reader, report_witness_failure),
                     )
 
     async def confirm() -> None:
@@ -1410,7 +1455,7 @@ async def _supervise(
                 elif (failure := waiter.exception()) is not None:
                     if not isinstance(failure, Exception):
                         failure = ConfinementError(repr(failure))
-                    failures.append(failure)
+                    report_witness_failure(failure)
                 else:
                     continue
                 witnesses[asyncio.create_task(recover())] = recover
@@ -1423,9 +1468,8 @@ async def _supervise(
     async def terminate_and_confirm() -> None:
         try:
             await spawned()
-        except (OSError, TypeError, ValueError):
-            # Spawn itself failed. There is no process to reap.
-            ownership.needs_confirmation = False
+        except ConfinementDeniedError:
+            # spawned() recorded the failure; there is no process to reap.
             return
         except asyncio.CancelledError:
             if spawn is None or not spawn.cancelled():
@@ -1446,7 +1490,7 @@ async def _supervise(
             pass
         except OSError as exc:
             # An unexpected signaling failure does not excuse missing proof.
-            failures.append(exc)
+            report_witness_failure(exc)
         await confirm()
 
     async def finish_teardown() -> None:
@@ -1460,14 +1504,6 @@ async def _supervise(
                 cancellation = exc
         if cancellation is not None:
             raise cancellation
-
-    def record_verdict(primary: BaseException | None, *, pending_eof: bool) -> None:
-        if isinstance(record, _ProbeVerdict):
-            record.observe(status, primary, exit_code, timed_out=timed_out, pending_eof=pending_eof)
-        elif status.denial is not None:
-            record.fail(status.denial)
-        elif isinstance(primary, ConfinementDeniedError):
-            record.fail(primary)
 
     try:
         async with asyncio.timeout_at(deadline):
@@ -1503,20 +1539,17 @@ async def _supervise(
             init_fd = _open_init_pidfd(init_pid, proc.pid)
             started = asyncio.Event()
             watch(
-                _watch_init(init_fd, failures, started),
-                partial(_confirm_init_by_poll, init_fd, failures),
+                _watch_init(init_fd, report_witness_failure, started),
+                partial(_confirm_init_by_poll, init_fd, report_witness_failure),
             )
             await started.wait()
             await _wait_ready(control)
-            if failures:
-                msg = "bubblewrap setup lost a required confirmation watcher"
-                raise ConfinementDeniedError(msg) from failures[0]
-            await _authorize(control, deadline)
+            await _authorize(control, deadline, check_confirmation)
             released = True
             if isinstance(record, CallModeRecord):
                 record.launches += 1
             control.shutdown(socket.SHUT_WR)
-            exit_code = await _read_payload_status(control, status)
+            exit_code = await _read_payload_status(control, status, observe_status)
             await confirm()
     except TimeoutError as exc:
         if not released:
@@ -1525,19 +1558,27 @@ async def _supervise(
             )
             raise denial from exc
         timed_out = True
-    except (OSError, ValueError, RuntimeError) as exc:
-        if status.denial is not None:
-            raise status.denial from exc
+        if isinstance(record, _ProbeVerdict):
+            record.fail(ConfinementUnavailableError(record.response_error))
+    except (OSError, TypeError, ValueError, RuntimeError) as exc:
         if released:
-            msg = f"supervising the authorized shell failed: {exc}"
-            raise ConfinementError(msg) from exc
+            failure = ConfinementError(f"supervising the authorized shell failed: {exc}")
+            if status.denial is not None:
+                record.fail(failure)
+                raise status.denial from exc
+            raise failure from exc
         denial = ConfinementDeniedError(f"could not set up bubblewrap: {exc}")
         raise denial from exc
     finally:
+        tearing_down = True
         pending_error_eof = status.denial is not None and not status.complete
         primary = sys.exception()
-        # Preserve a known failure before cancellation can win out at the join.
-        record_verdict(primary, pending_eof=pending_error_eof)
+        # Synchronous failures reach the record before cancellation can win at
+        # the teardown join. Suppress only the negative leg's expected exec error.
+        if isinstance(primary, ConfinementError) and not (
+            isinstance(record, _ProbeVerdict) and record.expects_exec_error(status, primary)
+        ):
+            record.fail(primary)
         if not pending_error_eof:
             control.close()  # EOF without the exact GO frame never authorizes.
         try:
@@ -1556,9 +1597,11 @@ async def _supervise(
                     status.denial = ConfinementDeniedError(
                         f"could not validate exec-error frame EOF: {exc}"
                     )
+                    record.fail(status.denial)
+                else:
+                    observe_status()
                 finally:
                     control.close()
-                record_verdict(primary, pending_eof=False)
             close_spawn_fds()
             if info_r is not None:
                 os.close(info_r)
@@ -1569,10 +1612,9 @@ async def _supervise(
             for failure in failures:
                 status.denial.add_note(f"shell confirmation: {failure!r}")
             raise status.denial
-        if failures:
-            if primary is None:
-                msg = f"shell confirmation reported an error after teardown: {failures[0]}"
-                raise ConfinementError(msg) from failures[0]
+        if primary is None:
+            check_confirmation()
+        else:
             for failure in failures:
                 primary.add_note(f"shell confirmation: {failure!r}")
     return LaunchResult(
@@ -1605,7 +1647,9 @@ async def _probe_bwrap(bwrap: Path, config: ConfinementConfig, verdict: _ProbeVe
         _LaunchOwnership(),
     )
     if result.exit_code != 0:
-        raise ConfinementUnavailableError(_POSITIVE_PROBE_ERROR)
+        verdict.fail(ConfinementUnavailableError(_POSITIVE_PROBE_ERROR))
+    if verdict.failure is not None:
+        raise verdict.failure
 
     # This probe has a fresh /tmp with no host grants. If libc instead starts
     # a child that exits 127, the gate reports S, not E, and is unsuitable.
@@ -1623,14 +1667,16 @@ async def _probe_bwrap(bwrap: Path, config: ConfinementConfig, verdict: _ProbeVe
             status=status,
         )
     except ConfinementError as exc:
-        if (
-            isinstance(exc, ConfinementDeniedError)
-            and status.eof
-            and status.exec_errno == errno.ENOENT
-        ):
+        if verdict.failure is None and status.eof and verdict.expects_exec_error(status, exc):
             return
-        raise ConfinementUnavailableError(_NEGATIVE_PROBE_ERROR) from exc
-    raise ConfinementUnavailableError(_NEGATIVE_PROBE_ERROR)
+        failure = verdict.failure or ConfinementUnavailableError(_NEGATIVE_PROBE_ERROR)
+        verdict.fail(failure)
+        if failure is exc:
+            raise
+        raise failure from exc
+    failure = verdict.failure or ConfinementUnavailableError(_NEGATIVE_PROBE_ERROR)
+    verdict.fail(failure)
+    raise failure
 
 
 async def require_bwrap_available(

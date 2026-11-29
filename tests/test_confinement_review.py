@@ -40,6 +40,9 @@ from .test_confinement_launch import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from socket import socket
+
     from nemoir_runtime.events import WorkflowEvent
     from nemoir_runtime.subjects import SubjectProvider
 
@@ -73,8 +76,10 @@ async def test_confirmation_joins_every_owned_witness(
         if fd == init_fd and barrier == "init-notification":
             await park()
 
-    async def reap(child: asyncio.subprocess.Process, failures: list[Exception]) -> None:
-        await real_reap(child, failures)
+    async def reap(
+        child: asyncio.subprocess.Process, report_failure: Callable[[Exception], None]
+    ) -> None:
+        await real_reap(child, report_failure)
         assert child.returncode is not None
         if barrier == "outer-reap":
             await park()
@@ -83,9 +88,9 @@ async def test_confirmation_joins_every_owned_witness(
         output: confine._Output,
         reader: asyncio.StreamReader,
         chunks: list[str],
-        failures: list[Exception],
+        report_failure: Callable[[Exception], None],
     ) -> None:
-        await real_pipe(output, reader, chunks, failures)
+        await real_pipe(output, reader, chunks, report_failure)
         kind = "stdout-eof" if chunks is output.stdout else "stderr-eof"
         if barrier == kind:
             assert reader.at_eof()
@@ -120,12 +125,14 @@ async def test_confirmation_joins_every_owned_witness(
     assert (tmp_path / "started").exists()
 
 
+@pytest.mark.parametrize("registration", ["before-ready", "during-authorization"])
 @pytest.mark.parametrize(
     "cancel", [False, True], ids=["reports-error", "cancel-during-known-denial"]
 )
 async def test_failed_init_watcher_polls_and_joins_before_reporting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    registration: str,
     *,
     cancel: bool,
 ) -> None:
@@ -160,6 +167,27 @@ async def test_failed_init_watcher_polls_and_joins_before_reporting(
         assert fd == init_fd
         evidence.set()
         await release.wait()
+
+    if registration == "during-authorization":
+        real_watch, real_authorize = confine._watch_init, confine._authorize
+        authorizing = asyncio.Event()
+
+        async def delay_registration(
+            fd: int, report_failure: Callable[[Exception], None], started: asyncio.Event
+        ) -> None:
+            started.set()
+            await authorizing.wait()
+            await real_watch(fd, report_failure, started)
+
+        async def at_authorization(
+            control: socket, deadline: float, check_confirmation: Callable[[], None]
+        ) -> None:
+            # Have the real registration fail in _authorize's last yield before GO.
+            authorizing.set()
+            await real_authorize(control, deadline, check_confirmation)
+
+        monkeypatch.setattr(confine, "_watch_init", delay_registration)
+        monkeypatch.setattr(confine, "_authorize", at_authorization)
 
     monkeypatch.setattr(confine, "_open_init_pidfd", remember_init)
     monkeypatch.setattr(loop, "add_reader", inject_registration_failure)
@@ -214,11 +242,14 @@ async def test_failed_init_watcher_polls_and_joins_before_reporting(
     assert not (tmp_path / "started").exists()
 
 
+@pytest.mark.parametrize("cancel", [False, True], ids=["reports-error", "interrupted"])
 @pytest.mark.parametrize("broken", ["stdout", "stderr"])
 async def test_output_processing_error_discards_to_eof_and_joins_other_pipe(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     broken: str,
+    *,
+    cancel: bool,
 ) -> None:
     await _warm_preflight(tmp_path)
     drain, watch_pipe = confine._Output.drain, confine._watch_pipe
@@ -243,9 +274,9 @@ async def test_output_processing_error_discards_to_eof_and_joins_other_pipe(
         out: confine._Output,
         reader: asyncio.StreamReader,
         chunks: list[str],
-        failures: list[Exception],
+        report_failure: Callable[[Exception], None],
     ) -> None:
-        await watch_pipe(out, reader, chunks, failures)
+        await watch_pipe(out, reader, chunks, report_failure)
         if reader is failed_reader:
             discarded.set()
 
@@ -255,7 +286,8 @@ async def test_output_processing_error_discards_to_eof_and_joins_other_pipe(
     # first write can block and the other stream never reaches EOF.
     payload = "import os; os.write(1, b'a' * 400000); os.write(2, b'b' * 400000)"
     cmd = f"touch started; exec /usr/bin/python3 -c {shlex.quote(payload)}"
-    task = asyncio.create_task(_launcher(tmp_path).run(cmd, cwd=tmp_path, deadline=_deadline()))
+    launcher = _launcher(tmp_path)
+    task = asyncio.create_task(launcher.run(cmd, cwd=tmp_path, deadline=_deadline()))
     try:
         async with asyncio.timeout(3):
             await noticed.wait()
@@ -263,11 +295,20 @@ async def test_output_processing_error_discards_to_eof_and_joins_other_pipe(
         assert failed_reader is not None
         assert failed_reader.at_eof()
         assert not task.done()
+        if cancel:
+            task.cancel()
+            await asyncio.sleep(0)
+            assert not task.done()
     finally:
         release.set()
         await asyncio.gather(task, return_exceptions=True)
     assert (tmp_path / "started").exists()
-    exc = task.exception()
+    if cancel:
+        assert task.cancelled()
+        assert launcher.observed_mode == "bwrap"
+        exc = launcher._mode.terminal_error
+    else:
+        exc = task.exception()
     assert isinstance(exc, ConfinementError)
     assert f"injected {broken} processing error" in str(exc)
 
