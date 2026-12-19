@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "nemoir-runtime"
 version = "0.17.0"
-description = "Python runtime core for NemoIR — execute compiled agent workflows as structured state machines with tool orchestration, policy enforcement, model-backed stage execution, and live event streaming."
+description = "Execute compiled NemoIR workflows with model and tool orchestration, policy checks, snapshot-bound verification, publication and trace recording."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
