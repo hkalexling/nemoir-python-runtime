@@ -60,6 +60,16 @@ fixes sorted RFC 6901 pointer and opaque-marker behavior.
 Validate the full record against `public-event.schema.json` and its payload
 against `autoresearch-annotation.schema.json`.
 
+`nemoir.contract/v1` annotations are the archive projection of one run's
+execution-contract decisions (execution plan P7). Each record's payload is the
+frozen contract ledger record; validate it against
+`contract-annotation.schema.json`. A contract payload must also carry the
+archive's `manifest.trace_id` and the archive provenance `ir_sha256`, and a
+redaction marker is not an acceptable payload for this known namespace. The
+frozen `contract-archive` vector lives in
+`../../../submission/fixtures/w2-contract-archive-vectors.json` and pins the
+exact projected `public/events.ndjson` bytes and derived summary.
+
 `cvxpygen-public.nemotrace` (built by
 `annotations/build_cvxpygen_fixture.py`) is a deterministic synthetic
 three-trial audit archive (accepted + rejected) for local viewer testing

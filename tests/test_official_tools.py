@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest  # type: ignore[import-untyped]
@@ -29,6 +29,9 @@ from nemoir_runtime.official_tools import (
 )
 from nemoir_runtime.runtime import StageContext, StageSpec, WriteSpec
 from nemoir_runtime.tools import Tool, ToolContext, ToolRegistry
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 # ------------------------------------------------------------------
 # Registry acceptance tests
@@ -292,6 +295,125 @@ async def test_run_shell_truncates_large_output(tmp_path: Path) -> None:
 async def test_run_shell_rejects_empty_command(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="command must be non-empty"):  # type: ignore[reportUnknownMemberType]
         await run_shell.handler(command="   ", ctx=_ctx(tmp_path))
+
+
+# ------------------------------------------------------------------
+# Verifier isolation (ToolContext.verifier_root)
+# ------------------------------------------------------------------
+
+
+def _verifier_ctx(sandbox: Path, *, cwd: Path | None = None) -> ToolContext:
+    inputs: dict[str, Any] = {}
+    if cwd is not None:
+        inputs["cwd"] = str(cwd)
+    return ToolContext(workflow_id="w", stage_id="Evaluate", inputs=inputs, verifier_root=sandbox)
+
+
+async def test_verifier_mode_read_file_uses_the_snapshot_not_the_live_cwd(
+    tmp_path: Path,
+) -> None:
+    live = tmp_path / "live"
+    sandbox = tmp_path / "sandbox"
+    live.mkdir()
+    sandbox.mkdir()
+    (live / "a.txt").write_text("live\n")
+    (sandbox / "a.txt").write_text("snapshot\n")
+
+    result = await read_file.handler(
+        path=Path("a.txt"), ctx=_verifier_ctx(sandbox, cwd=live), offset=0, limit=10
+    )
+    assert result.content == "snapshot"
+    assert Path(result.path) == (sandbox / "a.txt").resolve()
+
+
+async def test_verifier_mode_write_and_edit_stay_in_the_snapshot(tmp_path: Path) -> None:
+    live = tmp_path / "live"
+    sandbox = tmp_path / "sandbox"
+    live.mkdir()
+    sandbox.mkdir()
+    (sandbox / "f.txt").write_text("old\n")
+
+    await write_file.handler(
+        path=Path("new.txt"), content="new\n", ctx=_verifier_ctx(sandbox, cwd=live)
+    )
+    await edit_file.handler(
+        path=Path("f.txt"),
+        content="old",
+        new_content="edited",
+        ctx=_verifier_ctx(sandbox, cwd=live),
+    )
+    assert (sandbox / "new.txt").read_text() == "new\n"
+    assert (sandbox / "f.txt").read_text() == "edited\n"
+    assert not (live / "new.txt").exists()
+    assert not (live / "f.txt").exists()
+
+
+def _absolute_escape(live: Path, sandbox: Path) -> Path:
+    del sandbox
+    return live / "secret.txt"
+
+
+def _parent_escape(live: Path, sandbox: Path) -> Path:
+    del live
+    return sandbox / ".." / "live" / "secret.txt"
+
+
+@pytest.mark.parametrize("escape", [_absolute_escape, _parent_escape])
+async def test_verifier_mode_path_tools_refuse_paths_escaping_the_snapshot(
+    tmp_path: Path, escape: Callable[[Path, Path], Path]
+) -> None:
+    live = tmp_path / "live"
+    sandbox = tmp_path / "sandbox"
+    live.mkdir()
+    sandbox.mkdir()
+    (live / "secret.txt").write_text("live\n")
+
+    with pytest.raises(ValueError, match="escapes the verifier snapshot root"):  # type: ignore[reportUnknownMemberType]
+        await read_file.handler(
+            path=escape(live, sandbox), ctx=_verifier_ctx(sandbox), offset=0, limit=10
+        )
+    with pytest.raises(ValueError, match="escapes the verifier snapshot root"):  # type: ignore[reportUnknownMemberType]
+        await write_file.handler(
+            path=Path("../escape.txt"), content="x", ctx=_verifier_ctx(sandbox)
+        )
+
+
+async def test_verifier_mode_refuses_a_symlink_escape(tmp_path: Path) -> None:
+    live = tmp_path / "live"
+    sandbox = tmp_path / "sandbox"
+    live.mkdir()
+    sandbox.mkdir()
+    (live / "secret.txt").write_text("live\n")
+    (sandbox / "link").symlink_to(live)
+
+    with pytest.raises(ValueError, match="escapes the verifier snapshot root"):  # type: ignore[reportUnknownMemberType]
+        await read_file.handler(
+            path=Path("link/secret.txt"), ctx=_verifier_ctx(sandbox), offset=0, limit=10
+        )
+
+
+async def test_verifier_mode_run_shell_uses_the_snapshot_root_as_cwd(tmp_path: Path) -> None:
+    live = tmp_path / "live"
+    sandbox = tmp_path / "sandbox"
+    live.mkdir()
+    sandbox.mkdir()
+    (sandbox / "marker").write_text("snapshot")
+    (live / "marker").write_text("live")
+
+    result = await run_shell.handler(
+        command="cat marker", ctx=_verifier_ctx(sandbox, cwd=live), timeout=10
+    )
+    assert result.cwd == str(sandbox.resolve())
+    assert "snapshot" in result.stdout
+    assert "live" not in result.stdout
+
+
+async def test_non_verifier_mode_keeps_cwd_convenience_semantics(tmp_path: Path) -> None:
+    live = tmp_path / "live"
+    live.mkdir()
+    (live / "a.txt").write_text("live\n")
+    result = await read_file.handler(path=Path("a.txt"), ctx=_ctx(live), offset=0, limit=10)
+    assert result.content == "live"
 
 
 # ------------------------------------------------------------------

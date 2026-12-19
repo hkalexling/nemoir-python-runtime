@@ -1,0 +1,103 @@
+{
+  "commit_result": {
+    "admitted": {
+      "classes": {
+        "candidate": {
+          "subject_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "verifier": "FinalValidate"
+        }
+      },
+      "diagnostic": null,
+      "effects": [
+        {
+          "capability": "fs.publish_snapshot",
+          "destination": "published/candidate",
+          "diagnostic": null,
+          "effect_id": "sha256:ff162d74c6a09a7ef79f8304438666dc2750d1a7efc4e21b67c2ce92f81905b6",
+          "schema": "agent-workflow.effect-record/v1",
+          "status": "dispatched",
+          "subject_class": "candidate",
+          "subject_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      ],
+      "ir_sha256": "sha256:abababababababababababababababababababababababababababababababab",
+      "run_id": "w2-publish-vector",
+      "schema": "agent-workflow.commit-result/v1",
+      "status": "admitted"
+    },
+    "body_error": {
+      "classes": {
+        "candidate": {
+          "subject_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "verifier": "FinalValidate"
+        }
+      },
+      "diagnostic": "NIR-EC021",
+      "effects": [],
+      "ir_sha256": "sha256:abababababababababababababababababababababababababababababababab",
+      "run_id": "w2-publish-vector",
+      "schema": "agent-workflow.commit-result/v1",
+      "status": "error"
+    },
+    "publication_error": {
+      "classes": {
+        "candidate": {
+          "subject_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+          "verifier": "FinalValidate"
+        }
+      },
+      "diagnostic": "NIR-EC020",
+      "effects": [
+        {
+          "capability": "fs.publish_snapshot",
+          "destination": "published/candidate",
+          "diagnostic": "NIR-EC020",
+          "effect_id": "sha256:ff162d74c6a09a7ef79f8304438666dc2750d1a7efc4e21b67c2ce92f81905b6",
+          "schema": "agent-workflow.effect-record/v1",
+          "status": "failed",
+          "subject_class": "candidate",
+          "subject_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+        }
+      ],
+      "ir_sha256": "sha256:abababababababababababababababababababababababababababababababab",
+      "run_id": "w2-publish-vector",
+      "schema": "agent-workflow.commit-result/v1",
+      "status": "error"
+    }
+  },
+  "format": "nemoir.w2-commit-publication-vectors/0.1",
+  "ir_sha256": "sha256:abababababababababababababababababababababababababababababababab",
+  "publication": {
+    "descriptor": {
+      "destination": "published/candidate",
+      "ir_sha256": "sha256:abababababababababababababababababababababababababababababababab",
+      "run_id": "w2-publish-vector",
+      "schema": "agent-workflow.publication/v1",
+      "stage_id": "PublishAccepted",
+      "subject_class": "candidate",
+      "subject_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    },
+    "dispatched": {
+      "capability": "fs.publish_snapshot",
+      "destination": "published/candidate",
+      "diagnostic": null,
+      "effect_id": "sha256:ff162d74c6a09a7ef79f8304438666dc2750d1a7efc4e21b67c2ce92f81905b6",
+      "schema": "agent-workflow.effect-record/v1",
+      "status": "dispatched",
+      "subject_class": "candidate",
+      "subject_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    },
+    "failed": {
+      "capability": "fs.publish_snapshot",
+      "destination": "published/candidate",
+      "diagnostic": "NIR-EC020",
+      "effect_id": "sha256:ff162d74c6a09a7ef79f8304438666dc2750d1a7efc4e21b67c2ce92f81905b6",
+      "schema": "agent-workflow.effect-record/v1",
+      "status": "failed",
+      "subject_class": "candidate",
+      "subject_version": "sha256:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    },
+    "publication_id": "sha256:ff162d74c6a09a7ef79f8304438666dc2750d1a7efc4e21b67c2ce92f81905b6"
+  },
+  "run_id": "w2-publish-vector"
+}

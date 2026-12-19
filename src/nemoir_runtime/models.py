@@ -979,6 +979,12 @@ def _normalize_write_value(write: Any, val: Any, stage_id: str) -> Any:
                 f" in stage '{stage_id}', got {type(val).__name__}"
             )
             raise ModelOutputValidationError(msg)
+        # JCS (RFC 8785) rejects non-finite numbers, and stage outputs are
+        # canonicalized for stage context, events, terminal results, and
+        # verifier evidence, so refuse them here where the model can retry.
+        if isinstance(val, float) and not math.isfinite(val):
+            msg = f"expected finite number for '{write.name}' in stage '{stage_id}', got {val!r}"
+            raise ModelOutputValidationError(msg)
         return val
     if write.type == "json":
         # Recursively validate JSON-safe values (no set, bytes, etc.).

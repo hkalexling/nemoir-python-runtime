@@ -9,6 +9,7 @@ from typing import Any
 
 from nemoir_runtime.capabilities import CAPABILITY_CATALOG, CapabilityParamType
 from nemoir_runtime.errors import (
+    DataUnavailableError,
     MissingCapabilityError,
     NemoIRRuntimeError,
     ToolInvocationError,
@@ -18,6 +19,34 @@ from nemoir_runtime.errors import (
 if typing.TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Mapping
 
+    from nemoir_runtime.confine import ConfinedLauncher
+
+
+@dataclass(frozen=True, slots=True)
+class AdmittedSubject:
+    """One runtime-only admitted-subject slot (spec §8.3.1 step 2).
+
+    The runtime writes one slot per class named by a protected commit's
+    ``commit_requires`` after admission, and the commit stage body reads it
+    through :meth:`ToolContext.admitted_subject` /
+    :meth:`ToolContext.admitted_version`. The slot is not a DSL value, a
+    stage output, or a workflow input, and it is never serialized; only a
+    handler running inside the generated host API sees it. ``snapshot_handle``
+    is the opaque store token named by accepted verifier evidence, exposed for
+    commit-bound publication (spec §8.3.1 step 3); it has no JSON form and is
+    deliberately excluded from ``repr``.
+
+    The class declares ``slots=True`` as well as ``frozen=True``: there is no
+    instance ``__dict__`` to mutate in place, and the runtime hands each stage
+    its own copies. The terminal ``CommitResult`` is built from private
+    admission data the handler never receives, so neither attribute writes nor
+    ``__dict__``/``object.__setattr__`` tricks can change what the run reports.
+    """
+
+    class_id: str
+    subject_version: str | None = None
+    snapshot_handle: object = field(default=None, repr=False, compare=False)
+
 
 @dataclass(frozen=True)
 class ToolContext:
@@ -25,6 +54,45 @@ class ToolContext:
     stage_id: str
     inputs: Mapping[str, Any]
     metadata: Mapping[str, Any] = field(default_factory=dict)  # type: ignore[reportUnknownVariableType]
+    # Runtime-only contract slots. They are populated by ``WorkflowRuntime``
+    # from the generated manifest and trusted host configuration, never from a
+    # workflow value (execution plan §3.5); ``repr`` is suppressed so a
+    # copied context never prints an opaque handle or a trusted absolute root.
+    verifier_root: Path | None = field(default=None, repr=False)
+    # Set by the runtime when the calling stage is a contract ``@verifier``.
+    # The official tools then never take their working directory from the
+    # workflow input ``cwd`` (an adversary-supplied value under the threat
+    # model): they use ``verifier_root`` when the runtime provides a snapshot,
+    # and otherwise the host process working directory (review 2, N3/B2).
+    verifier_stage: bool = field(default=False, repr=False)
+    admitted: Mapping[str, AdmittedSubject] = field(
+        default_factory=dict[str, AdmittedSubject],
+        repr=False,
+        compare=False,
+    )
+
+    # Host-only capability for the duration of a shell-class dispatch.
+    launcher: ConfinedLauncher | None = field(default=None, repr=False, compare=False)
+
+    def admitted_subject(self, class_id: str) -> AdmittedSubject:
+        """Return the runtime-only admitted slot for ``class_id``.
+
+        Only a commit stage body runs after admission, so a handler reading a
+        class the commit did not require has no slot; that misuse fails closed
+        like any other unavailable execution value.
+        """
+        slot = self.admitted.get(class_id)
+        if slot is None:
+            msg = (
+                f"stage '{self.stage_id}' has no admitted subject slot for class "
+                f"'{class_id}'; only a commit stage body runs after admission"
+            )
+            raise DataUnavailableError(msg)
+        return slot
+
+    def admitted_version(self, class_id: str) -> str | None:
+        """Return the ``subject_version`` admitted for ``class_id``."""
+        return self.admitted_subject(class_id).subject_version
 
 
 CATALOG_TYPE_MAP: dict[CapabilityParamType, Any] = {
@@ -43,6 +111,21 @@ class Tool:
     input_schema: Mapping[str, type]
     handler: Callable[..., Any]
     output_schema: Mapping[str, type] | None = None
+
+    @property
+    def param_defaults(self) -> Mapping[str, Any]:
+        """Default values the handler applies to omitted input parameters.
+
+        Computed from the handler signature, intersected with
+        ``input_schema`` (the same rule as
+        :func:`nemoir_runtime.models._non_defaulted_params`), so the value is
+        identical for ``@tool``-decorated and ad-hoc ``Tool(...)`` instances.
+        The execution-contract mediator applies these defaults to omitted
+        protected parameters so a defaulted call is bound to the effective
+        value the handler will dispatch (spec §8.5), rather than denied as if
+        the mutation were unknown.
+        """
+        return _derive_param_defaults(self.handler, self.input_schema)
 
 
 def tool(
@@ -77,6 +160,19 @@ def _derive_input_schema(handler: Callable[..., Any]) -> Mapping[str, type]:
         if name in hints:
             schema[name] = hints[name]
     return schema
+
+
+def _derive_param_defaults(
+    handler: Callable[..., Any], input_schema: Mapping[str, type]
+) -> Mapping[str, Any]:
+    """Default values the handler declares for its ``input_schema`` params."""
+    sig = inspect.signature(handler)
+    defaults: dict[str, Any] = {}
+    for name in input_schema:
+        param = sig.parameters.get(name)
+        if param is not None and param.default is not inspect.Parameter.empty:
+            defaults[name] = param.default
+    return defaults
 
 
 def _derive_output_schema(handler: Callable[..., Any]) -> Mapping[str, type] | None:

@@ -6,11 +6,22 @@ pick the tools they need and add them to their own ``ToolRegistry``::
     from nemoir_runtime import ToolRegistry
     from nemoir_runtime.official_tools import read_file, write_file, run_shell
 
+``run_check`` is the official verifier tool: it runs a fixed check command in
+the verifier snapshot and returns ``passed = (exit_code == 0)``, so a
+``@verifier`` stage can use it directly as its designated verdict.
+
     tools = ToolRegistry([read_file, write_file, run_shell])
 
 Official tools validate inputs and perform the operation.  They do **not**
 enforce workflow policy — path containment, write confirmation, shell
 allowlists, and similar authorization remain owned by NemoIR policies.
+
+When ``ToolContext.verifier_root`` is set, path tools resolve relative paths
+inside the materialized snapshot and refuse escapes. ``run_shell`` and
+``run_check`` use the runtime's Linux shell launcher, which exposes the
+verifier's own materialization instead of the live workspace. This is a
+filesystem-write and process-lifetime boundary for mediated commands, not a
+general sandbox for trusted verifier code or custom handlers.
 """
 
 from __future__ import annotations
@@ -18,8 +29,9 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from nemoir_runtime.confine import ConfinedLauncher
 from nemoir_runtime.tools import ToolContext, tool
 
 if TYPE_CHECKING:
@@ -71,15 +83,65 @@ class ShellResult:
 
 
 def _resolve_path(path: Path, ctx: ToolContext) -> Path:
-    """Resolve a relative path against ``ctx.inputs[\"cwd\"]`` if present.
+    """Resolve ``path`` against the verifier sandbox or the stage ``cwd``.
 
-    Absolute paths are returned as-is.  This is a convenience — containment
-    is enforced by workflow policies, not by the tool.
+    In verifier mode (``ctx.verifier_root`` is set) the path is resolved
+    inside the immutable snapshot materialization and a path that escapes it
+    is refused: a verifier must inspect and write exactly the object it will
+    attest to, never live state the snapshot never captured.  A verifier stage
+    without a snapshot resolves from the host process working directory and
+    ignores the ``cwd`` input.  Outside a verifier the stage's ``cwd`` input is
+    a convenience — containment is enforced by workflow policies, not by the
+    tool.
     """
-    cwd = ctx.inputs.get("cwd")
+    verifier_root = ctx.verifier_root
+    if verifier_root is not None:
+        return _resolve_in_verifier_root(path, verifier_root)
+    cwd = _input_cwd(ctx)
     if cwd is not None and not path.is_absolute():
         return (Path(cwd) / path).resolve()
     return path.resolve()
+
+
+def _input_cwd(ctx: ToolContext) -> Any:
+    """The workflow input ``cwd``, or ``None`` for a verifier stage.
+
+    A verifier's check must not inspect a directory chosen by a workflow
+    input: under the threat model inputs are adversary-controlled. Outside a
+    snapshot a verifier stage therefore resolves from the host process
+    working directory, never from ``inputs["cwd"]`` (review 2, N3/B2).
+    """
+    if ctx.verifier_stage:
+        return None
+    return ctx.inputs.get("cwd")
+
+
+def _resolve_in_verifier_root(path: Path, verifier_root: Path) -> Path:
+    """Resolve ``path`` inside the verifier sandbox and refuse escapes.
+
+    Both the candidate and the sandbox root are resolved (so a symlink placed
+    inside the sandbox cannot escape it, and a platform-symlinked temporary
+    root compares correctly), then the candidate must be the root itself or a
+    descendant of it.
+
+    The refusal is a verifier failure, not a contract denial. The shipped
+    tool holds the isolation boundary; the verifier did not complete, so no
+    evidence is recorded and the run fails before commit admission (spec §8.2;
+    frozen verifier ABI rule 2). ``NIR-EC013`` is reserved for the runtime
+    failing to create or materialize the sandbox before verification. This
+    path-tool refusal is distinct from a shell launcher layout denial
+    (``NIR-EC040``).
+    """
+    root = verifier_root.resolve()
+    candidate = path if path.is_absolute() else root / path
+    resolved = candidate.resolve()
+    if resolved != root and root not in resolved.parents:
+        msg = (
+            f"path '{path}' escapes the verifier snapshot root '{root}'; a "
+            "verifier may only read and write inside its materialized snapshot"
+        )
+        raise ValueError(msg)
+    return resolved
 
 
 # ------------------------------------------------------------------
@@ -215,53 +277,72 @@ async def run_shell(
     max_timeout = 300.0
     effective_timeout = min(timeout, max_timeout) if timeout > 0 else max_timeout
 
-    cwd = ctx.inputs.get("cwd")
-    cwd_str = str(cwd) if cwd is not None else str(Path.cwd())
+    if ctx.verifier_root is not None:
+        cwd = ctx.verifier_root.resolve()
+    else:
+        requested = _input_cwd(ctx)
+        cwd = Path(str(requested)) if requested is not None else Path.cwd()
 
-    try:
-        proc = await asyncio.create_subprocess_shell(
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=cwd_str,
-        )
-    except OSError as e:
-        msg = f"failed to spawn process: {e}"
-        raise RuntimeError(msg) from e
-
-    try:
-        stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(), timeout=effective_timeout
-        )
-        timed_out = False
-        exit_code = proc.returncode
-    except TimeoutError:
-        proc.kill()
-        try:
-            stdout_bytes, stderr_bytes = await proc.communicate()
-        except Exception:
-            stdout_bytes, stderr_bytes = (b"", b"")
-        timed_out = True
-        exit_code = None
-
-    max_output = 200_000
-    stdout = stdout_bytes.decode("utf-8", errors="replace") if stdout_bytes else ""
-    stderr = stderr_bytes.decode("utf-8", errors="replace") if stderr_bytes else ""
-    truncated = len(stdout) + len(stderr) > max_output
-    if truncated and (len(stdout) + len(stderr)) > 0:
-        ratio = max_output / (len(stdout) + len(stderr))
-        stdout = stdout[: int(len(stdout) * ratio)]
-        stderr = stderr[: int(len(stderr) * ratio)]
-
+    launcher = ctx.launcher or ConfinedLauncher.standalone(cwd.absolute())
+    result = await launcher.run(
+        command,
+        cwd=cwd,
+        deadline=asyncio.get_running_loop().time() + effective_timeout,
+    )
     return ShellResult(
         command=command,
-        cwd=cwd_str,
-        exit_code=exit_code,
-        stdout=stdout,
-        stderr=stderr,
-        timed_out=timed_out,
-        truncated=truncated,
+        cwd=str(cwd),
+        exit_code=result.exit_code,
+        stdout=result.stdout,
+        stderr=result.stderr,
+        timed_out=result.timed_out,
+        truncated=result.truncated,
     )
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """Verdict of :func:`run_check`: ``passed`` is exactly ``exit_code == 0``."""
+
+    passed: bool
+    exit_code: int
+    timed_out: bool
+
+
+@tool(
+    capability="os.shell",
+    description=(
+        "Run a fixed check command in the verifier snapshot and report passed = (exit code == 0)."
+    ),
+    # Explicit: the derived schema does not map ``int`` (``number`` output).
+    returns={"passed": bool, "exit_code": int, "timed_out": bool},
+)
+async def run_check(
+    *,
+    command: str,
+    ctx: ToolContext,
+    timeout: float = 300.0,  # noqa: ASYNC109
+) -> CheckResult:
+    """Official verifier tool: the exit-code-to-verdict mapping, in one place.
+
+    ``passed`` is ``True`` exactly when the command exited with status 0.
+    A timeout, a signal, or a spawn failure is never a pass: a timeout yields
+    ``passed=False, exit_code=-1, timed_out=True``, a signal yields the
+    negative exit status, and a spawn failure raises (the verifier then does
+    not complete, so no evidence is recorded). The command runs with the
+    verifier snapshot materialization as its working directory when the
+    runtime provides one. A verifier stage without a snapshot (freshness-only
+    artifact) uses the host process cwd and ignores ``ctx.inputs["cwd"]``;
+    any other stage uses ``ctx.inputs["cwd"]`` or the process cwd, like
+    :func:`run_shell`. Output is discarded: only the
+    exit status is evidence. This mapping is part of the trusted base (the
+    runtime trusts that exit status 0 of the author's fixed command means
+    the property it checks holds).
+    """
+    result: ShellResult = await run_shell.handler(command=command, ctx=ctx, timeout=timeout)
+    if result.timed_out or result.exit_code is None:
+        return CheckResult(passed=False, exit_code=-1, timed_out=True)
+    return CheckResult(passed=result.exit_code == 0, exit_code=result.exit_code, timed_out=False)
 
 
 @tool(

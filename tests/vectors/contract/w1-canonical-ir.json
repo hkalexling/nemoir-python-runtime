@@ -1,0 +1,281 @@
+{
+  "ir_version": "0.2",
+  "kind": "workflow_ir",
+  "required_features": [
+    "obligation_freshness/v1",
+    "obligation_verdicts/v1",
+    "version_bound_subjects/v1"
+  ],
+  "source": {
+    "frontend": "nemo_dsl",
+    "file": "candidate_review.nemo"
+  },
+  "workflow": {
+    "id": "candidate_review",
+    "entry": "Propose",
+    "exits": [
+      "Accept",
+      "Reject"
+    ],
+    "transition_semantics": {
+      "selection": "first_match_by_priority",
+      "no_match": "error_unless_exit"
+    }
+  },
+  "inputs": [
+    {
+      "id": "task",
+      "type": "string"
+    }
+  ],
+  "capabilities": [
+    "fs.write",
+    "os.shell",
+    "user.confirm",
+    "fs.publish_snapshot"
+  ],
+  "subject_providers": [
+    {
+      "provider_id": "candidate",
+      "kind": "source_tree",
+      "root_id": "workspace",
+      "path": null,
+      "include": [
+        "src/**"
+      ],
+      "exclude": [
+        "**/*_test.py"
+      ],
+      "symlinks": "reject",
+      "modes": "exclude",
+      "canonicalizer_version": "nm1"
+    }
+  ],
+  "effect_profiles": [
+    {
+      "profile_id": "fs.write/edit/exact_descriptor",
+      "capability": "fs.write",
+      "tool_id": "edit_file",
+      "protected_params": [
+        "path",
+        "content",
+        "new_content",
+        "replace_all"
+      ],
+      "canonicalizer_version": "ew1",
+      "binding": "exact_descriptor"
+    },
+    {
+      "profile_id": "fs.write/exact_descriptor",
+      "capability": "fs.write",
+      "tool_id": "write_file",
+      "protected_params": [
+        "path",
+        "content"
+      ],
+      "canonicalizer_version": "ew1",
+      "binding": "exact_descriptor"
+    }
+  ],
+  "policies": [
+    {
+      "id": "before fs.write(path, content) requires user.confirm",
+      "kind": "before",
+      "trigger": {
+        "capability": "fs.write",
+        "bind": {
+          "path": {
+            "kind": "arg",
+            "name": "path"
+          },
+          "content": {
+            "kind": "arg",
+            "name": "content"
+          }
+        }
+      },
+      "requires": [
+        {
+          "capability": "user.confirm"
+        }
+      ],
+      "confirmation": {
+        "binding": "exact_descriptor",
+        "profile_ids": [
+          "fs.write/edit/exact_descriptor",
+          "fs.write/exact_descriptor"
+        ]
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "id": "Propose",
+      "annotations": [
+        "entry"
+      ],
+      "prompt": "Write a patch.",
+      "reads": [
+        {
+          "ref": {
+            "kind": "input",
+            "name": "task"
+          },
+          "optional": false,
+          "origin": "implicit_entry_input"
+        }
+      ],
+      "writes": [],
+      "requires": [
+        {
+          "capability": "fs.write"
+        }
+      ],
+      "invalidates": [
+        "candidate"
+      ],
+      "verifier_for": null,
+      "commit_requires": [],
+      "commit_binding": null,
+      "transitions": [
+        {
+          "to": "Apply",
+          "priority": 0,
+          "reason": "explicit_transition",
+          "guard": {
+            "kind": "always"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Apply",
+      "annotations": [],
+      "prompt": "Apply the patch.",
+      "reads": [],
+      "writes": [],
+      "requires": [
+        {
+          "capability": "fs.write"
+        }
+      ],
+      "invalidates": [
+        "candidate"
+      ],
+      "verifier_for": null,
+      "commit_requires": [],
+      "commit_binding": null,
+      "transitions": [
+        {
+          "to": "Evaluate",
+          "priority": 0,
+          "reason": "explicit_transition",
+          "guard": {
+            "kind": "always"
+          }
+        }
+      ]
+    },
+    {
+      "id": "Evaluate",
+      "annotations": [],
+      "prompt": "",
+      "reads": [],
+      "writes": [
+        {
+          "name": "passed",
+          "type": "bool",
+          "optional": false
+        }
+      ],
+      "requires": [
+        {
+          "capability": "os.shell"
+        }
+      ],
+      "invalidates": [],
+      "verifier_for": "candidate",
+      "commit_requires": [],
+      "commit_binding": null,
+      "verdict": "passed",
+      "transitions": [
+        {
+          "to": "Accept",
+          "priority": 0,
+          "reason": "explicit_transition",
+          "guard": {
+            "kind": "if",
+            "cond": {
+              "kind": "ref",
+              "ref": {
+                "kind": "node_output",
+                "node": "Evaluate",
+                "field": "passed"
+              }
+            }
+          }
+        },
+        {
+          "to": "Reject",
+          "priority": 1,
+          "reason": "explicit_transition",
+          "guard": {
+            "kind": "always"
+          }
+        }
+      ],
+      "execution": {
+        "kind": "tool",
+        "capability": "os.shell",
+        "args": {
+          "command": {
+            "kind": "literal",
+            "type": "string",
+            "value": "./run-tests"
+          }
+        }
+      }
+    },
+    {
+      "id": "Accept",
+      "annotations": [
+        "exit"
+      ],
+      "prompt": "",
+      "reads": [],
+      "writes": [],
+      "requires": [],
+      "invalidates": [],
+      "verifier_for": null,
+      "commit_requires": [
+        "candidate"
+      ],
+      "commit_binding": "snapshot_handle",
+      "transitions": [],
+      "execution": {
+        "kind": "publish_snapshot",
+        "path": {
+          "kind": "literal",
+          "type": "path",
+          "value": "dist/candidate"
+        },
+        "subject": "candidate"
+      }
+    },
+    {
+      "id": "Reject",
+      "annotations": [
+        "exit"
+      ],
+      "prompt": "Reject.",
+      "reads": [],
+      "writes": [],
+      "requires": [],
+      "invalidates": [],
+      "verifier_for": null,
+      "commit_requires": [],
+      "commit_binding": null,
+      "transitions": []
+    }
+  ]
+}

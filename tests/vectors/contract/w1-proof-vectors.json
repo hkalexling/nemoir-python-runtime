@@ -1,0 +1,31 @@
+{
+  "effect": {
+    "canonicalizer_version": "ew1",
+    "content_sha256": "sha256:87428fc522803d31065e7bce3cf03fe475096631e5e07bbd7a0fde60c4cf25c7",
+    "effect_id": "sha256:512a936447d2205295d3ede7e92d403899feefe10c555e794c03fd1de4d029f5",
+    "path": "src/a.py",
+    "policy_id": "before fs.write(path, content) requires user.confirm",
+    "schema": "agent-workflow.effect/v1"
+  },
+  "evidence": {
+    "class_id": "candidate",
+    "result_field_digests": {
+      "passed": "sha256:b5bea41b6c623f7c09f1bf24dcae58ebab3c0cdd90ad966bc43a45b44867e12b",
+      "score": "sha256:6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b"
+    },
+    "schema": "agent-workflow.evidence/v1",
+    "subject_version": "sha256:8c31751b378e7be736250aca06417cc3a86c43fdb7e1feade0d4e93d3b94c50f",
+    "verifier_id": "Evaluate"
+  },
+  "format": "nemoir.w1-proof-vectors/0.1",
+  "ir_sha256": "sha256:6482cad8cae4b894fbed3a917729acdbf66cf145c754e8a9e37d727e77aa8923",
+  "subject": {
+    "canonicalizer_version": "nm1",
+    "class_id": "candidate",
+    "entry_count": 2,
+    "provider_id": "candidate",
+    "provider_kind": "source_tree",
+    "subject_version": "sha256:8c31751b378e7be736250aca06417cc3a86c43fdb7e1feade0d4e93d3b94c50f",
+    "total_bytes": 4
+  }
+}

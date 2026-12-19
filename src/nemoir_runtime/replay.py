@@ -885,6 +885,7 @@ async def replay_trace(
         manifest=manifest,
         tools=taped_tools,
         stage_executor=ModelStageExecutor(model=taped_model, tools=taped_tools),
+        _taped_replay=True,
     )
     collector = _ReplayCollector()
     sinks: list[Any] = [collector]

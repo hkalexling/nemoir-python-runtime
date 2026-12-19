@@ -35,6 +35,7 @@ or recording ``audit`` traces never requires it.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import contextlib
@@ -48,6 +49,7 @@ import unicodedata
 import uuid
 import zipfile
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -55,10 +57,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from nemoir_runtime.canonical import parse_json_strict, sha256_tag, to_canonical_bytes
+from nemoir_runtime.confine import CALL_MODES, RUN_POLICIES
+from nemoir_runtime.contract_trace import CONTRACT_NAMESPACE, validate_contract_record
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
+    from nemoir_runtime.contract_trace import ContractTrace
     from nemoir_runtime.events import WorkflowEvent
 
 # ---------------------------------------------------------------------------
@@ -285,6 +290,27 @@ def stable_error(exc: BaseException) -> tuple[str, str]:
     return code, type_name
 
 
+def tool_error_taxonomy(exc: BaseException) -> tuple[str, str]:
+    """Use one taxonomy for live tool failures and their archived projection."""
+    return (
+        ("cancelled", "Cancelled") if isinstance(exc, asyncio.CancelledError) else stable_error(exc)
+    )
+
+
+def _confinement_labels(kind: str, capability: object) -> frozenset[str]:
+    if kind == "run_started":
+        return RUN_POLICIES
+    if kind in {"tool_call_completed", "tool_call_failed"} and capability == "os.shell":
+        return CALL_MODES
+    return frozenset()
+
+
+def _copy_confinement_label(event: WorkflowEvent, metadata: dict[str, Any]) -> None:
+    label = (event.metadata or {}).get("confinement")
+    if isinstance(label, str) and label in _confinement_labels(event.kind, event.capability):
+        metadata["confinement"] = label
+
+
 def _value_type(value: Any) -> str:
     if value is None:
         return "null"
@@ -414,11 +440,33 @@ _PROHIBITED_KEYS = frozenset(
     }
 )
 
+# The exact pointer of the map whose keys are declared identifiers rather
+# than field names holding raw values: the contract verifier evidence
+# ``result_field_digests`` map inside an annotation payload. A
+# ``result_field_digests`` key is a verifier output name, so a declared name
+# such as ``stdout`` is not a leak; only the digest value is scanned.
+# Treating the name as a prohibited field masked the digest and made a valid
+# verifier evidence record impossible to project or finalize (W2 P7 review
+# round 12). The exemption is anchored to the exact annotation payload path:
+# a same-named map anywhere else is an ordinary mapping whose keys are field
+# names and must be scanned as such (W2 P7 review round 20).
+_IDENTIFIER_MAP_POINTER = "/annotation/payload/result_field_digests"
+
+
+def _is_identifier_key(pointer: str) -> bool:
+    """True when ``pointer`` names a key directly inside the contract digest map."""
+    parent, _, _ = pointer.rpartition("/")
+    return parent == _IDENTIFIER_MAP_POINTER
+
 
 @dataclass(frozen=True)
 class _Finding:
     rule: str
     pointer: str
+    # A key finding cannot be neutralized by masking the value at its
+    # pointer: the key itself is the cleartext. Consumers must omit the
+    # record instead (W2 P7 review round 19).
+    is_key: bool = False
 
 
 def _iter_strings(node: Any, pointer: str) -> Iterator[tuple[str, str | None, str | None]]:
@@ -453,28 +501,45 @@ def _has_unsafe_int(node: Any) -> bool:
     return False
 
 
+def _secret_rule(text: str, registry: _SecretRegistry) -> str | None:
+    """The first scanner rule ``text`` violates, or ``None`` when it is clean."""
+    if registry.find_hit(text):
+        return "registered_secret"
+    for rule, pattern in _SECRET_PATTERNS:
+        if pattern.search(text):
+            return rule
+    return None
+
+
 def _scan_strings(node: Any, pointer: str, registry: _SecretRegistry) -> list[_Finding]:
     findings: list[_Finding] = []
     for child_pointer, key, value in _iter_strings(node, pointer):
-        if key is not None and key in _PROHIBITED_KEYS:
-            # An already-markered value is neutralized: the key name alone
-            # (declared in the workflow's public writes schema) is not a
-            # leak. Reporting it would loop the mask passes until the whole
-            # record is omitted — dropping milestone events taped replay
-            # needs for path comparison. Raw values stay reportable below.
-            if _is_redaction_marker(_node_at_pointer(node, child_pointer)):
+        if key is not None:
+            if key in _PROHIBITED_KEYS and not _is_identifier_key(child_pointer):
+                # An already-markered value is neutralized: the key name alone
+                # (declared in the workflow's public writes schema) is not a
+                # leak. Reporting it would loop the mask passes until the whole
+                # record is omitted — dropping milestone events taped replay
+                # needs for path comparison. Raw values stay reportable below.
+                if _is_redaction_marker(_node_at_pointer(node, child_pointer)):
+                    continue
+                findings.append(_Finding(rule="prohibited_field", pointer=child_pointer))
                 continue
-            findings.append(_Finding(rule="prohibited_field", pointer=child_pointer))
-            continue
+            # A map key is cleartext too, and the declared-identifier exception
+            # (``result_field_digests``) permits output names, not credentials:
+            # every key is scanned with the same registry and pattern rules as
+            # a value before it is allowed. A key cannot be masked in place, so
+            # the finding is marked and the record is omitted (W2 P7 review
+            # round 19).
+            key_rule = _secret_rule(key, registry)
+            if key_rule is not None:
+                findings.append(_Finding(rule=key_rule, pointer=child_pointer, is_key=True))
+                continue
         if value is None:
             continue
-        if registry.find_hit(value):
-            findings.append(_Finding(rule="registered_secret", pointer=child_pointer))
-            continue
-        for rule, pattern in _SECRET_PATTERNS:
-            if pattern.search(value):
-                findings.append(_Finding(rule=rule, pointer=child_pointer))
-                break
+        rule = _secret_rule(value, registry)
+        if rule is not None:
+            findings.append(_Finding(rule=rule, pointer=child_pointer))
     return findings
 
 
@@ -1142,6 +1207,7 @@ class TraceRecorder:
             self._roots.append((alias, resolved))
         self._roots.sort(key=lambda item: len(str(item[1])), reverse=True)
         self._begun = False
+        self._partial_marker_enabled = True
         self._finished = False
         self._begin_time: datetime | None = None
         self._manifest: Any = None
@@ -1166,6 +1232,13 @@ class TraceRecorder:
         self._visit_sequences: dict[str, list[int]] = {}
         self._annotations_dropped = 0
         self._annotation_warnings: list[str] = []
+        self._contract_record_count = 0
+        self._contract_counts_by_kind: dict[str, int] = {}
+        # Set when any contract record cannot be written (a refused
+        # individual write or a failed ledger projection). Finalization is
+        # refused after that: a truncated decision set must never be written
+        # as if it were the complete enforcement story (review rounds 3-4).
+        self._contract_records_incomplete = False
         self._model_bytes: dict[str, int] = {}
         self._model_tool_calls: dict[str, int] = {}
         self._tool_started_at: dict[str, datetime] = {}
@@ -1294,10 +1367,24 @@ class TraceRecorder:
             self._remove_partial_marker()
             msg = f"trace event count limit exceeded ({LIMIT_EVENT_COUNT})"
             raise TraceError(msg)
+        if self._contract_records_incomplete:
+            self._remove_partial_marker()
+            msg = (
+                "contract records are incomplete; refusing to finalize an archive "
+                "that may be missing contract decisions"
+            )
+            raise TraceError(msg)
         self._finished = True
         entries = self._build_entries(status)
         self._final_scan(entries)
         out = self._config.path
+        if not self._partial_marker_enabled:
+            # The payload could have changed an exposed parent. Do not let
+            # an archive configured inside a grant redirect host-side output.
+            parent = out.absolute().parent
+            if ".." in parent.parts or any(p.is_symlink() for p in (parent, *parent.parents)):
+                msg = "exposed trace archive has an ambiguous or symlinked output parent"
+                raise TraceError(msg)
         self._write_archive(out, entries)
         self._remove_partial_marker()
         return out
@@ -1486,10 +1573,16 @@ class TraceRecorder:
             stage_visit_id=stage_visit_id or self._current_visit,
         )
 
-    def record_tool_error(self, tool_call_id: str, exc: BaseException) -> None:
+    def record_tool_error(
+        self,
+        tool_call_id: str,
+        exc: BaseException,
+        *,
+        taxonomy: tuple[str, str] | None = None,
+    ) -> None:
         """Capture a tool failure's stable error taxonomy (no message)."""
         self._require_begun()
-        code, type_name = stable_error(exc)
+        code, type_name = taxonomy if taxonomy is not None else tool_error_taxonomy(exc)
         self._tool_errors[tool_call_id] = (code, type_name)
         if not self._vault_enabled:
             return
@@ -1609,6 +1702,12 @@ class TraceRecorder:
             ]
             if not hits:
                 break
+            if hits[0].is_key:
+                # A key cannot be masked in place: drop the whole value so the
+                # credential key cannot remain in vault plaintext (W2 P7
+                # review round 19).
+                wrapper["v"] = self._new_marker("credential", wrapper.get("v"))
+                break
             pointer = hits[0].pointer
             self._set_marker(wrapper, pointer, "credential")
         else:
@@ -1628,6 +1727,10 @@ class TraceRecorder:
                 reason = "absolute_path"
             else:
                 reason = "unapproved_field"
+            if finding.is_key:
+                # A key cannot be masked in place: drop the whole value.
+                wrapper["v"] = self._new_marker(reason, wrapper.get("v"))
+                break
             self._set_marker(wrapper, finding.pointer, reason)
         else:
             wrapper["v"] = self._new_marker("credential", wrapper.get("v"))
@@ -1791,6 +1894,17 @@ class TraceRecorder:
                         "audit profile rejects non-null mechanism_id (requires publication review)"
                     )
                     raise TraceError(msg)
+        elif namespace == CONTRACT_NAMESPACE:
+            # A contract payload must carry the archive identity and contract
+            # IR; that binding is only established by record_contract_record.
+            # Falling through to the unknown-namespace marker would produce a
+            # record the archive verifier rejects.
+            msg = (
+                "nemoir.contract/v1 annotations are written only through "
+                "record_contract_record/project_contract_trace so their run and "
+                "contract-IR identity stays bound to the archive"
+            )
+            raise TraceError(msg)
         else:
             # Unknown namespace: retain only namespace/kind per policy §11.
             projected_payload = self._new_marker(
@@ -1823,6 +1937,163 @@ class TraceRecorder:
             return None
         self._events.append(record)
         return record
+
+    def mark_contract_records_incomplete(self) -> None:
+        """Refuse finalization: a contract decision may be missing.
+
+        The runtime calls this when a consumed permit's outcome write failed
+        and the archive ledger did not receive the record, so the archive can
+        no longer prove that every enforced decision was recorded. A refused
+        write already poisons finalization through the same flag (review round
+        4); this entry point covers a failure the writer never observed, for
+        example a sink that raises before forwarding (W2 P7 review round 13).
+        """
+        self._contract_records_incomplete = True
+
+    def record_contract_record(self, record: Mapping[str, Any]) -> dict[str, Any]:
+        """Persist one projected contract record as a typed archive annotation.
+
+        The record is validated against the frozen contract ledger shape (the
+        same validator the ledger and the archive verifier use), then rewritten
+        to the archive identity: the payload's ``run_id`` becomes this
+        archive's ``trace_id``, while ``ir_sha256`` must already equal the
+        archive provenance. A contract archive therefore cannot attribute a
+        decision to a different run or to another contract-bearing IR.
+
+        A contract record that cannot be written — the cleartext scanner would
+        mask or omit a structural field, the sequence does not continue the
+        archive's contract records, or the event limit is reached — raises
+        rather than silently dropping a decision: an archive missing enforced
+        decisions is an evidence failure, not a benign sequence gap. A refused
+        write also poisons finalization: the caller cannot prove the missing
+        record was irrelevant, so a later ``finish_run`` refuses to write a
+        possibly truncated archive (review round 4).
+        """
+        try:
+            projected, kind = self._prepare_contract_record(
+                record, expected_sequence=self._contract_record_count + 1
+            )
+        except BaseException:
+            self._contract_records_incomplete = True
+            raise
+        # Store an independent copy: neither the caller's nested payload nor
+        # the returned object may be able to mutate a persisted decision
+        # (review round 3).
+        self._events.append(deepcopy(projected))
+        self._contract_record_count += 1
+        self._contract_counts_by_kind[kind] = self._contract_counts_by_kind.get(kind, 0) + 1
+        return projected
+
+    def _prepare_contract_record(
+        self, record: Mapping[str, Any], *, expected_sequence: int
+    ) -> tuple[dict[str, Any], str]:
+        """Validate and project one record without appending it.
+
+        The caller decides when the prepared record becomes durable, so a
+        multi-record projection can fail before any of its records are
+        visible (review round 3). ``expected_sequence`` is the contract
+        sequence this record must carry to continue the archive: the writer
+        enforces the same consecutive-from-1 rule ``verify_archive`` enforces,
+        so ``finish_run`` cannot finalize an archive its own verifier rejects
+        (W2 P7 review round 7).
+        """
+        self._require_begun()
+        if self._event_limit_exceeded or len(self._events) >= LIMIT_EVENT_COUNT:
+            self._event_limit_exceeded = True
+            msg = "contract records exceed the archive event limit"
+            raise TraceError(msg)
+        provenance_ir = self._config.provenance.ir_sha256
+        if provenance_ir is None:
+            msg = (
+                "contract annotations require archive provenance with an "
+                "ir_sha256; this recorder was configured without one"
+            )
+            raise TraceError(msg)
+        # Deep-copy before validating: the stored payload must not share
+        # nested objects with the caller's record (review round 3).
+        payload = deepcopy(dict(record))
+        payload["run_id"] = self._trace_id
+        payload = validate_contract_record(payload, run_id=self._trace_id, ir_sha256=provenance_ir)
+        sequence = payload["sequence"]
+        if sequence != expected_sequence:
+            msg = (
+                f"contract record sequence {sequence} does not continue the archive: "
+                f"expected {expected_sequence}"
+            )
+            raise TraceError(msg)
+        kind = cast("str", payload["kind"])
+        projected: dict[str, Any] = {
+            "kind": "annotation",
+            "run_id": self._trace_id,
+            "timestamp": format_timestamp(self._now()),
+            "annotation": {
+                "namespace": CONTRACT_NAMESPACE,
+                "kind": kind,
+                "payload": payload,
+            },
+            "redacted_fields": [],
+        }
+        projected = self._apply_registry(projected)
+        if self._scan_and_mask(projected):
+            msg = (
+                f"contract record {kind!r} was omitted by the cleartext scanner; "
+                "a contract decision that cannot be recorded is an archive failure"
+            )
+            raise TraceError(msg)
+        if projected.get("redacted_fields"):
+            msg = (
+                f"contract record {kind!r} carries redacted fields "
+                f"{sorted(projected['redacted_fields'])}; a masked contract record "
+                "would not satisfy its own schema"
+            )
+            raise TraceError(msg)
+        return projected, kind
+
+    def project_contract_trace(self, trace: ContractTrace) -> int:
+        """Project one contract ledger into this archive as typed annotations.
+
+        Returns the number of records written. The ledger must verify and its
+        contract IR must equal the archive provenance, so every projected
+        record is bound to this archive's own run identity and canonical IR.
+        A ledger with no records is a no-op.
+
+        Projection is atomic: every record is prepared before any is appended,
+        and any failure poisons finalization, so a partial ledger can never be
+        written as a complete decision set (review round 3).
+        """
+        try:
+            return self._project_contract_trace(trace)
+        except BaseException:
+            self._contract_records_incomplete = True
+            raise
+
+    def _project_contract_trace(self, trace: ContractTrace) -> int:
+        trace.verify()
+        provenance_ir = self._config.provenance.ir_sha256
+        if trace.ir_sha256 != provenance_ir:
+            msg = (
+                "contract ledger IR does not match the archive provenance: "
+                f"ledger ir_sha256={trace.ir_sha256!r}, provenance ir_sha256={provenance_ir!r}"
+            )
+            raise TraceError(msg)
+        records = list(trace.records)
+        if not records:
+            return 0
+        if self._event_limit_exceeded or len(self._events) + len(records) > LIMIT_EVENT_COUNT:
+            self._event_limit_exceeded = True
+            msg = "contract records exceed the archive event limit"
+            raise TraceError(msg)
+        prepared = [
+            self._prepare_contract_record(
+                record, expected_sequence=self._contract_record_count + index + 1
+            )
+            for index, record in enumerate(records)
+        ]
+        for projected, kind in prepared:
+            self._events.append(deepcopy(projected))
+            self._contract_record_count += 1
+            self._contract_counts_by_kind[kind] = self._contract_counts_by_kind.get(kind, 0) + 1
+        return len(prepared)
 
     # -- live event observation ------------------------------------------
 
@@ -2128,10 +2399,12 @@ class TraceRecorder:
     def _project_run_started(self, event: WorkflowEvent) -> dict[str, Any]:
         record = self._base(event)
         manifest = self._manifest
-        record["metadata"] = {
+        metadata = {
             "workflow_id": getattr(manifest, "workflow_id", "unknown"),
             "entry": getattr(manifest, "entry_stage_id", "unknown"),
         }
+        _copy_confinement_label(event, metadata)
+        record["metadata"] = metadata
         return record
 
     def _project_stage_started(self, event: WorkflowEvent) -> dict[str, Any]:
@@ -2263,6 +2536,7 @@ class TraceRecorder:
         if started is not None:
             duration = int((self._now() - started).total_seconds() * 1000)
             metadata["duration_ms"] = max(0, duration)
+        _copy_confinement_label(event, metadata)
         record["metadata"] = metadata
         return record
 
@@ -2282,7 +2556,9 @@ class TraceRecorder:
         _, error_type = self._tool_errors.get(call_id, ("tool_failed", "ToolExecutionError"))
         # Kind-fixed code per redaction-policy §9; taxonomy in error_type.
         record["error"] = "tool_failed"
-        record["metadata"] = {"error_type": error_type}
+        metadata = {"error_type": error_type}
+        _copy_confinement_label(event, metadata)
+        record["metadata"] = metadata
         return record
 
     def _policy_ref(self, policy_id: Any) -> str | None:
@@ -2555,10 +2831,11 @@ class TraceRecorder:
             if not hits:
                 return record
             pointer = hits[0].pointer
-            if _is_maskable(pointer):
+            if not hits[0].is_key and _is_maskable(pointer):
                 self._set_marker(record, pointer, "credential")
             else:
-                # Structural field echoed a credential: omit the record.
+                # A structural field or a map key echoed a credential: omit
+                # the record.
                 record["_omit"] = True
                 return record
         record["_omit"] = True
@@ -2605,7 +2882,7 @@ class TraceRecorder:
             if not findings:
                 return False
             finding = findings[0]
-            if not _is_maskable(finding.pointer):
+            if finding.is_key or not _is_maskable(finding.pointer):
                 return True
             if finding.rule == "home_path":
                 reason = "absolute_path"
@@ -2702,6 +2979,14 @@ class TraceRecorder:
             "annotations_dropped": self._annotations_dropped,
             "annotation_warnings": list(self._annotation_warnings),
         }
+        if self._contract_record_count:
+            # Emitted only for contract-bearing archives so legacy summary
+            # vectors stay byte-identical; the contract count is derived from
+            # the same projected records the ledger verified.
+            summary_obj["contract_record_count"] = self._contract_record_count
+            summary_obj["contract_counts_by_kind"] = dict(
+                sorted(self._contract_counts_by_kind.items())
+            )
         payloads: dict[str, bytes] = {
             MANIFEST_PATH: to_canonical_bytes(manifest_obj),
             GRAPH_PATH: to_canonical_bytes(graph_obj),
@@ -2902,12 +3187,22 @@ class TraceRecorder:
     def _write_archive(cls, path: Path, entries: dict[str, bytes]) -> None:
         _write_zip_archive(path, entries)
 
-    def _partial_path(self) -> Path:
+    @property
+    def partial_marker_path(self) -> Path:
         return self._config.path.with_name(self._config.path.name + ".partial")
 
+    def disable_partial_marker(self) -> None:
+        """A confined run may keep its final output, but not a live marker, in a grant."""
+        if self._begun:
+            msg = "partial marker must be disabled before recording starts"
+            raise TraceError(msg)
+        self._partial_marker_enabled = False
+
     def _write_partial_marker(self, status: str) -> None:
+        if not self._partial_marker_enabled:
+            return
         try:
-            marker = self._partial_path()
+            marker = self.partial_marker_path
             if str(marker.parent) not in ("", "."):
                 marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(
@@ -2917,8 +3212,9 @@ class TraceRecorder:
             pass
 
     def _remove_partial_marker(self) -> None:
-        with contextlib.suppress(OSError):
-            self._partial_path().unlink(missing_ok=True)
+        if self._partial_marker_enabled:
+            with contextlib.suppress(OSError):
+                self.partial_marker_path.unlink(missing_ok=True)
 
 
 class NoOpTraceRecorder:
@@ -2962,7 +3258,13 @@ class NoOpTraceRecorder:
     def record_tool_result(self, _tool_call_id: str, _result: Any, **_kwargs: Any) -> None:
         return None
 
-    def record_tool_error(self, _tool_call_id: str, _exc: BaseException) -> None:
+    def record_tool_error(
+        self,
+        _tool_call_id: str,
+        _exc: BaseException,
+        *,
+        taxonomy: tuple[str, str] | None = None,  # noqa: ARG002 - same signature as recorder
+    ) -> None:
         return None
 
     def record_model_request(self, _model_call_id: str, _request: Any) -> None:
@@ -2995,6 +3297,15 @@ class NoOpTraceRecorder:
         _stage_visit_id: str | None = None,
     ) -> None:
         return None
+
+    def record_contract_record(self, _record: Mapping[str, Any]) -> None:
+        return None
+
+    def mark_contract_records_incomplete(self) -> None:
+        return None
+
+    def project_contract_trace(self, _trace: ContractTrace) -> int:
+        return 0
 
     def observe_workflow_event(self, _event: WorkflowEvent) -> None:
         return None
@@ -3155,18 +3466,23 @@ def _write_zip_archive(path: Path, entries: Mapping[str, bytes]) -> None:
     path = Path(path)
     if path.parent != Path() and str(path.parent):
         path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}")
+    tmp = path.with_name(f".nemoir-{uuid.uuid4().hex}.tmp")
+    created = False
     try:
-        with zipfile.ZipFile(tmp, "w") as archive:
-            for name in sorted(entries):
-                archive.writestr(_zip_info(name), entries[name], compresslevel=ZIP_DEFLATE_LEVEL)
+        # Exclusive creation even for an archive deliberately placed inside
+        # an exposed workspace. Do not reopen a model-writable path with "w".
+        with tmp.open("xb") as stream:
+            created = True
+            with zipfile.ZipFile(stream, "w") as archive:
+                for name in sorted(entries):
+                    archive.writestr(
+                        _zip_info(name), entries[name], compresslevel=ZIP_DEFLATE_LEVEL
+                    )
         tmp.replace(path)
     finally:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
+        if created:
+            with contextlib.suppress(OSError):
+                tmp.unlink(missing_ok=True)
 
 
 def write_trace_archive(path: str | Path, entries: Mapping[str, bytes]) -> None:
@@ -3347,11 +3663,26 @@ def verify_archive(path: str | Path) -> VerificationReport:
             # Reuse event_lines counted above for consistency.
             kinds: dict[str, int] = {}
             visits: set[str] = set()
+            contract_counts: dict[str, int] = {}
             for line in event_lines:
                 event = parse_json_strict(line.decode("utf-8"))
                 kinds[event.get("kind", "?")] = kinds.get(event.get("kind", "?"), 0) + 1  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
                 if "stage_visit_id" in event:
                     visits.add(event["stage_visit_id"])
+                if event.get("kind") == "annotation":  # type: ignore[reportUnknownMemberType]
+                    annotation = event.get("annotation")  # type: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                    if (
+                        isinstance(annotation, dict)
+                        and cast("dict[Any, Any]", annotation).get("namespace")  # type: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                        == CONTRACT_NAMESPACE
+                    ):
+                        payload = cast("dict[Any, Any]", annotation).get("payload")  # type: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                        if isinstance(payload, dict):
+                            payload_kind = cast("dict[Any, Any]", payload).get("kind")  # type: ignore[reportUnknownMemberType, reportUnknownVariableType]
+                            if isinstance(payload_kind, str):
+                                contract_counts[payload_kind] = (
+                                    contract_counts.get(payload_kind, 0) + 1
+                                )
             if summary.get("event_count") != len(event_lines):  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
                 warnings.append("summary event_count mismatch (recomputed)")
             if summary.get("counts_by_kind") != kinds:  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
@@ -3360,6 +3691,18 @@ def verify_archive(path: str | Path) -> VerificationReport:
                 warnings.append("summary stage_visit_count mismatch (recomputed)")
             if summary.get("events_sha256") != sha256_tag(entries[EVENTS_PATH]):  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
                 warnings.append("summary events_sha256 mismatch (recomputed)")
+            # Contract counts are a cache of the projected annotations too:
+            # recompute them from the ledger and warn on any divergence, so a
+            # tampered count is never silently trusted (review round 1).
+            if (
+                contract_counts
+                or "contract_record_count" in summary
+                or "contract_counts_by_kind" in summary
+            ):
+                if summary.get("contract_record_count") != sum(contract_counts.values()):  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
+                    warnings.append("summary contract_record_count mismatch (recomputed)")
+                if summary.get("contract_counts_by_kind") != dict(sorted(contract_counts.items())):  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
+                    warnings.append("summary contract_counts_by_kind mismatch (recomputed)")
         except Exception as exc:
             warnings.append(f"summary check skipped: {exc}")
     manifest: dict[str, Any] | None = None
@@ -3515,6 +3858,7 @@ def verify_archive(path: str | Path) -> VerificationReport:
             "anchor_sequence",
             "annotation",
         }
+        contract_sequence = 0
         for idx, line in enumerate(event_lines, 1):
             try:
                 ev: Any = parse_json_strict(line.decode("utf-8"))
@@ -3524,8 +3868,8 @@ def verify_archive(path: str | Path) -> VerificationReport:
             if not isinstance(ev, dict):
                 errors.append(f"public/events.ndjson:{idx} must be an object")
                 continue
-            kind = ev.get("kind")  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
-            if kind not in allowed_kinds:
+            kind = cast("dict[str, object]", ev).get("kind")
+            if not isinstance(kind, str) or kind not in allowed_kinds:
                 errors.append(f"public/events.ndjson:{idx} invalid kind {kind!r}")
                 continue
             extra_ev = set(ev.keys()) - allowed_keys  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
@@ -3639,6 +3983,13 @@ def verify_archive(path: str | Path) -> VerificationReport:
                 meta = ev.get("metadata")  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
                 if not isinstance(meta, dict):
                     errors.append(f"public/events.ndjson:{idx} invalid metadata")
+                elif "confinement" in meta:
+                    label = cast("dict[str, object]", meta)["confinement"]
+                    capability = cast("dict[str, object]", ev).get("capability")
+                    if not isinstance(label, str) or label not in _confinement_labels(
+                        kind, capability
+                    ):
+                        errors.append(f"public/events.ndjson:{idx} invalid confinement label")
             if "args" in ev and not isinstance(ev.get("args"), dict):  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
                 errors.append(f"public/events.ndjson:{idx} invalid args")
             if "output" in ev and not isinstance(ev.get("output"), dict):  # type: ignore[reportUnknownMemberType, reportUnknownVariableType, reportUnknownArgumentType]
@@ -3676,6 +4027,58 @@ def verify_archive(path: str | Path) -> VerificationReport:
                             errors.append(
                                 f"public/events.ndjson:{idx} invalid trial_finished payload: {exc}"
                             )
+                    elif ns == CONTRACT_NAMESPACE:
+                        # A known contract annotation must be the exact ledger
+                        # record shape, carry this archive's run identity, and
+                        # name the archive provenance IR. A redaction marker
+                        # here is not an acceptable substitute (policy §11).
+                        archive_ir: Any = None
+                        if isinstance(manifest, dict):
+                            workflow_branch = cast("dict[Any, Any]", manifest).get("workflow")
+                            if isinstance(workflow_branch, dict):
+                                archive_ir = cast("dict[Any, Any]", workflow_branch).get(
+                                    "ir_sha256"
+                                )
+                        try:
+                            validated = validate_contract_record(
+                                cast("Mapping[str, Any]", pl),
+                                run_id=cast("str", rid),
+                                ir_sha256=cast("str", archive_ir),
+                            )
+                        except Exception as exc:
+                            errors.append(
+                                f"public/events.ndjson:{idx} invalid contract record: {exc}"
+                            )
+                        else:
+                            # Individual records are not enough: the annotation
+                            # label must agree with the payload it wraps, and
+                            # projected records must appear in strictly
+                            # increasing ledger order, so a replay or reorder
+                            # of contract decisions cannot pass verification
+                            # (review round 1).
+                            payload_kind = validated.get("kind")
+                            if kd != payload_kind:
+                                errors.append(
+                                    f"public/events.ndjson:{idx} contract annotation kind "
+                                    f"{kd!r} does not match payload kind {payload_kind!r}"
+                                )
+                            payload_sequence = validated.get("sequence")
+                            if isinstance(payload_sequence, int) and not isinstance(
+                                payload_sequence, bool
+                            ):
+                                # The ledger assigns contiguous sequences from 1
+                                # and the projection writes every record, so a
+                                # gap means a decision was removed after the
+                                # fact. Strictly increasing alone cannot see
+                                # that (review round 2).
+                                expected_sequence = contract_sequence + 1
+                                if payload_sequence != expected_sequence:
+                                    errors.append(
+                                        f"public/events.ndjson:{idx} contract record sequence "
+                                        f"{payload_sequence} is not consecutive "
+                                        f"(expected {expected_sequence})"
+                                    )
+                                contract_sequence = payload_sequence
                     # Unknown annotations must be a redaction marker per policy §11.
                     elif not (isinstance(pl, dict) and "$redacted" in pl):
                         errors.append(

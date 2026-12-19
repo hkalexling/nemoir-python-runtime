@@ -8,6 +8,17 @@ import pytest  # type: ignore[import-untyped]
 from nemoir_runtime.tools import Tool, ToolContext, ToolRegistry
 
 
+@pytest.fixture(autouse=True)  # type: ignore[reportUnknownMemberType,reportUntypedFunctionDecorator]
+def isolate_confinement_state(
+    tmp_path_factory: pytest.TempPathFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A sibling of workspace tmp_path, never under a test's writable grant.
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path_factory.mktemp("nemoir-state")))
+    for name in ("NEMOIR_SHELL_CONFINEMENT", "NEMOIR_SHELL_RO_PATHS", "NEMOIR_SHELL_ENV_ALLOW"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture  # type: ignore[reportUnknownMemberType,reportUntypedFunctionDecorator]
 def make_registry_with_log() -> Any:
     def _make() -> tuple[ToolRegistry, list[tuple[str, dict[str, Any]]]]:

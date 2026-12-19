@@ -1075,3 +1075,21 @@ async def test_number_write_rejects_bool_from_model() -> None:
     ctx = _make_stage_ctx(writes=writes)
     with pytest.raises(ModelOutputValidationError, match="expected int or float"):  # type: ignore[reportUnknownMemberType]
         await executor.execute(ctx)
+
+
+@pytest.mark.parametrize("literal", ["NaN", "Infinity", "-Infinity"])
+async def test_number_write_rejects_nonfinite_from_model(literal: str) -> None:
+    """Model returns a non-finite number — rejected before canonicalization.
+
+    ``json.loads`` accepts ``NaN``/``Infinity`` and JCS rejects them, so a
+    ``number`` output must refuse non-finite values at validation time (where
+    the model can retry) instead of carrying them into stage context or a
+    later canonicalization failure.
+    """
+    writes = (WriteSpec(name="score", type="number", optional=False),)
+    # Default max_model_retries=3; provide enough copies for retries + final.
+    adapter = _fake_adapter([ModelResponse(content=f'{{"score": {literal}}}')] * 4)
+    executor = ModelStageExecutor(model=adapter, tools=ToolRegistry([]))
+    ctx = _make_stage_ctx(writes=writes)
+    with pytest.raises(ModelOutputValidationError, match="expected finite number"):  # type: ignore[reportUnknownMemberType]
+        await executor.execute(ctx)

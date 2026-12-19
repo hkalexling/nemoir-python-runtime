@@ -10,6 +10,7 @@ import pytest
 
 from nemoir_runtime.canonical import (
     format_js_number,
+    hash_record,
     parse_json_strict,
     sha256_tag,
     to_canonical_bytes,
@@ -83,6 +84,14 @@ def test_duplicate_keys_rejected_on_parse() -> None:
         parse_json_strict('{"a":1,"a":2}')
 
 
+def test_non_finite_constants_rejected_on_parse() -> None:
+    # Python's json accepts these non-I-JSON tokens by default; a strict reader
+    # must refuse them rather than relying on canonicalization to fail later.
+    for text in ("NaN", "Infinity", "-Infinity", '{"a": NaN}', "[1, Infinity]"):
+        with pytest.raises(ValueError, match="invalid JSON constant"):
+            parse_json_strict(text)
+
+
 def test_minimal_ir_fingerprint_matches_vector() -> None:
     d = VECTORS / "ir-fingerprint"
     raw = json.loads((d / "minimal-ir.input.json").read_text(encoding="utf-8"))
@@ -95,3 +104,19 @@ def test_no_trailing_lf_and_sorted_keys() -> None:
     out = to_canonical_bytes({"b": 1, "a": [3, 2]})
     assert out == b'{"a":[3,2],"b":1}'
     assert not out.endswith(b"\n")
+
+
+def test_hash_record_framing_vector_is_independent_of_nm1() -> None:
+    """Pin the u32 length prefix, schema bytes, and domain separation.
+
+    ``hash_record`` must hash the length-prefixed schema id plus the canonical
+    body, not ``sha256_tag(canonical_bytes)``; the later ``ew1``, ``EffectId``,
+    and ``PublicationId`` consumers rely on the same framing.
+    """
+    assert hash_record("", {}) == (
+        "sha256:35376e2e4b826876042f4b8f7f55d473b8febfb2aa54592db92ac654d9cf918c"
+    )
+    assert hash_record("agent-workflow.subject/v1", {}) == (
+        "sha256:902b425751e2ed6af2a276453d861da17b0b41cb73d9baee787fe27abb94d4f3"
+    )
+    assert hash_record("", {}) != sha256_tag(b"{}")

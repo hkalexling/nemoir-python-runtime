@@ -1,0 +1,122 @@
+// Frozen cross-language fixture (W3 P7, 2026-10-01): the pre-W3-P1
+// coding-agent workflow, which commits through the output-bearing
+// `@exit @commit(workspace) Fin` stage. The live demo at
+// demos/coding-agent/coding-agent.nemo moved publication to a deterministic
+// `PublishWorkspace` stage and no longer produces `AgentOutput`; this copy
+// keeps the runtime's generated-package cross-language test pinned to the
+// output-bearing shape on purpose. Do not sync it with the live demo.
+workflow CodingAgent {
+  input {
+    task: string
+    cwd: path
+  }
+
+  policy {
+    before fs.write(path) requires fs.read(path), user.confirm
+    deny fs.read(path) if not cwd.contains(path)
+    deny fs.write(path) if not cwd.contains(path)
+  }
+
+  // W2 P8b execution contract (frozen workload-contract-map §2): the
+  // workspace is the isolated temporary repository resolved by trusted host
+  // configuration; caches and VCS metadata stay outside the selected subject.
+  contract {
+    subject workspace = source_tree(
+      root: workspace,
+      include: ["**"],
+      exclude: [".git/**", "**/__pycache__/**", "**/*.pyc", ".pytest_cache/**"]
+    )
+  }
+
+  stage@entry Triage {
+    prompt: "Understand user request. Ground your understanding to the codebase."
+    input: Clarify.answers?
+    // `os.shell` exposes the shipped `run_shell`, which can mutate the
+    // workspace anywhere under `cwd`, so Triage is an invalidator
+    // (workload-contract-map §2.2).
+    invalidates: workspace
+    requires: fs.read, os.shell
+    output: {
+      summary: string
+      unclear_points: string[]?
+    }
+  }
+
+  stage Clarify {
+    prompt: "Clarify unclear points. Reference specific files and lines if applicable."
+    // note: unclear_points is not marked as optional, so Clarify only runs if unclear_points is not null
+    input: Triage.unclear_points
+    output: {
+      answers: string[]
+    }
+    requires: user.elicit
+  }
+
+  stage Plan {
+    prompt: """
+      Plan the changes. Reference specific files and lines if applicable.
+      Include all necessary details and context so this can be handed off to another agent
+    """
+    input: Triage.summary, Clarify.answers?, Propose.comments?, Verify.summary?
+    output: {
+      plan: string
+      // Required: Verify consumes this plan, and the terminal commit consumes
+      // Verify's evidence, so every accepted path must run the verifier.
+      verification_plan: string
+    }
+    requires: fs.read
+  }
+
+  stage Propose {
+    prompt: """
+      Propose the plan for user confirmation. Reference specific files and lines if applicable.
+      Include all necessary details and context so this can be handed off to another agent
+    """
+    input: Plan.plan
+    output: {
+      ok: bool {
+        true => Apply
+        false => Plan
+      }
+      comments: string?
+    }
+    requires: user.elicit, user.confirm
+  }
+
+  stage Apply {
+    prompt: "Apply the user confirmed plan. Follow the plan exactly and do not deviate."
+    input: Plan.plan, Propose.comments?
+    invalidates: workspace
+    requires: fs.read, fs.write, os.shell
+    output: {
+      summary: string
+    }
+  }
+
+  // Deterministic test verifier. Runs the repository's test suite against the
+  // runtime's immutable materialization through the dedicated
+  // `run_verifier_tests` tool; the live workspace is never read here. A
+  // completed run materializes both declared outputs, including the negative
+  // verdict, which is ordinary evidence (workload-contract-map §2.3).
+  stage @verifier(workspace) Verify {
+    exec: os.shell(command: "python -m pytest -q")
+    input: Apply.summary, Plan.verification_plan
+    output: {
+      ok: bool {
+        true => Fin
+        false => Plan
+      }
+      summary: string
+    }
+  }
+
+  // Logical-only terminal commit (workload-contract-map §2.4): the admitted
+  // workspace snapshot is verified; publication is W3 work.
+  stage @exit @commit(workspace) Fin {
+    prompt: "Summarize the changes made. Reference specific files and lines if applicable."
+    input: Apply.summary, Verify.summary?
+    output: {
+      summary: string
+    }
+  }
+}

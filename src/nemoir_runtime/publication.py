@@ -40,6 +40,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from nemoir_runtime.canonical import parse_json_strict, sha256_tag, to_canonical_bytes
+from nemoir_runtime.confine import CALL_MODES, RUN_POLICIES
+from nemoir_runtime.contract_trace import (
+    CONTRACT_NAMESPACE,
+    KIND_EFFECT_DESCRIPTOR,
+    KIND_PUBLICATION_DESCRIPTOR,
+    KIND_PUBLICATION_RESULT,
+)
 from nemoir_runtime.trace import (
     CONTENT_IDENTITY_FORMAT,
     EVENTS_PATH,
@@ -193,6 +200,7 @@ _METADATA_KEYS = frozenset(
         "category",
         "code_bytes",
         "command_id",
+        "confinement",
         "content_omitted",
         "cost_usd",
         "denied",
@@ -264,6 +272,7 @@ _ARGS_MARKER_KEYS = frozenset(
 )
 _METADATA_BOOLS = frozenset({"approval", "content_omitted", "denied"})
 _METADATA_ENUMS: dict[str, frozenset[str]] = {
+    "confinement": RUN_POLICIES | CALL_MODES,
     "exit_class": frozenset({"success", "failure", "signal", "timeout"}),
     "policy_kind": frozenset({"before", "deny"}),
     "value_type": frozenset({"string", "number", "boolean", "object", "array", "null", "binary"}),
@@ -407,9 +416,10 @@ class PublicationStats:
     paths_opaque: int
     redaction_markers: int
     annotations: int
+    contract_records: int
 
     def as_dict(self) -> dict[str, Any]:
-        return {
+        report: dict[str, Any] = {
             "event_count": self.event_count,
             "stage_visit_count": self.stage_visit_count,
             "tool_names_removed": self.tool_names_removed,
@@ -418,6 +428,11 @@ class PublicationStats:
             "redaction_markers": self.redaction_markers,
             "annotations": self.annotations,
         }
+        if self.contract_records:
+            # Emitted only for contract-bearing projections so legacy report
+            # vectors and the pinned web publication stay byte-compatible.
+            report["contract_records"] = self.contract_records
+        return report
 
 
 @dataclass(frozen=True)
@@ -882,6 +897,7 @@ class _ProjectionState:
         self.paths_opaque = 0
         self.redaction_markers = 0
         self.annotations = 0
+        self.contract_records = 0
 
     def path_ref(self, path: str) -> str:
         existing = self.path_refs.get(path)
@@ -922,6 +938,48 @@ def _project_args(
     return projected
 
 
+def _project_contract_paths(
+    payload: Mapping[str, Any], state: _ProjectionState, redacted: list[str]
+) -> dict[str, Any]:
+    """Apply the ``publication-v1`` path policy to one contract payload.
+
+    A ``nemoir.contract/v1`` record carries only ``ew1``-normalized
+    workspace-relative paths: the effect descriptor's ``path`` and
+    ``normalized_args.path``, and the publication ``destination``. The generic
+    record projection never inspected the annotation payload, so a default
+    publication passed those path segments through in cleartext and bypassed
+    the policy's explicit-review requirement. They are projected like every
+    other path: opaque ``path-N`` references by default, retained only when
+    the reviewer opted into relative paths (W2 P7 review round 11).
+    """
+    if state.options.keep_relative_paths:
+        return dict(payload)
+    projected = dict(payload)
+    kind = projected.get("kind")
+    if kind == KIND_EFFECT_DESCRIPTOR:
+        path = projected.get("path")
+        if isinstance(path, str):
+            projected["path"] = state.path_ref(path)
+            redacted.append("/annotation/payload/path")
+            state.paths_opaque += 1
+        normalized = projected.get("normalized_args")
+        if isinstance(normalized, dict):
+            normalized_map = dict(cast("dict[str, Any]", normalized))
+            normalized_path = normalized_map.get("path")
+            if isinstance(normalized_path, str):
+                normalized_map["path"] = state.path_ref(normalized_path)
+                redacted.append("/annotation/payload/normalized_args/path")
+                state.paths_opaque += 1
+            projected["normalized_args"] = normalized_map
+    elif kind in (KIND_PUBLICATION_DESCRIPTOR, KIND_PUBLICATION_RESULT):
+        destination = projected.get("destination")
+        if isinstance(destination, str):
+            projected["destination"] = state.path_ref(destination)
+            redacted.append("/annotation/payload/destination")
+            state.paths_opaque += 1
+    return projected
+
+
 def _project_record(
     record: Mapping[str, Any], state: _ProjectionState, run_id: str
 ) -> dict[str, Any]:
@@ -941,12 +999,45 @@ def _project_record(
     args = projected.get("args")
     if isinstance(args, dict):
         projected["args"] = _project_args(cast("dict[str, Any]", cast("Any", args)), state, fields)
+    if projected.get("kind") == "annotation":
+        annotation = projected.get("annotation")
+        if (
+            isinstance(annotation, dict)
+            and cast("dict[str, Any]", annotation).get("namespace") == CONTRACT_NAMESPACE
+        ):
+            annotation_map = dict(cast("dict[str, Any]", annotation))
+            payload = annotation_map.get("payload")
+            if isinstance(payload, dict):
+                annotation_map["payload"] = _project_contract_paths(
+                    cast("dict[str, Any]", payload), state, fields
+                )
+            projected["annotation"] = annotation_map
+            state.contract_records += 1
+        state.annotations += 1
     if fields:
         projected["redacted_fields"] = sorted(set(fields))
-    if projected.get("kind") == "annotation":
-        state.annotations += 1
     state.redaction_markers += _count_markers(projected)
     return projected
+
+
+def _rewrite_publication_identity(record: Mapping[str, Any], run_id: str) -> dict[str, Any]:
+    """Rewrite a record's derived identity to the publication trace id.
+
+    Publication derives a fresh trace id so a public artifact cannot be
+    correlated with the private run. A contract annotation payload carries the
+    archive run identity too, so it must move with the outer record or the
+    published archive would fail its own contract-binding check.
+    """
+    rewritten = dict(record, run_id=run_id)
+    if rewritten.get("kind") == "annotation":
+        annotation = rewritten.get("annotation")
+        if isinstance(annotation, dict):
+            annotation_map = dict(cast("dict[str, Any]", annotation))
+            payload = annotation_map.get("payload")
+            if annotation_map.get("namespace") == CONTRACT_NAMESPACE and isinstance(payload, dict):
+                annotation_map["payload"] = dict(cast("dict[str, Any]", payload), run_id=run_id)
+            rewritten["annotation"] = annotation_map
+    return rewritten
 
 
 def _project_graph(graph_raw: Any) -> dict[str, Any]:
@@ -1038,12 +1129,24 @@ def _build_summary(
 ) -> dict[str, Any]:
     kinds: dict[str, int] = {}
     visits: set[str] = set()
+    contract_counts: dict[str, int] = {}
     for record in records:
         kind = str(record.get("kind", "?"))
         kinds[kind] = kinds.get(kind, 0) + 1
         visit = record.get("stage_visit_id")
         if isinstance(visit, str):
             visits.add(visit)
+        if kind == "annotation":
+            annotation = record.get("annotation")
+            if (
+                isinstance(annotation, dict)
+                and cast("dict[str, Any]", annotation).get("namespace") == CONTRACT_NAMESPACE
+            ):
+                payload = cast("dict[str, Any]", annotation).get("payload")
+                if isinstance(payload, dict):
+                    payload_kind = cast("dict[str, Any]", payload).get("kind")
+                    if isinstance(payload_kind, str):
+                        contract_counts[payload_kind] = contract_counts.get(payload_kind, 0) + 1
     summary: dict[str, Any] = {
         "format": SUMMARY_FORMAT,
         "events_sha256": sha256_tag(events_bytes),
@@ -1054,6 +1157,11 @@ def _build_summary(
         "annotations_dropped": 0,
         "annotation_warnings": [],
     }
+    if contract_counts:
+        # Only contract-bearing archives carry these fields, mirroring the
+        # audit writer, so legacy summary vectors stay byte-identical.
+        summary["contract_record_count"] = sum(contract_counts.values())
+        summary["contract_counts_by_kind"] = dict(sorted(contract_counts.items()))
     if source_summary is not None:
         duration = source_summary.get("duration_ms")
         if isinstance(duration, int) and not isinstance(duration, bool) and duration >= 0:
@@ -1261,7 +1369,7 @@ def scan_publication(
     digest = _projection_digest(reviewed, graph, active)
     trace_id = _publication_trace_id(digest)
     # Pass 2: the only change is the derived identity.
-    projected = [dict(record, run_id=trace_id) for record in reviewed]
+    projected = [_rewrite_publication_identity(record, trace_id) for record in reviewed]
     source_summary: dict[str, Any] | None = None
     if SUMMARY_PATH in entries:
         try:
@@ -1283,6 +1391,7 @@ def scan_publication(
         paths_opaque=state.paths_opaque,
         redaction_markers=state.redaction_markers,
         annotations=state.annotations,
+        contract_records=state.contract_records,
     )
     source_with_identity = PublicationSource(
         archive=archive_name if archive_name is not None else source_path.name,

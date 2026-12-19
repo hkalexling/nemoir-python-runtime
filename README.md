@@ -148,6 +148,147 @@ The `user.elicit` and `user.confirm` tools use the console and will raise on
 non-interactive environments.  Provide your own tool implementations for such
 deployments.
 
+### Linux shell confinement
+
+Official `run_shell` and `run_check` use bubblewrap by default. A live workflow
+that can reach `os.shell` and registers either official handler checks availability
+before stages start. It needs Linux with unprivileged user namespaces and
+pidfds; bubblewrap with `--info-fd`, `--disable-userns`, and `--as-pid-1`; and
+system `/usr/bin/python3` with its standard library (including `ctypes` and
+`os.posix_spawn` with synchronous exec errors, as on modern glibc). A runtime
+virtual environment alone is not sufficient. The installed interpreters,
+stdlib, and native libraries in the read-only system base must be trusted
+and immutable to the payload's host uid.
+
+The gate starts in `/` with a fixed environment, authorizes an exact byte
+frame, and returns the executed payload's signed wait status. The payload
+receives its own cwd and environment only after authorization and does not
+inherit the gate's control socket. A configured bubblewrap must not be
+writable by the runtime user or have multiple links. Mediated setup failure
+raises rather than returning a shell exit code. Trusted custom
+handlers may use `ToolContext.launcher`; subprocesses they start themselves
+are not confined. This is a direct filesystem-write and process-lifetime
+boundary, not a general host sandbox.
+
+Host code can set `WorkflowRuntime(..., confinement=ConfinementConfig(mode="off"))`
+(import `ConfinementConfig` from `nemoir_runtime`). Generated hosts can set
+`NEMOIR_SHELL_CONFINEMENT=off` before constructing the runtime; explicit
+configuration takes precedence. Opting out restores legacy **unconfined**
+process execution for the official shell handlers in that runtime. Trusted adapters
+using `ToolContext.launcher.run_trusted(...)` still execute the program directly
+in this mode, including when they supply extra environment variables. A missing
+program raises `RuntimeError` (`failed to spawn process`) rather than
+returning exit status 127. The run records opt-out in its archive, or warns
+once on stderr if no archive is recorded. Workflow inputs and run options
+cannot select this mode. Taped replay does not start processes or require
+bubblewrap.
+
+#### Host configuration and launcher API
+
+`ConfinementConfig` takes these trusted host settings:
+
+| Keyword | Default | Meaning |
+| --- | --- | --- |
+| `mode` | `"on"` | Mediate shell launches; `"off"` opts out. |
+| `bwrap_path` | `None` | Absolute path to a trusted executable; otherwise try `/usr/bin/bwrap` and `/bin/bwrap`. |
+| `state_dir` | `None` | Private placeholder journal directory. Defaults to `$XDG_STATE_HOME/nemoir` or `~/.local/state/nemoir`; keep it outside mounted trees. |
+| `writable_roots` | `()` | Extra writable host directories. A snapshot verifier instead gets only its session as a writable grant. |
+| `ro_paths` | `()` | Extra host paths to mount read-only, subject to overlap checks. |
+| `env_allowlist` | `()` | Copy present, permitted host variables into the payload environment. Then set `PWD` to the payload cwd and apply any trusted `run_trusted` environment overrides. |
+| `share_net` | `False` | Set to `True` to share the host network namespace instead of unsharing it. |
+
+Without explicit configuration, `NEMOIR_SHELL_RO_PATHS` uses the OS path
+separator and `NEMOIR_SHELL_ENV_ALLOW` uses comma-separated variable names.
+Runtime grants come from host-configured roots (including the effect workspace
+when configured), or the process cwd without a host root configuration.
+Preserved subjects use read-only mounts over the literal prefixes of includes,
+even when exclusions make the actual nm1 selection smaller. By contrast, calling
+`run_shell.handler` directly without a launcher uses standalone confinement:
+for an ordinary call, the absolute path of `ctx.inputs["cwd"]` (or the process
+cwd if omitted) is itself the writable grant, not a selection within a runtime
+plan. A direct caller must trust that value. Verifier contexts prefer their
+provided verifier root and otherwise ignore the `cwd` input.
+
+A trusted shell adapter can use these methods on `ToolContext.launcher` during
+its call:
+
+```python
+def run(
+    command: str, *, cwd: Path, deadline: float,
+) -> Coroutine[object, object, LaunchResult]: ...
+def run_trusted(
+    argv: Sequence[str], *, cwd: Path, deadline: float,
+    ro_binds: Sequence[Path] = (), env: Mapping[str, str] | None = None,
+) -> Coroutine[object, object, LaunchResult]: ...
+```
+
+Both methods register the submission immediately and return a coroutine you can
+`await` directly or schedule with `asyncio.create_task`. `run` runs shell text.
+`run_trusted` executes fixed host-supplied argv without a shell; never derive
+`argv`, `ro_binds`, or `env` from model-chosen values. Its extra binds are
+read-only in confined mode, and `env` is applied to the payload, not the gate.
+`deadline` is absolute time in seconds on the running asyncio loop's clock
+(for example, `asyncio.get_running_loop().time() + 30`). In confined mode it
+covers waiting for the launch lock, setup and execution. Expiry before
+authorization raises a denial unless cancellation interrupts the launch; after
+authorization the launcher can return a result with `timed_out=True`. Teardown
+still joins its witnesses and may outlast the deadline.
+
+On a cache miss, availability is checked before a confined payload can launch:
+with no host grants, a real gate must run a shell successfully and a second gate
+must report the exact `ENOENT` exec error for a missing executable. Official
+runtime handlers use the same check at run start; custom adapters and standalone
+calls check lazily on launch. Only successful checks are cached, keyed by the
+bubblewrap and interpreter identities and the network profile.
+
+All three errors below are exported from `nemoir_runtime` and carry diagnostic
+`NIR-EC040`:
+
+| Error | Phase |
+| --- | --- |
+| `ConfinementError` (`NemoIRRuntimeError`) | Common base; also raised for unsafe journal or teardown state, invalid payload status, or use of a revoked launcher. |
+| `ConfinementUnavailableError` (`ConfinementError`) | Availability checks, including official run-start preflight, cannot establish the required Linux, bubblewrap or gate support. |
+| `ConfinementDeniedError` (`ConfinementError`) | A launch is refused during validation or setup (including an unavailable probe discovered at launch), or the authorized program fails to execute. |
+
+A tool call cannot complete if either launcher entry point was invoked during
+its shell dispatch and that submission did not deliver a `LaunchResult`. This
+includes use of a launcher saved from a previous call, cancellation before a
+scheduled coroutine starts, and returning before a scheduled launch runs. A
+later successful submission does not clear an incomplete one. On normal handler
+return, dispatch raises the recorded denial, if any, or a `ConfinementError`;
+cancellation that propagates from the handler remains cancellation. This rule
+also applies to unconfined launcher calls in opt-out mode.
+
+Handlers and adapters are trusted host code. Invoking a launcher only after the
+shell dispatch has ended, or from another thread or event loop, is outside this
+accounting. A saved launcher remains revoked after its dispatch ends.
+
+#### Trace labels and archive markers
+
+| Event | Legal `metadata.confinement` labels |
+| --- | --- |
+| `run_started` (run policy) | `bwrap`, `bwrap-shared-net`, `off` |
+| `tool_call_completed`, `tool_call_failed` for `os.shell` (observed mode) | `bwrap`, `host-handler`, `denied`, `unconfined` |
+| Other events | Field not allowed |
+
+On a shell call, `bwrap` means the launcher authorized a payload; `host-handler`
+means it observed no payload authorization or refusal; `denied` records a
+refusal; `unconfined` records host opt-out. On interruption the observed label
+is best effort: `denied` if a denial was recorded by the time the call fails,
+otherwise what had been observed up to then. These labels are not attestation
+or proof that a handler used no other subprocesses. Older readers that
+enforce a closed metadata key list may reject labeled archives. The current Web
+runtime verifies these archives, but its publication scanner refuses to
+republish them until its allowlist is updated.
+
+A confined live run can still write its final archive to an exposed tree, but
+if the sibling `.partial` marker would be in a declared exposed tree, the runtime
+suppresses that marker so no live recorder marker is exposed there. Recorder
+marker controls (`partial_marker_path`, `disable_partial_marker`),
+`SnapshotStore.scratch_root`, mount and journal internals, and the runtime's
+`_taped_replay` flag are internal integration details, not host API.
+`_taped_replay` is used with taped handlers, not as a way to run live handlers.
+
 ## Reasoning channel
 
 `WorkflowEventChannel` includes a dedicated `"reasoning"` value for **raw
