@@ -8,7 +8,6 @@ import asyncio
 import json
 import os
 import shlex
-import shutil
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -111,7 +110,7 @@ async def test_preflight_checks_every_registered_official_handler_before_start(
     trace = TraceRecorder.create(tmp_path / "preflight.nemotrace")
     with pytest.raises(ConfinementUnavailableError, match=error):
         await runtime.run({"command": "touch started"}, event_sink=sink, trace_recorder=trace)
-    assert calls == ([] if executable == "missing" else [candidate])
+    assert calls == ([] if executable == "missing" else [candidate.resolve(strict=True)])
     assert not events
     assert not (ws / "started").exists()
     assert not (ws / "custom-started").exists()
@@ -375,9 +374,12 @@ async def test_real_successful_preflight_caches_executable_identity_and_namespac
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     monkeypatch.chdir(workspace)
-    exe = tmp_path / "owned-bwrap"
-    shutil.copy2(confine._resolve_bwrap(ConfinementConfig()), exe)
-    exe.chmod(0o555)
+    # Use the installed binary. A copy in a temporary directory does not
+    # necessarily have the system executable's namespace permissions.
+    exe = confine._resolve_bwrap(ConfinementConfig())
+    cache = confine._PREFLIGHT_OK.copy()
+    cache.clear()
+    monkeypatch.setattr(confine, "_PREFLIGHT_OK", cache)
     probe = confine._probe_bwrap
     profiles: list[bool] = []
 
@@ -392,8 +394,12 @@ async def test_real_successful_preflight_caches_executable_identity_and_namespac
     await runtime.run({"command": "touch first"})
     await _shell_runtime(ToolRegistry([run_shell]), config).run({"command": "touch second"})
     assert profiles == [False]
-    info = exe.stat()
-    os.utime(exe, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    # Simulate an older cached identity without modifying the system binary.
+    ((path, dev, ino, mtime, share_net, gate),) = cache
+    assert path == exe
+    assert mtime == exe.stat().st_mtime_ns
+    cache.clear()
+    cache.add((path, dev, ino, mtime - 1_000_000_000, share_net, gate))
     await runtime.run({"command": "touch changed"})
     assert profiles == [False, False]
     await _shell_runtime(ToolRegistry([run_shell]), replace(config, share_net=True)).run(
