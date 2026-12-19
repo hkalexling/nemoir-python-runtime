@@ -950,7 +950,7 @@ def _project_contract_paths(
     publication passed those path segments through in cleartext and bypassed
     the policy's explicit-review requirement. They are projected like every
     other path: opaque ``path-N`` references by default, retained only when
-    the reviewer opted into relative paths (W2 P7 review round 11).
+    the reviewer opted into relative paths.
     """
     if state.options.keep_relative_paths:
         return dict(payload)

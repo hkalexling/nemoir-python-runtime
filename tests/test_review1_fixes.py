@@ -1,4 +1,4 @@
-"""Compiler/runtime review 1 fixes at the runtime (fix pass 2).
+"""Compiler/runtime boundary regression tests.
 
 - G2: ``WorkflowRuntime.run`` drives a commit whose verifier completed with a
   false designated verdict through an ``always`` edge (the static guard is

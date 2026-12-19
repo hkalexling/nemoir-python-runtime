@@ -1,13 +1,10 @@
 """Redacted contract-decision ledger for the version-bound execution contract.
 
-Design freeze: ``docs/submission/execution-contract-spec.md`` §§8.2-8.3, 8.7
-(meta repository). This is the W1 P6 proof surface: it records the decisions
-that :mod:`nemoir_runtime.snapshots` and :mod:`nemoir_runtime.effects` actually
-make, so the A/A positive control and the A/B denial variants can be inspected
-as one run-scoped, attributable trace instead of as separate unit assertions.
+This ledger records decisions made by :mod:`nemoir_runtime.snapshots` and
+:mod:`nemoir_runtime.effects` in one run-scoped, attributable trace.
 
 Every record names the run, the contract-bearing IR hash, and the schema and
-canonicalizer version it is about. Record families follow the plan's P6 list:
+canonicalizer version it is about. Record families include:
 
 * ``subject_snapshot`` / ``snapshot_failure`` — snapshot creation outcomes.
 * ``verifier_evidence`` — bound evidence creation after verifier success.
@@ -15,15 +12,15 @@ canonicalizer version it is about. Record families follow the plan's P6 list:
 * ``effect_descriptor`` — ``ew1`` descriptor construction outcomes.
 * ``effect_confirmation`` — a fresh permit issued for a confirmed effect.
 * ``effect_dispatch`` — the permit-consume decision (consumed or denied); the
-  external effect outcome belongs to the dispatch site (W2 archive
-  projection), so ``consumed`` means the confirmed descriptor was admitted for
-  immediate dispatch, not that the handler returned successfully.
+  external effect outcome belongs to the dispatch site, so ``consumed`` means
+  the confirmed descriptor was admitted for immediate dispatch, not that the
+  handler returned successfully.
 
 Scope and non-claims (spec §6.3, §8.7): the ledger is content attribution to
 one contract-bearing IR, not producer attestation; digests may still leak
 equality or low-entropy information, and privacy is not claimed. It is not the
-released ``.nemotrace`` archive either — W2 projects these families into the
-archive per spec §8.7. Records never contain raw subject bytes, write content,
+``.nemotrace`` archive either; these records can be projected into the
+archive. Records never contain raw subject bytes, write content,
 or an opaque snapshot handle: values are digests, ids, counts, and decisions,
 and :meth:`ContractTrace.verify` fails if any record is not plain JSON. The
 paths that are recorded are the ``ew1``-normalized *workspace-relative* path
@@ -86,8 +83,8 @@ _MAX_ERROR_CODE_LENGTH = 64
 # The canonical ``ew1`` argument fields the released effect profiles produce.
 # The validator accepts only these names and types: a record cannot smuggle a
 # raw string (for example an absolute path) under an unrecognized key, and a
-# non-finite number cannot reach archive canonicalization (W2 P7 review round
-# 13). The mapping mirrors ``effects._EW1_PARAM_KINDS`` without importing the
+# non-finite number cannot reach archive canonicalization. The mapping mirrors
+# ``effects._EW1_PARAM_KINDS`` without importing the
 # mediator (the mediator imports this module).
 _NORMALIZED_ARG_KINDS: Mapping[str, str] = MappingProxyType(
     {
@@ -231,7 +228,7 @@ def rollback_scope(trace: ContractEventSink | None) -> Generator[None, None, Non
     for a decision that was never enforced. Only a sink that owns an archive
     ledger can hold a record from a write the host half of a composite sink
     did not confirm; a plain sink appends atomically, so the scope is a no-op
-    for it (W2 P7 review round 7).
+    for it.
     """
     scope = getattr(trace, "rollback_scope", None)
     if scope is None:
@@ -255,7 +252,7 @@ def decision_record_lost(trace: ContractEventSink | None, before: int | None) ->
     A caller captures :func:`trace_record_count` immediately before a decision
     write. A failure that leaves the count unchanged means the archive ledger
     never received the decision, so the run's decision set is not provably
-    complete and finalization must refuse (W2 P7 review round 17). A ``None``
+    complete and finalization must refuse. A ``None``
     count (a sink that owns no archive ledger) returns ``False``: no archive
     exists whose completeness could be in question.
     """
@@ -483,8 +480,8 @@ class ContractTrace:
         The rollback machinery uses this to drop only the provisional records
         a failed write appended. A record a reentrant decision enforced after
         it is preserved and renumbered, so rolling back a provisional write
-        can never erase a decision the runtime committed (W2 P7 review round
-        8). Out-of-range indices are ignored; deleting in descending order
+        can never erase a decision the runtime committed. Out-of-range indices are ignored;
+        deleting in descending order
         keeps the remaining indices valid.
         """
         for index in sorted(set(indices), reverse=True):
@@ -512,10 +509,10 @@ class ContractTrace:
         must write a record before the state transition it describes wraps
         the write in this scope, so a failed write (including the host half
         of a composite sink) cannot leave a record certifying a decision that
-        was aborted before it took effect (W2 P7 review round 7). Only the
+        was aborted before it took effect. Only the
         record appended by the enclosed write is removed: a reentrant decision
         that enforced and recorded its own decision after it is preserved and
-        renumbered (W2 P7 review round 8).
+        renumbered.
         """
         start = len(self._records)
         try:
@@ -932,8 +929,8 @@ def _check_values(where: str, record: dict[str, Any]) -> list[str]:
         # A required field explicitly set to null satisfies the presence check
         # but violates the dedicated annotation schema, which types every
         # required field. The shared validator must reject it so the ledger,
-        # the writer, and the archive verifier agree with the schema (review
-        # round 1). A field that is merely missing is reported once, by
+        # the writer, and the archive verifier agree with the schema. A field that is merely
+        # missing is reported once, by
         # ``_check_record``.
         return field in required and field in record and record[field] is None
 
@@ -996,7 +993,7 @@ def _check_values(where: str, record: dict[str, Any]) -> list[str]:
         elif diagnostic is not None:
             # An admitted commit states that the evidence was accepted; a
             # diagnostic would contradict that decision, so the validator and
-            # the dedicated schema reject the combination (review round 20).
+            # the dedicated schema reject the combination.
             found.append(f"{where}: an admitted commit must not name a diagnostic")
     elif kind == KIND_EFFECT_DESCRIPTOR:
         outcome = record.get("outcome")
@@ -1021,7 +1018,7 @@ def _check_values(where: str, record: dict[str, Any]) -> list[str]:
             # binds to, so it must identify the effect it prepared: the
             # EffectId, the resolved profile, and the canonical arguments. A
             # prepared descriptor with none of these cannot be bound to
-            # anything and must not verify (W2 P7 review round 19).
+            # anything and must not verify.
             if record.get("effect_id") is None:
                 found.append(f"{where}: a prepared descriptor must name its effect id")
             if record.get("profile_id") is None:
@@ -1095,8 +1092,7 @@ def _check_values(where: str, record: dict[str, Any]) -> list[str]:
             if record.get("effect_id") is None:
                 found.append(f"{where}: a consumed permit must name its effect id")
             # A consumed dispatch is not a denial: a denial diagnostic or a
-            # comparison field would contradict the outcome (W2 P7 review
-            # round 19).
+            # comparison field would contradict the outcome.
             if diagnostic is not None:
                 found.append(f"{where}: a consumed permit must not carry a diagnostic")
             found.extend(
@@ -1163,14 +1159,14 @@ def _check_values(where: str, record: dict[str, Any]) -> list[str]:
 def _path_problem(where: str, field: str, value: object) -> str | None:
     """Return a problem when a recorded path is not a relative workspace path.
 
-    Contract records carry only ``ew1``-normalized workspace-relative paths:
-    the effect descriptor's ``path``/``normalized_args.path`` and the
-    publication ``destination``. The ledger is a redacted proof surface, so an
-    unnormalized or absolute path (for example ``/var/private/file``) must be
-    refused at the projection boundary instead of being recorded in cleartext
-    (W2 P7 review round 11). The rule is exactly the frozen ``nm1`` path rule
-    the runtime canonicalizers use, so a record the runtime could not have
-    produced is not accepted from a hand-built ledger either.
+        Contract records carry only ``ew1``-normalized workspace-relative paths:
+        the effect descriptor's ``path``/``normalized_args.path`` and the
+        publication ``destination``. The ledger is a redacted proof surface, so an
+        unnormalized or absolute path (for example ``/var/private/file``) must be
+        refused at the projection boundary instead of being recorded in cleartext
+    . The rule is exactly the frozen ``nm1`` path rule
+        the runtime canonicalizers use, so a record the runtime could not have
+        produced is not accepted from a hand-built ledger either.
     """
     if not isinstance(value, str) or not value:
         return f"{where}: {field} must be a non-empty string"

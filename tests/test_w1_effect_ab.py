@@ -1,6 +1,6 @@
 """W1 P5: exact ``fs.write`` effect descriptors and one-dispatch permits (spec §8.5).
 
-Controls from ``docs/submission/w1/execution-plan.md`` §P5:
+Cases covered:
 
 1. confirm descriptor A -> dispatch A: succeeds;
 2. confirm A -> dispatch B by changed path: ``NIR-EC015``;
@@ -471,8 +471,7 @@ def test_failing_trace_sink_cannot_replace_an_effect_denial(tmp_path: Path) -> N
     """A sink failure while recording a denied descriptor keeps the denial.
 
     ``_prepare`` constructs the ``NIR-EC015`` denial before ``prepare`` traces
-    the denied descriptor, so the trace failure becomes a note (review round
-    12).
+    the denied descriptor, so the trace failure becomes a note.
     """
     root = _workspace(tmp_path)
     mediator = _sink_mediator(root, _FailingDescriptorSink(run_id="run-1", ir_sha256=IR_SHA256))

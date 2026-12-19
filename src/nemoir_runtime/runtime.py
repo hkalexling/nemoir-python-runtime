@@ -667,8 +667,8 @@ class _ClassState:
     verdict_value: object = None
     # The subject version of the most recently invalidated evidence. A stale
     # denial names it as the expected version so the denial and its trace
-    # record show what the commit would have needed (spec §8.4; review round
-    # 11). Cleared when a fresh verification restores the class.
+    # record show what the commit would have needed. Cleared when a fresh verification restores the
+    # class.
     last_subject_version: str | None = None
 
 
@@ -713,7 +713,7 @@ class _CompositeContractSink:
 
     The runtime-owned archive ledger is written first: the host sink is an
     optional observer, so a host failure can never remove a decision the
-    runtime already enforced from the archive (review round 3). The method
+    runtime already enforced from the archive. The method
     bodies forward the exact keyword arguments the protocol declares; the
     archive ledger re-validates every field it stores, so a forwarded value
     cannot become a malformed record silently.
@@ -743,9 +743,9 @@ class _CompositeContractSink:
         The archive half of this sink is written before the host half, so a
         host failure would otherwise leave the archive certifying a decision
         the caller aborted. Delegating to the archive ledger lets a
-        trace-before-write caller roll only that record back (W2 P7 review
-        round 7); a reentrant decision the host enforced keeps its own
-        record (review round 8). A record written after its decision was
+        trace-before-write caller roll only that record back; a reentrant decision the host
+        enforced keeps its own
+        record. A record written after its decision was
         enforced is outside any such scope and is kept even if the host
         fails.
         """
@@ -815,7 +815,7 @@ class _ReentrancyGuard:
     scope can then attribute its own record exactly: without the guard, a
     reentrant decision could append its record before the outer write
     appended its own (or after the outer write failed), and the provisional
-    rollback could erase an enforced record (W2 P7 review rounds 8-9).
+    rollback could erase an enforced record.
     Refusal happens before the reentrant write appends a record or moves any
     state, so the run fails closed with a controlled error and nothing
     partial is left behind.
@@ -965,15 +965,15 @@ class ContractEnforcement:
         require_trace_identity(trace, run_id=run_id, ir_sha256=contract.ir_sha256)
         # The archive ledger is a separate identity-checked component: it is
         # what the runtime projects, even when a host sink also observes the
-        # decisions (review round 3).
+        # decisions.
         require_trace_identity(archive_trace, run_id=run_id, ir_sha256=contract.ir_sha256)
         # One run-scoped guard wraps every trace write the enforcement, store,
         # and mediators make, so a host sink or trace subclass that calls back
         # into the boundary from inside a write is refused before it can
-        # append a record or move state (W2 P7 review round 9). The raw
+        # append a record or move state. The raw
         # archive ledger stays available for projection, and a directly
         # supplied ``ContractTrace`` is retained for :attr:`ledger` rather
-        # than being hidden behind the guard (review round 10).
+        # than being hidden behind the guard.
         supplied_ledger = trace if isinstance(trace, ContractTrace) else None
         if trace is not None:
             trace = _ReentrancyGuard(trace)
@@ -999,7 +999,7 @@ class ContractEnforcement:
             stage.stage_id: stage for stage in contract.stages
         }
         # The validated, normalised ``preserves`` of every stage: the only
-        # value the preserves check reads (review F5).
+        # value the preserves check reads.
         self._preserves: dict[str, tuple[str, ...]] = {
             stage.stage_id: _normalized_preserves(stage) for stage in contract.stages
         }
@@ -1019,14 +1019,14 @@ class ContractEnforcement:
         # The commit stage that wrote each admission. Publication is bound to
         # the stage that admitted the class: a second commit stage in the same
         # run must not publish an admission it did not make, even when it
-        # declares the same class (review round 16).
+        # declares the same class.
         self._admission_stages: dict[str, str] = {}
         # Exceptions the runtime itself raised at its own boundaries, keyed by
         # identity and holding the exception object (so a recycled ``id``
         # cannot alias). The terminal record trusts a diagnostic or outcome
         # effect record only from an entry here; the public contract exception
         # types are constructible by a stage handler, so the type alone is
-        # never proof of ownership (review round 8).
+        # never proof of ownership.
         self._runtime_origins: dict[int, tuple[BaseException, str, object | None]] = {}
         # Verifier entries that have not completed yet, keyed by class. A
         # completion must match and consume its entry, so the public boundary
@@ -1045,7 +1045,7 @@ class ContractEnforcement:
         # suppressed (a denial kept authoritative over a failed record write)
         # marks the archive incomplete when the record did not land; the run
         # then refuses finalization instead of writing an archive missing an
-        # enforced denial (W2 P7 review round 17). The same callback is
+        # enforced denial. The same callback is
         # passed to the store and both mediators.
         self._on_lost_decision = on_lost_decision
         self._trace = trace
@@ -1066,7 +1066,7 @@ class ContractEnforcement:
         # once from the validated host config, and ``resolve_live_commit`` has
         # no per-call root override, so the live equality check can never be
         # pointed at a decoy root while the configured trusted root changed
-        # (W2 P9 review round 2).
+        #
         live_subjects = (
             {
                 provider.provider_id: LiveSubject(
@@ -1129,7 +1129,7 @@ class ContractEnforcement:
 
         Noting happens at the raise site, not around a call boundary that may
         invoke a user-supplied trace sink: a sink exception of the same public
-        type is not runtime-owned and is never certified (review round 9).
+        type is not runtime-owned and is never certified.
         """
         denial = ContractDeniedError(diagnostic, message, **fields)
         self._note_runtime_origin(denial)
@@ -1163,7 +1163,7 @@ class ContractEnforcement:
         enforcement without an archive ledger falls back to a canonical trace
         sink, preserving the W1 ledger behavior. The fallback is the raw
         ledger the caller supplied, not the reentrancy-guarded wrapper that
-        now carries the trace writes (review round 10).
+        now carries the trace writes.
         """
         if self._archive_trace is not None:
             return self._archive_trace
@@ -1220,7 +1220,7 @@ class ContractEnforcement:
                 # The class becomes dirty only after this write returns, so a
                 # failed write (including the host half of a composite sink)
                 # must not leave an archive record for an invalidation that
-                # never took effect (W2 P7 review round 7).
+                # never took effect.
                 with rollback_scope(self._trace):
                     self._trace.invalidation(
                         class_id=class_id,
@@ -1449,7 +1449,7 @@ class ContractEnforcement:
         Returns the digest, or an :class:`_Undigestable` describing why the
         subject cannot be digested. The caller compares every preserved class
         first and only then clears and records all affected classes, so one
-        undigestable class cannot hide a change to another (review F1).
+        undigestable class cannot hide a change to another.
         """
         provider = self._providers.get(class_id)
         if provider is None or self._host_config is None:
@@ -1734,12 +1734,12 @@ class ContractEnforcement:
             diagnostic = "NIR-EC014"
             # A stale class still names the version its last accepted evidence
             # carried, so the denial reports the comparison the commit needed
-            # (spec §8.4; review round 11). A never-verified class has none.
+            # A never-verified class has none.
             expected_version = state.last_subject_version if state is not None and stale else None
             # Construct the denial before recording the decision: a trace-sink
             # failure while recording must not replace the denial the runtime
             # decided on, or the run would terminate with no terminal record
-            # (review round 11).
+            #
             denial = self._denial(
                 diagnostic,
                 msg,
@@ -1926,7 +1926,7 @@ class ContractEnforcement:
         records are rolled back on failure: a reentrant decision the host
         enforced while a write was in flight (for example an invalidation,
         or the denial that then aborts the batch) keeps its record and the
-        ledger is renumbered around it (W2 P7 review round 8). A host-only
+        ledger is renumbered around it. A host-only
         sink without a ledger cannot be rolled back; its prefix remains a
         host-side observation only.
         """
@@ -1947,7 +1947,7 @@ class ContractEnforcement:
         # is captured before the call: the admitted record lands at that
         # index, while any reentrant record lands after it and is preserved.
         # A denial appended by ``record_admitted`` is not an admitted record
-        # and is kept (review round 8).
+        # and is kept.
         provisional: list[int] = []
         current: int | None = None
         try:
@@ -1978,8 +1978,7 @@ class ContractEnforcement:
         for class_id, item in prepared.items():
             self._admissions[class_id] = item.slot.subject_version
             # The admitting stage is part of the admission state: only this
-            # stage's declared publication may consume the slot (review round
-            # 16).
+            # stage's declared publication may consume the slot.
             self._admission_stages[class_id] = commit_stage
             if item.slot.snapshot_handle is not None:
                 # Keep the opaque token private: the publication mediator reads
@@ -2018,7 +2017,7 @@ class ContractEnforcement:
             # Admission is bound to the stage that made it. The generated run
             # loop always admits and publishes the current stage, but the
             # public boundary must not let a second commit stage publish an
-            # admission it did not make (review round 16).
+            # admission it did not make.
             msg = (
                 f"stage '{stage_id}' cannot publish class '{class_id}': the class "
                 f"was admitted by stage '{admitting_stage}'"
@@ -2063,7 +2062,7 @@ class ContractEnforcement:
         a host-sink failure cannot drop a later class's error decision. A
         class whose error decision did not reach the archive ledger leaves the
         decision set incomplete, and the caller must refuse archive
-        finalization (W2 P7 review round 15). Returns ``True`` when every
+        finalization. Returns ``True`` when every
         error decision reached the trace sink (or there is no sink).
         ``note_on`` marks an already-authoritative failure: each lost write
         becomes a note on it instead of an exception out of this boundary;
@@ -2085,7 +2084,7 @@ class ContractEnforcement:
                 )
             except BaseException as trace_exc:
                 # Cancellation must not drop the later classes' decisions
-                # either (W2 P7 review round 14's rule).
+                # either.
                 failures.append(trace_exc)
                 if before is not None and trace_record_count(self._trace) == before:
                     # The archive ledger did not append the error decision, so
@@ -2164,7 +2163,7 @@ class ContractEnforcement:
         represented by a runtime-owned exception (a denial): a trace-sink
         failure must not replace that decision and drop its terminal record,
         so the lost write becomes a note on the exception instead of an
-        exception out of the boundary (review round 11). Without ``note_on``
+        exception out of the boundary. Without ``note_on``
         the failure propagates and the decision is not committed.
         """
         if self._trace is None:
@@ -2190,7 +2189,7 @@ class ContractEnforcement:
             # The denial stays authoritative, but a record the archive ledger
             # did not receive leaves the decision set incomplete: the run must
             # refuse finalization rather than write an archive that omits an
-            # enforced denial (W2 P7 review round 17).
+            # enforced denial.
             if decision_record_lost(self._trace, before):
                 self._mark_lost_decision()
             note_on.add_note(f"contract trace decision write failed: {trace_exc!r}")
@@ -2488,7 +2487,7 @@ def _normalized_preserves(stage_spec: ContractStageSpec) -> tuple[str, ...]:
     others. Anything other than an exact ``tuple`` of non-empty exact ``str``
     is refused: a ``tuple`` subclass could, for example, be falsy while
     carrying classes, which would switch the run-time check off while the
-    loader's role comparison still matched (review F5).
+    loader's role comparison still matched.
     """
     value: object = stage_spec.preserves
     if type(value) is not tuple:
@@ -2772,7 +2771,7 @@ def _validate_contract_roles(contract: ContractSpec, manifest: WorkflowManifest)
             # declared write could never be materialized. The compiler
             # refuses the shape (`NIR-EC019`); re-check it here so a
             # hand-built artifact cannot publish and then fail output
-            # validation after the external effect (review round 11).
+            # validation after the external effect.
             msg = (
                 f"NIR-EC019 publication stage '{stage.id}' declares outputs; "
                 "fs.publish_snapshot produces no stage output"
@@ -2877,7 +2876,7 @@ def _validate_stage_operation(stage_spec: ContractStageSpec, *, version_bound: b
     # The destination is a single-line ``path`` literal normalized under the
     # trusted workspace root. The mediator re-checks it before writing, but a
     # malformed intrinsic must fail closed at construction rather than after
-    # admission (review round 16): the compiler's static validation already
+    # admission: the compiler's static validation already
     # rejects it as ``NIR-EC019``.
     destination = _publish_destination(stage_spec.publish.path)
     try:
@@ -3082,13 +3081,13 @@ class DeterministicStageExecutor:
 def _set_terminal_result(exc: BaseException, result: CommitResult | None) -> None:
     """Write the runtime-owned terminal record onto a failed run.
 
-    ``commit_result`` is a runtime-owned channel on a failed run: the runtime
-    attaches its own record when it has one and clears any attribute a
-    handler or finalization failure supplied when it does not, so an
-    untrusted value can never reach the caller. An exception type that
-    refuses the attribute could not have carried a forged one either, so a
-    refused write is ignored rather than masking the original failure
-    (review round 15).
+        ``commit_result`` is a runtime-owned channel on a failed run: the runtime
+        attaches its own record when it has one and clears any attribute a
+        handler or finalization failure supplied when it does not, so an
+        untrusted value can never reach the caller. An exception type that
+        refuses the attribute could not have carried a forged one either, so a
+        refused write is ignored rather than masking the original failure
+    .
     """
     with contextlib.suppress(AttributeError):
         cast("Any", exc).commit_result = result
@@ -3105,7 +3104,7 @@ def _attach_terminal_result(exc: BaseException, result: WorkflowResult | None) -
     and the publication result. The run's own record always wins over any
     ``commit_result`` attribute the finalization exception carries; a run
     whose terminal result has no contract record clears the attribute
-    instead (review rounds 8 and 15).
+    instead.
     """
     _set_terminal_result(exc, None if result is None else result.commit_result)
 
@@ -3219,7 +3218,7 @@ class WorkflowRuntime:
         # artifact (or a contract without a publication role) must still
         # provide a registered handler like any other capability, otherwise
         # the reserved name would silently bypass the tool requirement
-        # (review round 5).
+        #
         publication_declared = contract is not None and any(
             stage_spec.publish is not None for stage_spec in contract.stages
         )
@@ -3424,7 +3423,7 @@ class WorkflowRuntime:
             # close it here or the store leaks its scratch directory. The run
             # never started, so it has no terminal record: a ``commit_result``
             # attribute on the setup failure is cleared like any other
-            # untrusted value (review round 15).
+            # untrusted value.
             _set_terminal_result(exc, None)
             if contract_run is not None:
                 contract_run.close()
@@ -3434,7 +3433,7 @@ class WorkflowRuntime:
         finalized = False
         # The terminal result emitted by ``run_completed``; a recorder or
         # archive finalization failure after that point must still carry it
-        # on the raised exception (review round 5).
+        # on the raised exception.
         terminal_result: WorkflowResult | None = None
         # Per-iteration state the error handler reads: non-empty
         # ``admitted_slots`` proves admission succeeded before a failure (so
@@ -3666,7 +3665,7 @@ class WorkflowRuntime:
                 # all on a pre-admission fall-through — instead of the forged
                 # value. Clearing first also covers a runtime without a
                 # contract, which has no terminal-record channel at all
-                # (review rounds 7 and 15).
+                #
                 _set_terminal_result(exc, None)
                 if contract_run is not None:
                     # Only an exception the runtime noted at one of its own
@@ -3674,7 +3673,7 @@ class WorkflowRuntime:
                     # effect record. The contract exception types are public,
                     # so a handler can raise one of its own; the run-owned
                     # registry entry — never the type or its attributes — is
-                    # the ownership proof (review round 8).
+                    # the ownership proof.
                     origin = contract_run.runtime_origin(exc)
                     if admitted_slots:
                         # Admission already succeeded, so the failure cannot be
@@ -3714,7 +3713,7 @@ class WorkflowRuntime:
                             # archive ledger: the decision set is not provably
                             # complete, so finalization must refuse rather than
                             # write an archive missing an enforced decision
-                            # (W2 P7 review round 15). The lost writes are
+                            # The lost writes are
                             # already noted on the authoritative failure.
                             rec.mark_contract_records_incomplete()
                     elif isinstance(exc, ContractDeniedError) and origin is not None:
@@ -3733,7 +3732,7 @@ class WorkflowRuntime:
                 except Exception as rec_exc:
                     # A recorder write failure must not replace the original
                     # failure and its terminal record; surface the lost write
-                    # as a note instead (review rounds 7-8).
+                    # as a note instead.
                     exc.add_note(f"recorder run-error write failed: {rec_exc!r}")
                 try:
                     await emitter.emit(
@@ -3744,12 +3743,11 @@ class WorkflowRuntime:
                 except Exception as emit_exc:
                     # A failing event sink is reported as a note; the original
                     # failure and its terminal record stay authoritative
-                    # (review round 8).
+                    #
                     exc.add_note(f"run_failed event emission failed: {emit_exc!r}")
                 try:
                     # A blocked finalization is loud as a note, never as a
-                    # replacement that would drop the terminal record (review
-                    # round 8).
+                    # replacement that would drop the terminal record.
                     self._project_contract_records(contract_run, rec)
                     rec.finish_run("failed")
                 except Exception as finalize_exc:
@@ -3762,7 +3760,7 @@ class WorkflowRuntime:
                 # Cancellation (or interpreter shutdown): finalize as interrupted
                 # without emitting a live event, and never mask the original.
                 # The run has no terminal record, so a handler-supplied
-                # ``commit_result`` attribute is cleared (review round 15).
+                # ``commit_result`` attribute is cleared.
                 _set_terminal_result(exc, None)
                 with contextlib.suppress(Exception):
                     self._project_contract_records(contract_run, rec)
@@ -3971,7 +3969,7 @@ class WorkflowRuntime:
             host_trace = self._contract_trace_factory(run_id)
         # The archive owns its own canonical ledger independently of any host
         # sink, so a traced contract run can never produce an archive with no
-        # contract decisions (review round 3).
+        # contract decisions.
         archive_trace: ContractTrace | None = (
             ContractTrace(run_id=run_id, ir_sha256=self._contract.ir_sha256)
             if isinstance(recorder, TraceRecorder)
@@ -4219,20 +4217,20 @@ class WorkflowRuntime:
     ) -> None:
         """Record the external outcome for every consumed permit.
 
-        A consumed permit must always end with an ``effect_result`` record, or
-        the archive cannot tell a failed handler from a handler that never ran
-        (review round 5). Every permit is attempted even when an earlier write
-        fails: aborting the loop left later permits with a ``consumed``
-        dispatch decision and no external outcome, and a composite sink can
-        already have written the earlier outcome to the archive ledger before
-        its host half raised. When the archive ledger did not append a
-        permit's outcome, the run's archive is marked incomplete so
-        ``finish_run`` refuses to finalize a decision set that may be missing
-        an outcome (W2 P7 review round 13).
+                A consumed permit must always end with an ``effect_result`` record, or
+                the archive cannot tell a failed handler from a handler that never ran
+        . Every permit is attempted even when an earlier write
+                fails: aborting the loop left later permits with a ``consumed``
+                dispatch decision and no external outcome, and a composite sink can
+                already have written the earlier outcome to the archive ledger before
+                its host half raised. When the archive ledger did not append a
+                permit's outcome, the run's archive is marked incomplete so
+                ``finish_run`` refuses to finalize a decision set that may be missing
+                an outcome.
 
-        ``note_on`` marks an already-authoritative failure: a trace write
-        failure then becomes a note on it instead of replacing it, while a
-        success-path write failure still fails the run closed.
+                ``note_on`` marks an already-authoritative failure: a trace write
+                failure then becomes a note on it instead of replacing it, while a
+                success-path write failure still fails the run closed.
         """
         if not permits or effects is None:
             return
@@ -4252,7 +4250,7 @@ class WorkflowRuntime:
                 # ``BaseException`` (cancellation, interpreter shutdown) must
                 # not abort the loop either: the remaining permits still need
                 # their outcomes, or the archive must refuse to finalize
-                # (W2 P7 review round 14).
+                #
                 failures.append(trace_exc)
                 if (
                     before is not None
@@ -4494,7 +4492,7 @@ class WorkflowRuntime:
                             # just the prepared descriptor (spec §8.7). The
                             # denial is constructed first so a failed record
                             # write stays a note on it and the archive refuses
-                            # finalization (review round 18).
+                            # finalization.
                             effects.confirmation_denied(
                                 prepared, reason="user_declined", note_on=denial
                             )
@@ -4581,7 +4579,7 @@ class WorkflowRuntime:
             # ``consume`` marked it consumed and then failed while recording
             # the dispatch decision — still gets a distinct ``not_dispatched``
             # outcome, and the original failure stays authoritative
-            # (review round 6).
+            #
             self._record_permit_outcomes(
                 [pair for pair in pending_permits if pair[0].consumed],
                 effects,
@@ -4640,7 +4638,7 @@ class WorkflowRuntime:
             # the original failure, whose denial/error record stays
             # authoritative (mirrors the denial trace convention). The outcome
             # is known the moment the handler raises, and a later recorder
-            # failure must not be able to drop it (review round 3).
+            # failure must not be able to drop it.
             self._record_permit_outcomes(
                 pending_permits,
                 effects,
@@ -4655,7 +4653,7 @@ class WorkflowRuntime:
             except Exception as rec_exc:
                 # The handler error is the run's authoritative failure; a
                 # recorder failure is secondary and must not replace it
-                # (review round 3).
+                #
                 exc.add_note(f"recorder tool-error write failed: {rec_exc!r}")
             try:
                 await emitter.emit(
@@ -4677,8 +4675,7 @@ class WorkflowRuntime:
             # The handler was dispatched and then the run was cancelled or
             # otherwise interrupted: its outcome is failed with the stable
             # error category, never ``not_dispatched``. The outcome is
-            # recorded without replacing the original exception (review
-            # round 6).
+            # recorded without replacing the original exception.
             taxonomy = tool_error_taxonomy(exc)
             self._record_permit_outcomes(
                 pending_permits,
@@ -4712,7 +4709,7 @@ class WorkflowRuntime:
         # cannot read ``consumed`` as handler success (spec §8.7). The handler
         # has already returned, so the outcome is known: record it before the
         # generic tool-result event, because a later recorder failure must not
-        # be able to drop an external success from the archive (review round 1).
+        # be able to drop an external success from the archive.
         self._record_permit_outcomes(
             pending_permits,
             effects,
@@ -5716,7 +5713,7 @@ def _safe_result_preview(value: Any) -> str | None:
     return str(type(value).__name__)
 
 
-# -- manifest-versus-IR binding (review 2, N2/B1) ------------------------------
+# -- manifest-versus-IR binding  ------------------------------
 #
 # The generated ``_manifest.py`` is a literal transcription of the hashed
 # ``workflow.json``. ``verify_manifest_matches_ir`` rebuilds that transcription
@@ -5985,7 +5982,7 @@ def verify_manifest_matches_ir(
 
 
 def _is_verifier_stage(contract: ContractSpec | None, stage_id: str) -> bool:
-    """Whether ``stage_id`` is a contract ``@verifier`` (review 2, N3/B2).
+    """Whether ``stage_id`` is a contract ``@verifier`` .
 
     Its official tools then never take a working directory from the workflow
     input ``cwd`` (see ``ToolContext.verifier_stage``).

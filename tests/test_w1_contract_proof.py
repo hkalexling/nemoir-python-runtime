@@ -1,6 +1,6 @@
 """W1 P6: one contract proof bound to the frozen IR hash (spec §§8.2-8.3, 8.7).
 
-Controls from ``docs/submission/w1/execution-plan.md`` §P6:
+Cases covered:
 
 | Case | Expected result |
 |---|---|

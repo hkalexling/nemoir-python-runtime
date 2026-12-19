@@ -1,4 +1,4 @@
-"""Review 2 fixes at the runtime boundary (N2/B1, N3/B2), built from the reviewer's probes.
+"""Runtime boundary regression tests.
 
 - N2/B1 (probes P4b, P4d): the generated ``_load_contract`` decides whether a
   package is contract-bearing from ``workflow.json`` and a compiler-set flag in

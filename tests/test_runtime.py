@@ -725,7 +725,7 @@ async def test_concurrent_runs_do_not_leak_metadata() -> None:
 
 
 # ------------------------------------------------------------------
-# Manifest construction validation tests (Review Comment 3)
+# Manifest construction validation tests
 # ------------------------------------------------------------------
 
 

@@ -9,8 +9,7 @@ with RFC 8785 before hashing.
 The generated runtime, never model or verifier code, creates snapshots. This
 module is the Python side of the shared identity implementation (the Rust
 counterpart lives in ``compiler/crates/nemoir-ir/src/nm1.rs``); both must
-reproduce the frozen vectors in
-``docs/submission/fixtures/nm1-golden-vectors.json`` byte-for-byte.
+reproduce the vendored golden vectors byte-for-byte.
 
 Snapshot capture (:func:`capture_source_tree`) reads each file once with
 ``O_NOFOLLOW`` and keeps the exact bytes it hashed, so the subject version and

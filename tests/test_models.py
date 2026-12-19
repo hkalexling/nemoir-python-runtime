@@ -941,7 +941,7 @@ def test_tool_result_fallback_str() -> None:
 
 
 # ------------------------------------------------------------------
-# LiteLLM stream normalization (Phase 5 review Medium-2 + Medium-C3)
+# LiteLLM stream normalization
 # ------------------------------------------------------------------
 
 

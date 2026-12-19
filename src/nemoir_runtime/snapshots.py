@@ -1,8 +1,7 @@
 """Run-scoped subject snapshots, verifier evidence, and commit admission.
 
-Design freeze: ``docs/submission/execution-contract-spec.md`` §§8.2-8.3 (meta
-repository). This is the W1 P4 proof slice of the version-bound runtime: it
-proves that a protected commit can consume only the opaque snapshot handle
+The version-bound runtime ensures that a protected commit can consume only the opaque snapshot
+handle
 named by current verifier evidence.
 
 The module owns four runtime objects and nothing else:
@@ -28,8 +27,8 @@ exact committed-object identity; a mutation between the check and the
 external effect is outside the claim (spec §8.3). An optional
 :class:`~nemoir_runtime.contract_trace.ContractEventSink` receives the
 store's own decisions (snapshot creation or failure, evidence creation, and
-commit admission/denial) as redacted records for the W1 P6 proof; W2 projects
-those families into the released trace archive per spec §8.7.
+commit admission/denial) as redacted records, which can be projected into a
+trace archive.
 """
 
 from __future__ import annotations
@@ -199,7 +198,7 @@ class LiveSubject:
     root. The binding is store construction input — trusted host configuration
     — so there is no per-call root override: a direct store caller cannot
     point the live equality check at a decoy root while the configured
-    trusted root has changed (W2 P9 review round 2).
+    trusted root has changed.
     """
 
     provider: SubjectProvider
@@ -301,19 +300,19 @@ class SnapshotStore:
         # accepts a token from this map and consumes it on success, so a
         # caller-constructed ``CommitAdmission`` cannot record an admitted
         # decision without the store's own resolve (and, for live admission,
-        # the live equality check) having run (W2 P9 review round 1).
+        # the live equality check) having run.
         self._issued_admissions: dict[int, tuple[CommitAdmission, str]] = {}
         self._closed = False
         # The owning ``ContractEnforcement`` installs this callback so a
         # denial this store raises is noted on the run-owned origin registry
         # the run loop consults for a terminal record. A trace-sink exception
         # of the same public type never passes through ``_denial`` and is
-        # never certified (review round 9).
+        # never certified.
         self._on_contract_error = on_contract_error
         # The run installs this callback so a suppressed lost denial write
         # marks the archive incomplete when the record did not land; the run
         # then refuses finalization instead of writing an archive missing an
-        # enforced denial (W2 P7 review round 17).
+        # enforced denial.
         self._on_lost_decision = on_lost_decision
 
     def _mark_lost_decision(self) -> None:
@@ -339,7 +338,7 @@ class SnapshotStore:
 
         The run loop attaches a terminal record only for a denial the runtime
         itself raised; a trace-sink exception of the same public type is not
-        runtime-owned and never passes through here (review round 9).
+        runtime-owned and never passes through here.
         """
         denial = ContractDeniedError(diagnostic, message, **fields)
         if self._on_contract_error is not None:
@@ -376,7 +375,7 @@ class SnapshotStore:
         except Nm1Error as exc:
             # Construct the denial before recording the failure: a trace-sink
             # failure while recording must not replace the snapshot denial the
-            # store enforced (review round 12).
+            # store enforced.
             denial = self._denial(
                 exc.diagnostic,
                 exc.message,
@@ -401,14 +400,12 @@ class SnapshotStore:
             contents=MappingProxyType(contents),
         )
         handle = SnapshotHandle()
-        # Trace before committing store state (spec §8.3.1 step 2, review
-        # round 15): a trace-sink failure must fail the run closed before the
-        # snapshot is stored, matching the admission path's record-then-write
+        # Trace before committing store state: a trace-sink failure must fail the run closed before
+        # the snapshot is stored, matching the admission path's record-then-write
         # order. The store writes below cannot fail, so a recorded trace event
         # always names a stored snapshot. The scope rolls the archive record
         # back out of a composite sink when its host half fails, so the
-        # archive cannot certify a snapshot the store never took (W2 P7
-        # review round 7).
+        # archive cannot certify a snapshot the store never took.
         self._trace_subject_snapshot(record)
         self._records[handle] = record
         self._canonicalizers[record.class_id] = record.canonicalizer_version
@@ -443,8 +440,8 @@ class SnapshotStore:
             return self._materialize(record)
         except OSError as exc:
             msg = f"snapshot materialization for class '{record.class_id}' failed: {exc}"
-            # Construct the denial before recording the failure (review round
-            # 12): a trace-sink failure must not replace the materialization
+            # Construct the denial before recording the failure: a trace-sink failure must not
+            # replace the materialization
             # denial.
             denial = self._denial(
                 _DIAGNOSTIC_SNAPSHOT_FAILURE,
@@ -575,10 +572,9 @@ class SnapshotStore:
             # the denial the store enforced: the run loop attaches a terminal
             # ``denied`` record only for the runtime's own denial, so a
             # replacement would terminate the run with no terminal record
-            # (review round 11). The lost write becomes a note; when the
+            # The lost write becomes a note; when the
             # archive ledger did not receive the record, finalization is
-            # refused so the archive cannot omit an enforced denial (review
-            # round 17).
+            # refused so the archive cannot omit an enforced denial.
             before = trace_record_count(self._trace)
             try:
                 self._trace_commit_decision(
@@ -744,9 +740,9 @@ class SnapshotStore:
             # decision in the ledger, not only the admitted decisions that
             # follow a successful record, and its comparison fields are
             # attributable to this run and IR like ``resolve_commit``'s. A
-            # trace-sink failure must not replace the denial (review round
-            # 11); it is noted on the denial instead, and a record the archive
-            # ledger did not receive refuses finalization (review round 17).
+            # trace-sink failure must not replace the denial; it is noted on the denial instead,
+            # and a record the archive
+            # ledger did not receive refuses finalization.
             before = trace_record_count(self._trace)
             try:
                 self._trace_commit_decision(
@@ -815,7 +811,7 @@ class SnapshotStore:
             # The store is the admission authority, so its live check must
             # scan the trusted root it was constructed with. A class without a
             # bound live subject has no trusted root to check and is refused
-            # rather than accepting a caller-supplied one (review round 2).
+            # rather than accepting a caller-supplied one.
             msg = (
                 f"class '{class_id}' has no trusted live subject bound in this "
                 "store; live admission requires trusted host configuration"
@@ -1035,12 +1031,12 @@ class SnapshotStore:
             snapshot_handle=snapshot_handle,
             _result_field_bytes=MappingProxyType(field_bytes),
         )
-        # Trace before committing evidence (spec §8.3.1 step 2, review round
-        # 15): a trace-sink failure leaves no accepted evidence for the class,
+        # Trace before committing evidence: a trace-sink failure leaves no accepted evidence for
+        # the class,
         # matching the admission path's record-then-write order. The scope
         # rolls the archive record back out of a composite sink when its host
         # half fails, so the archive cannot certify evidence the store never
-        # accepted (W2 P7 review round 7).
+        # accepted.
         if self._trace is not None:
             with rollback_scope(self._trace):
                 self._trace.verifier_evidence(
@@ -1087,9 +1083,9 @@ class SnapshotStore:
         ``note_on`` is set when this write records a failure already
         represented by a runtime-owned denial: a trace-sink failure must not
         replace the denial and drop its terminal record, so the lost write
-        becomes a note on the denial instead (review round 12). A write the
+        becomes a note on the denial instead. A write the
         archive ledger did not receive marks the archive incomplete so
-        finalization refuses to omit the enforced failure (review round 17).
+        finalization refuses to omit the enforced failure.
         """
         if self._trace is None:
             return

@@ -1,8 +1,6 @@
 """Exact-effect descriptors and one-dispatch permits (spec §8.5).
 
-Design freeze: ``docs/submission/execution-contract-spec.md`` §8.5 (meta
-repository). This is the W1 P5 proof slice of the version-bound runtime: it
-proves that a boolean confirmation cannot authorize a different mediated
+The version-bound runtime ensures that a boolean confirmation cannot authorize a different mediated
 dispatch than the concrete ``fs.write`` effect it approved.
 
 The module owns the exact-effect path and nothing else:
@@ -14,22 +12,19 @@ The module owns the exact-effect path and nothing else:
   permit only when the descriptor being dispatched is byte-for-byte the
   confirmed one.
 * :class:`EffectContract` is the host configuration that enables descriptor
-  binding. W1 uses it as the stand-in for the compiled ``Policy.confirmation``
-  metadata. W2 P4 now emits that metadata into generated manifests as
-  ``CONTRACT`` (``ContractPolicySpec.confirmation``); P5 wires the generated
-  contract into mediation, and this host-restated object remains the W1
-  compatibility path.
+  binding. Generated manifests can instead provide confirmation metadata in
+  ``ContractPolicySpec.confirmation``; the runtime builds the mediator from
+  that contract and trusted host configuration.
 
 Scope and non-claims (spec §6.3, §8.5): a permit is a one-dispatch equality
 record, not semantic replay resistance; the confirmation UI and the ``ew1``
 canonicalizer are in the TCB; canonicalization is lexical, so symlink-aware
-containment remains a deny-policy and W2-hardening concern; ``os.shell`` has
-no W1 profile. An optional
+containment remains a deny-policy concern; there is no ``os.shell`` effect
+profile. An optional
 :class:`~nemoir_runtime.contract_trace.ContractEventSink` receives the
 mediator's own decisions (descriptor construction, permit issuance, and
-consume/dispatch decisions including denials) as redacted records for the W1
-P6 proof; W2 projects those families into the released trace archive per spec
-§8.7.
+consume/dispatch decisions including denials) as redacted records. These
+records can also be projected into a trace archive.
 """
 
 from __future__ import annotations
@@ -220,13 +215,13 @@ class EffectMediator:
         # registry the run loop consults for a terminal record. Noting happens
         # inside ``_deny`` at the raise site, so neither a handler nor a
         # trace sink raising the same public type passes through here
-        # (review rounds 8-9).
+        #
         self._on_denial = on_denial
         # The run installs this callback so a decision whose trace write is
         # suppressed (a denial kept authoritative over a failed record write)
         # marks the archive incomplete when the record did not land; the run
         # then refuses finalization instead of writing an archive missing an
-        # enforced denial (W2 P7 review round 17).
+        # enforced denial.
         self._on_lost_decision = on_lost_decision
 
     def _mark_lost_decision(self) -> None:
@@ -248,7 +243,7 @@ class EffectMediator:
 
         Noting happens at the raise site, not around a call boundary that may
         invoke a user-supplied trace sink: a sink exception of the same public
-        type is not runtime-owned and is never certified (review round 9).
+        type is not runtime-owned and is never certified.
         """
         denial = ContractDeniedError(
             diagnostic,
@@ -342,11 +337,11 @@ class EffectMediator:
             )
         except ContractDeniedError as exc:
             # A trace-sink failure while recording the denied descriptor must
-            # not replace the denial the mediator enforced (review round 12);
+            # not replace the denial the mediator enforced;
             # the lost write becomes a note on the denial. When the archive
             # ledger did not receive the record, the denial is still
             # authoritative but the archive can no longer prove the decision
-            # set, so finalization is refused (review round 17).
+            # set, so finalization is refused.
             before = trace_record_count(self._trace)
             try:
                 self._trace_descriptor(
@@ -365,7 +360,7 @@ class EffectMediator:
         # The prepared decision is recorded before the descriptor is returned,
         # inside a rollback scope: a failed write — including the host half of
         # a composite sink — must not leave a prepared decision in the archive
-        # for a descriptor the caller never received (review round 20).
+        # for a descriptor the caller never received.
         with rollback_scope(self._trace):
             self._trace_descriptor(
                 stage_id=descriptor.stage_id,
@@ -681,7 +676,7 @@ class EffectMediator:
             # rollback scope: a failed write — including the host half of a
             # composite sink — must not leave a certified approval in the
             # archive for a permit the caller never received, nor an orphan
-            # permit in the store (review round 16).
+            # permit in the store.
             with rollback_scope(self._trace):
                 self._trace.effect_confirmation(
                     policy_id=record.policy_id,
@@ -714,7 +709,7 @@ class EffectMediator:
         failure then becomes a note on it instead of replacing it, and a
         record the archive ledger did not receive marks the archive incomplete
         so finalization refuses rather than writing an archive that omits the
-        confirmation decision (W2 P7 review round 18).
+        confirmation decision.
         """
         if self._trace is None:
             return
@@ -753,8 +748,8 @@ class EffectMediator:
             diagnostic=DIAGNOSTIC_NO_EFFECT_PROFILE,
         )
         # The denial is constructed before the trace write so a sink failure
-        # cannot replace it (review round 12); a write the archive ledger did
-        # not receive still refuses finalization (review round 17).
+        # cannot replace it; a write the archive ledger did
+        # not receive still refuses finalization.
         before = trace_record_count(self._trace)
         try:
             self._trace_descriptor(
@@ -783,15 +778,14 @@ class EffectMediator:
         a composite sink — rolls the provisional archive record back and
         leaves the permit unconsumed, so a consumed permit can never lack its
         ``effect_dispatch`` decision and no ``effect_result`` can be recorded
-        for a permit without one (review round 16).
+        for a permit without one.
         """
         try:
             checked_permit, record = self._check_consume(permit, prepared)
         except ContractDeniedError as exc:
             # A trace-sink failure while recording the denied dispatch must not
-            # replace the denial (review round 12); a record the archive
-            # ledger did not receive still refuses finalization (review round
-            # 17).
+            # replace the denial; a record the archive
+            # ledger did not receive still refuses finalization.
             before = trace_record_count(self._trace)
             try:
                 self._trace_dispatch(
@@ -1002,14 +996,12 @@ class ConfirmationSpec:
 class EffectContract:
     """Host configuration enabling descriptor-bound confirmation (spec §8.5).
 
-    W1 stand-in for the compiled ``Policy.confirmation`` metadata. W2 P4 now
-    emits that metadata into generated manifests as ``CONTRACT``
-    (``ContractPolicySpec.confirmation``); P5 builds the mediator from the
-    generated contract and trusted host configuration instead of this
-    host-restated object. Enabling this contract directly still switches every
-    ``before ... requires user.confirm`` policy whose trigger capability has a
-    catalog effect profile to descriptor-bound confirmation; omitting it keeps
-    the released boolean confirmation semantics unchanged.
+    Generated manifests can provide confirmation metadata through
+    ``ContractPolicySpec.confirmation`` and trusted host configuration.
+    Enabling this contract directly switches every ``before ... requires
+    user.confirm`` policy whose trigger capability has a catalog effect
+    profile to descriptor-bound confirmation; omitting it keeps boolean
+    confirmation semantics.
     """
 
     ir_sha256: str

@@ -818,7 +818,7 @@ def test_live_digest_equals_subject_version_and_marks_missing_and_empty(tmp_path
 
 
 # ---------------------------------------------------------------------------
-# Review follow-up (preserves-review-code): stage kinds and shapes no test
+# stage kinds and shapes no test
 # above covered, one test per surviving mutant V03-V09, plus F1, F3 and F5
 # ---------------------------------------------------------------------------
 
@@ -984,7 +984,7 @@ def test_unbound_commit_stage_asserting_preserves_is_checked_after_its_effect(
     tmp_path: Path,
 ) -> None:
     # Mutant V07 (check skipped when the asserting stage is a commit). Also
-    # pins review finding F2 as the current behaviour: the commit is admitted
+    # pins the current behaviour: the commit is admitted
     # first (its effect runs inside the asserting stage, the documented D-1
     # class), then the check records the invalidation and the terminal status
     # is ``error`` with ``NIR-EC030``, not ``denied``.
@@ -1127,7 +1127,7 @@ def test_symlink_present_before_the_stage_stops_before_the_body(tmp_path: Path) 
 def test_changed_class_is_cleared_even_when_another_class_cannot_be_digested(
     tmp_path: Path,
 ) -> None:
-    # Review F1: ``a`` is first in order and becomes undigestable, ``b``
+    # ``a`` is first in order and becomes undigestable, ``b``
     # changed. Every class is compared first, then both are cleared and
     # recorded, then the run stops once.
     ra, rb = tmp_path / "ra", tmp_path / "rb"
@@ -1149,7 +1149,7 @@ def test_changed_class_is_cleared_even_when_another_class_cannot_be_digested(
 
 
 def test_changed_class_is_cleared_when_a_later_class_cannot_be_digested(tmp_path: Path) -> None:
-    # Review F1, the other order: ``a`` changed, ``b`` (later) undigestable.
+    # ``a`` changed, ``b`` (later) undigestable.
     ra, rb = tmp_path / "ra", tmp_path / "rb"
 
     def both(_ctx: ToolContext) -> dict[str, Any]:
@@ -1179,7 +1179,7 @@ class _FalsyTuple(tuple[str, ...]):
 def test_boundary_refuses_a_preserves_value_that_is_not_a_plain_tuple(
     tmp_path: Path, preserves: Any
 ) -> None:
-    # Review F5: the check must not be switchable off by a value whose
+    # the check must not be switchable off by a value whose
     # truthiness disagrees with its contents; only a plain tuple is accepted.
     with pytest.raises(WorkflowValidationError, match="plain tuple"):
         ContractEnforcement(
@@ -1191,7 +1191,7 @@ def test_boundary_refuses_a_preserves_value_that_is_not_a_plain_tuple(
 
 
 def test_loader_refuses_a_manifest_with_a_falsy_tuple_subclass(tmp_path: Path) -> None:
-    # Review F5, through an edited ``_manifest.py`` (the p03 bypass case).
+    # Through an edited ``_manifest.py`` (the p03 bypass case).
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
     _compile_nemo(_source("pc_falsy"), out_dir, "pc_falsy")
@@ -1209,7 +1209,7 @@ def test_loader_refuses_a_manifest_with_a_falsy_tuple_subclass(tmp_path: Path) -
 
 
 def test_residual_cancellation_after_a_write_is_not_compared_or_recorded(tmp_path: Path) -> None:
-    # DOCUMENTED RESIDUAL (review F3), pinned so that a change is deliberate:
+    # DOCUMENTED RESIDUAL, pinned so that a change is deliberate:
     # on cancellation (``asyncio.CancelledError``, any ``BaseException``)
     # after a write, the run loop's ``except Exception`` does not run the
     # comparison, so no invalidation is recorded. No commit follows either.

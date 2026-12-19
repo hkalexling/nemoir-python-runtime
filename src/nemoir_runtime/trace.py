@@ -446,10 +446,10 @@ _PROHIBITED_KEYS = frozenset(
 # ``result_field_digests`` key is a verifier output name, so a declared name
 # such as ``stdout`` is not a leak; only the digest value is scanned.
 # Treating the name as a prohibited field masked the digest and made a valid
-# verifier evidence record impossible to project or finalize (W2 P7 review
-# round 12). The exemption is anchored to the exact annotation payload path:
+# verifier evidence record impossible to project or finalize. The exemption is anchored to the
+# exact annotation payload path:
 # a same-named map anywhere else is an ordinary mapping whose keys are field
-# names and must be scanned as such (W2 P7 review round 20).
+# names and must be scanned as such.
 _IDENTIFIER_MAP_POINTER = "/annotation/payload/result_field_digests"
 
 
@@ -465,7 +465,7 @@ class _Finding:
     pointer: str
     # A key finding cannot be neutralized by masking the value at its
     # pointer: the key itself is the cleartext. Consumers must omit the
-    # record instead (W2 P7 review round 19).
+    # record instead.
     is_key: bool = False
 
 
@@ -529,8 +529,7 @@ def _scan_strings(node: Any, pointer: str, registry: _SecretRegistry) -> list[_F
             # (``result_field_digests``) permits output names, not credentials:
             # every key is scanned with the same registry and pattern rules as
             # a value before it is allowed. A key cannot be masked in place, so
-            # the finding is marked and the record is omitted (W2 P7 review
-            # round 19).
+            # the finding is marked and the record is omitted.
             key_rule = _secret_rule(key, registry)
             if key_rule is not None:
                 findings.append(_Finding(rule=key_rule, pointer=child_pointer, is_key=True))
@@ -1237,7 +1236,7 @@ class TraceRecorder:
         # Set when any contract record cannot be written (a refused
         # individual write or a failed ledger projection). Finalization is
         # refused after that: a truncated decision set must never be written
-        # as if it were the complete enforcement story (review rounds 3-4).
+        # as if it were the complete enforcement story.
         self._contract_records_incomplete = False
         self._model_bytes: dict[str, int] = {}
         self._model_tool_calls: dict[str, int] = {}
@@ -1331,7 +1330,7 @@ class TraceRecorder:
 
     @property
     def annotations_dropped(self) -> int:
-        """Counted hook annotations lost (review item 1 completeness)."""
+        """Counted hook annotations lost."""
         return self._annotations_dropped
 
     @property
@@ -1704,8 +1703,7 @@ class TraceRecorder:
                 break
             if hits[0].is_key:
                 # A key cannot be masked in place: drop the whole value so the
-                # credential key cannot remain in vault plaintext (W2 P7
-                # review round 19).
+                # credential key cannot remain in vault plaintext.
                 wrapper["v"] = self._new_marker("credential", wrapper.get("v"))
                 break
             pointer = hits[0].pointer
@@ -1944,9 +1942,8 @@ class TraceRecorder:
         The runtime calls this when a consumed permit's outcome write failed
         and the archive ledger did not receive the record, so the archive can
         no longer prove that every enforced decision was recorded. A refused
-        write already poisons finalization through the same flag (review round
-        4); this entry point covers a failure the writer never observed, for
-        example a sink that raises before forwarding (W2 P7 review round 13).
+        write already poisons finalization through the same flag; this entry point covers a failure the writer never observed, for
+        example a sink that raises before forwarding.
         """
         self._contract_records_incomplete = True
 
@@ -1967,7 +1964,7 @@ class TraceRecorder:
         decisions is an evidence failure, not a benign sequence gap. A refused
         write also poisons finalization: the caller cannot prove the missing
         record was irrelevant, so a later ``finish_run`` refuses to write a
-        possibly truncated archive (review round 4).
+        possibly truncated archive.
         """
         try:
             projected, kind = self._prepare_contract_record(
@@ -1978,7 +1975,7 @@ class TraceRecorder:
             raise
         # Store an independent copy: neither the caller's nested payload nor
         # the returned object may be able to mutate a persisted decision
-        # (review round 3).
+        #
         self._events.append(deepcopy(projected))
         self._contract_record_count += 1
         self._contract_counts_by_kind[kind] = self._contract_counts_by_kind.get(kind, 0) + 1
@@ -1991,11 +1988,10 @@ class TraceRecorder:
 
         The caller decides when the prepared record becomes durable, so a
         multi-record projection can fail before any of its records are
-        visible (review round 3). ``expected_sequence`` is the contract
+        visible. ``expected_sequence`` is the contract
         sequence this record must carry to continue the archive: the writer
         enforces the same consecutive-from-1 rule ``verify_archive`` enforces,
-        so ``finish_run`` cannot finalize an archive its own verifier rejects
-        (W2 P7 review round 7).
+        so ``finish_run`` cannot finalize an archive its own verifier rejects.
         """
         self._require_begun()
         if self._event_limit_exceeded or len(self._events) >= LIMIT_EVENT_COUNT:
@@ -2010,7 +2006,7 @@ class TraceRecorder:
             )
             raise TraceError(msg)
         # Deep-copy before validating: the stored payload must not share
-        # nested objects with the caller's record (review round 3).
+        # nested objects with the caller's record.
         payload = deepcopy(dict(record))
         payload["run_id"] = self._trace_id
         payload = validate_contract_record(payload, run_id=self._trace_id, ir_sha256=provenance_ir)
@@ -2059,7 +2055,7 @@ class TraceRecorder:
 
         Projection is atomic: every record is prepared before any is appended,
         and any failure poisons finalization, so a partial ledger can never be
-        written as a complete decision set (review round 3).
+        written as a complete decision set.
         """
         try:
             return self._project_contract_trace(trace)
@@ -2231,7 +2227,7 @@ class TraceRecorder:
             )
             if persisted is None:
                 # Scanner-forced omission: same silent-loss class as a hook
-                # failure, so count it (review item 1). Direct calls return
+                # failure, so count it. Direct calls return
                 # None to the caller; only the hook path auto-counts here.
                 self._record_annotation_warning(record, "invalid_payload")
         except Exception:
@@ -3693,7 +3689,7 @@ def verify_archive(path: str | Path) -> VerificationReport:
                 warnings.append("summary events_sha256 mismatch (recomputed)")
             # Contract counts are a cache of the projected annotations too:
             # recompute them from the ledger and warn on any divergence, so a
-            # tampered count is never silently trusted (review round 1).
+            # tampered count is never silently trusted.
             if (
                 contract_counts
                 or "contract_record_count" in summary
@@ -4055,7 +4051,7 @@ def verify_archive(path: str | Path) -> VerificationReport:
                             # projected records must appear in strictly
                             # increasing ledger order, so a replay or reorder
                             # of contract decisions cannot pass verification
-                            # (review round 1).
+                            #
                             payload_kind = validated.get("kind")
                             if kd != payload_kind:
                                 errors.append(
@@ -4070,7 +4066,7 @@ def verify_archive(path: str | Path) -> VerificationReport:
                                 # and the projection writes every record, so a
                                 # gap means a decision was removed after the
                                 # fact. Strictly increasing alone cannot see
-                                # that (review round 2).
+                                # that.
                                 expected_sequence = contract_sequence + 1
                                 if payload_sequence != expected_sequence:
                                     errors.append(

@@ -1,6 +1,6 @@
 """W2 P5: generated-workflow execution-contract enforcement (spec §§8.1-8.5).
 
-Controls from ``docs/submission/w2/execution-plan.md`` §P5:
+Cases covered:
 
 1. valid invalidate -> snapshot -> verify -> logical commit: admitted;
 2. verifier failure or missing output: no evidence and no commit body;
@@ -3745,7 +3745,7 @@ def test_failing_trace_sink_cannot_replace_a_snapshot_denial(
 
     ``create_snapshot`` and ``materialize`` construct the ``NIR-EC013`` denial
     before writing ``snapshot_failure``, so the run still terminates with a
-    ``denied`` terminal record and the lost write is a note (review round 12).
+    ``denied`` terminal record and the lost write is a note.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -3851,7 +3851,7 @@ def test_public_admission_checks_the_declared_binding(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Review round 4: generated trace wiring, commit-boundary role invariants
+# Generated trace wiring and commit-boundary role invariants
 # ---------------------------------------------------------------------------
 
 # A model- or prompt-driven commit stage (`Accept`) may not see the
@@ -4193,7 +4193,7 @@ def test_failing_trace_sink_cannot_replace_a_runtime_denial(tmp_path: Path) -> N
 
     The runtime constructs the denial before recording its decision, so the
     sink failure becomes a note on the denial instead of replacing it and the
-    run still terminates with a ``denied`` terminal record (review round 11).
+    run still terminates with a ``denied`` terminal record.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -4224,7 +4224,7 @@ def test_failing_trace_sink_cannot_replace_a_runtime_denial(tmp_path: Path) -> N
 
 
 def test_failing_trace_sink_cannot_replace_a_store_denial(tmp_path: Path) -> None:
-    """The store's denial trace is guarded the same way (review round 11).
+    """The store's denial trace is guarded the same way.
 
     ``resolve_commit`` constructs the denial, then traces it; a sink failure
     on that write must not replace the ``NIR-EC012`` denial with a raw sink
@@ -4268,7 +4268,7 @@ def test_stale_denial_names_the_invalidated_subject_version(tmp_path: Path) -> N
 
     Spec §8.4 requires runtime denials to name the expected ``subject_version``
     and the observed version or handle; the trace decision records the same
-    comparison (review round 11).
+    comparison.
     """
     subtree = tmp_path / "candidate"
     _write_tree(subtree, TREE_A)
@@ -4468,8 +4468,7 @@ def test_admit_batch_records_every_decision_before_writing_admission_state(
     without a partially admitted batch: the terminal ``admitted`` result
     reports no class and the ledger's rollback scope discards the decision it
     accepted before the failure, so a ledger or archive cannot certify an
-    admission the runtime never committed (spec §8.3.1 step 2; W2 P7 review
-    round 7). The batch is retryable once the sink recovers.
+    admission the runtime never committed. The batch is retryable once the sink recovers.
     """
     root_a = tmp_path / "root_a"
     root_b = tmp_path / "root_b"

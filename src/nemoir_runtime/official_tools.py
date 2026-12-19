@@ -109,7 +109,7 @@ def _input_cwd(ctx: ToolContext) -> Any:
     A verifier's check must not inspect a directory chosen by a workflow
     input: under the threat model inputs are adversary-controlled. Outside a
     snapshot a verifier stage therefore resolves from the host process
-    working directory, never from ``inputs["cwd"]`` (review 2, N3/B2).
+    working directory, never from ``inputs["cwd"]``.
     """
     if ctx.verifier_stage:
         return None

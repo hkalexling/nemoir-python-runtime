@@ -1,9 +1,7 @@
 """Frozen ``nm1`` vectors, pattern semantics, and snapshot scanning (spec §8.2.1).
 
-The vector file is a vendored copy of
-``docs/submission/fixtures/nm1-golden-vectors.json``; ``verify_sync.py`` in the
-meta repository detects drift. The Python and Rust implementations must
-reproduce every vector byte-for-byte.
+The Python and Rust implementations must reproduce every vendored vector
+byte-for-byte.
 """
 
 from __future__ import annotations

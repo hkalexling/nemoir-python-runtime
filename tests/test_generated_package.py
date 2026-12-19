@@ -1179,7 +1179,7 @@ def test_generated_package_stream_reasoning_channel(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Policy predicate generated-package test (Phase 6 / review follow-up)
+# Policy predicate generated-package test
 # ---------------------------------------------------------------------------
 
 
@@ -1297,7 +1297,7 @@ def test_generated_package_policy_literal_whitespace_preserved(tmp_path: Path) -
 
 
 # ------------------------------------------------------------------
-# End-to-end enforcement test (review Medium/Tests 1)
+# End-to-end enforcement test
 # ------------------------------------------------------------------
 
 

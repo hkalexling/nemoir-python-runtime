@@ -63,7 +63,7 @@ class ToolContext:
     # The official tools then never take their working directory from the
     # workflow input ``cwd`` (an adversary-supplied value under the threat
     # model): they use ``verifier_root`` when the runtime provides a snapshot,
-    # and otherwise the host process working directory (review 2, N3/B2).
+    # and otherwise the host process working directory.
     verifier_stage: bool = field(default=False, repr=False)
     admitted: Mapping[str, AdmittedSubject] = field(
         default_factory=dict[str, AdmittedSubject],

@@ -1,4 +1,4 @@
-"""Review regressions: real kernel witnesses and injected I/O failures."""
+"""Real kernel witnesses and injected I/O failures."""
 
 # pyright: reportPrivateUsage=false
 # ruff: noqa: SLF001

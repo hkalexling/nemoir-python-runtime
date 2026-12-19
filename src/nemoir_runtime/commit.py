@@ -1,7 +1,6 @@
 """Atomic ``fs.publish_snapshot`` publication and the commit-result ABI.
 
-Design freeze: ``docs/submission/execution-contract-spec.md`` §8.3.1 (meta
-repository). A ``@commit(c)`` stage is a terminal admission point, not an
+A ``@commit(c)`` stage is a terminal admission point, not an
 effect by itself; when the stage also declares
 ``exec: fs.publish_snapshot(path, subject)`` the mediator publishes the exact
 immutable snapshot named by the accepted verifier evidence:
@@ -22,8 +21,7 @@ immutable snapshot named by the accepted verifier evidence:
   cannot be confirmed, the destination may still exist but is always the
   complete published tree — never partial — so the failure is recorded as a
   *dispatched* effect (the terminal status remains ``error``) and the record
-  never claims a failed, absent publication the filesystem contradicts
-  (review rounds 2-4).
+  never claims a failed, absent publication the filesystem contradicts.
 
 The module also defines the frozen result ABI: :class:`CommitResult`,
 :class:`EffectRecord`, :class:`PublicationDescriptor`, and
@@ -221,7 +219,7 @@ class _PublicationFailure(Exception):  # noqa: N818 - an internal failure marker
     ``dispatched`` is set only when the atomic rename completed but its
     durability could not be confirmed and the rollback could not be confirmed
     either: the destination may still exist, so the effect record must be
-    ``dispatched`` rather than a failed, absent one (review round 2).
+    ``dispatched`` rather than a failed, absent one.
     """
 
     def __init__(
@@ -241,8 +239,7 @@ def _write_entry(path: Path, data: bytes, *, executable: bool) -> None:
     """Write one staged file, freeze its canonical mode, and flush both.
 
     The mode is set before the file's only fsync so a crash cannot leave the
-    published bytes without the promised executable/read-only mode (review
-    round 5).
+    published bytes without the promised executable/read-only mode.
     """
     with path.open("xb") as handle:
         handle.write(data)
@@ -283,8 +280,7 @@ def _discard_tree(path: Path, *, note_on: BaseException | None = None) -> None:
     ``shutil.rmtree(..., ignore_errors=True)`` would silently leave snapshot
     bytes behind and still report a successful cleanup. A failed removal is
     attached to the failure being raised as a note (``note_on``); when no
-    failure is active it is raised as a typed publication failure instead
-    (review round 14).
+    failure is active it is raised as a typed publication failure instead.
     """
     try:
         shutil.rmtree(path)
@@ -340,13 +336,12 @@ class PublicationMediator:
         # The owning ``ContractEnforcement`` installs this callback so the
         # outcome errors this mediator itself raises are noted on the
         # run-owned origin registry. A trace-sink exception of the same public
-        # type is never constructed here and never noted (review round 9).
+        # type is never constructed here and never noted.
         self._on_contract_error = on_contract_error
         # The run installs this callback so a publication result the archive
         # ledger did not receive marks the archive incomplete: the run then
         # refuses finalization instead of writing a failed archive that shows
-        # a dispatched publication descriptor with no outcome (W2 P7 review
-        # round 17).
+        # a dispatched publication descriptor with no outcome.
         self._on_lost_decision = on_lost_decision
 
     def _mark_lost_decision(self) -> None:
@@ -387,13 +382,13 @@ class PublicationMediator:
         the optional trace sink (spec §8.7). The mediator is public, so a
         payload that is not a :class:`PublishedSnapshot` is refused with
         ``NIR-EC020`` before the descriptor is built, rather than raising a
-        raw ``AttributeError`` (review round 10). The descriptor's identity
+        raw ``AttributeError``. The descriptor's identity
         fields — ``stage_id``, ``destination``, ``class_id``, and
         ``subject_version`` — are validated before the descriptor is built or
         traced, so a direct caller cannot mint a publication ID attributed to
         an invalid stage, publish with a non-string destination (which
         previously raised a raw ``TypeError``), or append a schema-invalid
-        descriptor record to the trace (review round 13).
+        descriptor record to the trace.
         """
         if not isinstance(snapshot, PublishedSnapshot):  # type: ignore[reportUnnecessaryIsInstance] - guards a hand-built payload
             self._refuse_malformed(
@@ -413,7 +408,7 @@ class PublicationMediator:
             # ``EffectRecord``. Refuse it before the descriptor is built or
             # traced; the filesystem-state checks (symlinked parent, existing
             # destination) stay in ``_resolve_destination`` because their
-            # canonical destination can be recorded (review round 14).
+            # canonical destination can be recorded.
             validate_path(destination)
         except Nm1Error as exc:
             self._refuse_malformed(
@@ -454,7 +449,7 @@ class PublicationMediator:
             # A failed cleanup of temporary material is noted on the internal
             # failure (it runs in ``_publish_tree``'s ``finally``); carry the
             # notes onto the public error so the residual material is never
-            # silently claimed as removed (review round 14).
+            # silently claimed as removed.
             for note in getattr(failure, "__notes__", ()):
                 error.add_note(note)
             self._note_error(error)
@@ -466,7 +461,7 @@ class PublicationMediator:
                 # is the error the caller must see; the trace failure is the
                 # cause chain, not a replacement. When the archive ledger did
                 # not receive the outcome, the archive is incomplete and must
-                # refuse finalization (review round 17).
+                # refuse finalization.
                 if decision_record_lost(self._trace, before):
                     self._mark_lost_decision()
                 raise error from trace_exc
@@ -481,8 +476,7 @@ class PublicationMediator:
             # ``error`` result would claim no effect happened while the
             # destination exists. A result the archive ledger did not receive
             # marks the archive incomplete, so finalization refuses to write a
-            # failed archive that shows the descriptor with no outcome (review
-            # round 17).
+            # failed archive that shows the descriptor with no outcome.
             if decision_record_lost(self._trace, before):
                 self._mark_lost_decision()
             msg = f"publication outcome could not be recorded on the contract trace: {trace_exc}"
@@ -499,8 +493,7 @@ class PublicationMediator:
         A payload or identity field that cannot produce a schema-valid
         ``PublicationDescriptor``/``EffectRecord`` is refused with
         ``NIR-EC020`` before the descriptor is built or traced; the failure
-        carries no outcome record because no valid record exists for it
-        (review rounds 10 and 13).
+        carries no outcome record because no valid record exists for it.
         """
         malformed = CommitPublicationError(DIAGNOSTIC_PUBLICATION_FAILURE, msg)
         self._note_error(malformed)
@@ -657,7 +650,7 @@ class PublicationMediator:
         """Materialize a temporary sibling, flush it, and rename it into place."""
         # Validate and capture the payload once; the captured entries and bytes
         # are what get written, so a stateful or lying payload mapping cannot
-        # change what validation saw (review round 11).
+        # change what validation saw.
         entries = self._validate_payload(snapshot)
         staging: Path | None = None
         try:
@@ -676,7 +669,7 @@ class PublicationMediator:
                 # here triggers a rollback so a failed publication leaves no
                 # destination; a rollback that cannot be confirmed leaves the
                 # destination in place and is reported as a dispatched effect
-                # (review round 2).
+                #
                 _fsync_dir(target.parent)
             except OSError as flush_error:
                 self._roll_back(target, flush_error)
@@ -691,7 +684,7 @@ class PublicationMediator:
                 # The staging tree holds snapshot bytes (the rename never
                 # happened), so a failed removal must not be reported as a
                 # successful cleanup; it is noted on the failure being raised
-                # (review round 14).
+                #
                 _discard_tree(staging, note_on=sys.exc_info()[1])
 
     @staticmethod
@@ -701,7 +694,7 @@ class PublicationMediator:
         ``mkdir(parents=True)`` may create several directories, and each new
         directory's entry lives in its parent, so flushing only the immediate
         destination parent would leave the upper new entries non-durable on a
-        first publication into a nested destination (review round 5).
+        first publication into a nested destination.
         """
         missing: list[Path] = []
         current = target.parent
@@ -775,7 +768,7 @@ class PublicationMediator:
             # directory of ours. A failed removal must not be reported as a
             # successful cleanup: it is noted on the rollback failure, or
             # raised as a typed failure when the rollback itself succeeded
-            # (review round 14).
+            #
             _discard_tree(holder, note_on=failure)
 
     @staticmethod

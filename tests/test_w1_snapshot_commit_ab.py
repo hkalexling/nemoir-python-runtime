@@ -1,6 +1,6 @@
 """W1 P4: snapshot-bound verifier evidence and commit admission (spec §8.2-8.3).
 
-Controls from ``docs/submission/w1/execution-plan.md`` §P4:
+Cases covered:
 
 1. snapshot A -> verify A -> commit A: admitted;
 2. snapshot A -> verify A -> present a valid B handle/version: denied

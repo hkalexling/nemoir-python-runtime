@@ -197,7 +197,7 @@ async def test_second_launch_same_dispatch_rechecks_nm1_link_counts(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Adapted from the review oracle. Both launches use one dispatch and the
+    # Both launches use one dispatch and the
     # *same* launcher. A hard link at an unselected path does not change nm1.
     ws = tmp_path / "ws"
     ws.mkdir()

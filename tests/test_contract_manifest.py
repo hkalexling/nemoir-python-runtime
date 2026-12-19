@@ -7,9 +7,7 @@ no superproject checkout. They are deliberately kept out of
 binary is absent, so the runtime repository's normal CI still runs this
 coverage.
 
-The canonical IR fixture is the vendored copy under ``tests/vectors/contract``
-that ``docs/submission/fixtures/verify_sync.py`` keeps byte-identical to the
-submission fixture and the compiler's copy.
+The canonical IR fixture is vendored under ``tests/vectors/contract``.
 """
 
 from __future__ import annotations

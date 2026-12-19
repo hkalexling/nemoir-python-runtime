@@ -554,7 +554,7 @@ def test_live_subject_binding_rejects_a_mismatched_provider(tmp_path: Path) -> N
 def test_live_admission_scans_only_the_bound_trusted_root(tmp_path: Path) -> None:
     """The live check cannot be redirected to a decoy root.
 
-    Reproduces the W2 P9 review-round-2 finding: a direct caller pointed
+    A direct caller previously pointed
     ``resolve_live_commit`` at a pristine decoy root while the configured
     trusted root had changed, and the store issued a valid admission that
     ``record_admitted`` accepted. The provider and root are now bound at

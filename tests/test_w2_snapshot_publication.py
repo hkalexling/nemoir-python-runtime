@@ -1,6 +1,6 @@
 """W2 P6: atomic ``fs.publish_snapshot`` and the commit-result ABI (spec §8.3.1).
 
-Required cases from ``docs/submission/w2/execution-plan.md`` §P6:
+Cases covered:
 
 * published bytes and executable modes equal the evidence-named snapshot;
 * a post-verification live-tree mutation cannot change published bytes;
@@ -628,7 +628,7 @@ def test_trace_failure_precedes_the_snapshot_and_evidence_write(tmp_path: Path) 
     Spec §8.8 (trace-sink failures) requires a sink failure on a successful
     snapshot/evidence write to fail closed before the operation is committed
     to runtime state, matching the admission path's record-then-write order.
-    The store therefore traces before it stores (review round 15).
+    The store therefore traces before it stores.
     """
     ir_sha256 = "sha256:" + "1" * 64
     provider = SubjectProvider(
@@ -733,7 +733,7 @@ def test_finalization_forgery_cannot_replace_the_admitted_terminal_record(
     """The run's own terminal record wins over a finalization exception.
 
     A finalization exception carrying a ``commit_result`` attribute must not
-    suppress the admitted record the completed run produced (review round 8).
+    suppress the admitted record the completed run produced.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -774,7 +774,7 @@ def test_legacy_finalization_failure_cannot_forge_a_terminal_record(tmp_path: Pa
     ``_attach_terminal_result`` attaches the run's own ``CommitResult`` when
     one exists; a non-contract run's terminal result has none, so a
     finalization exception's ``commit_result`` attribute is cleared rather
-    than exposed (review round 15).
+    than exposed.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -805,7 +805,7 @@ def test_setup_failure_cannot_forge_a_terminal_record(tmp_path: Path) -> None:
 
     ``begin_run`` runs before the run loop's failure handler; a recorder
     raising with a ``commit_result`` attribute must not reach the caller with
-    it (review round 15).
+    it.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1431,7 +1431,7 @@ def test_publication_mediator_rejects_malformed_payloads(tmp_path: Path) -> None
         # selection, spec §8.2.1) and must not publish an empty tree.
         payload(entries=(), contents=MappingProxyType({})),
         # Bytes that contradict the entry's declared digest: publishing them
-        # would contradict the claimed ``subject_version`` (review round 11).
+        # would contradict the claimed ``subject_version``.
         payload(
             entries=(
                 replace(
@@ -1455,7 +1455,7 @@ def test_publication_mediator_rejects_malformed_payloads(tmp_path: Path) -> None
         ),
         # A mapping whose ``get`` disagrees with ``__getitem__``: validation
         # must use the same accessor the write uses, so the payload is refused
-        # with a typed failure instead of a raw ``KeyError`` (review round 11).
+        # with a typed failure instead of a raw ``KeyError``.
         payload(contents=_LyingContents({"src/a.py": b"a\n"})),
     ]
     for snapshot in malformed:
@@ -1465,7 +1465,7 @@ def test_publication_mediator_rejects_malformed_payloads(tmp_path: Path) -> None
             )
         assert failed.value.diagnostic == DIAGNOSTIC_PUBLICATION_FAILURE
     # A payload that is not a ``PublishedSnapshot`` at all must be refused
-    # before the descriptor dereferences it (review round 10).
+    # before the descriptor dereferences it.
     with pytest.raises(CommitPublicationError) as failed:
         mediator.publish(
             stage_id="Publish", snapshot=cast("Any", None), destination="published/candidate"
@@ -1480,7 +1480,7 @@ def test_publication_mediator_captures_validated_bytes_once(tmp_path: Path) -> N
 
     A stateful mapping that returns valid bytes to the check and different
     bytes afterwards must not be able to publish content that validation
-    never saw (review round 11).
+    never saw.
     """
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -1511,7 +1511,7 @@ def test_publication_mediator_refuses_malformed_identity_fields(tmp_path: Path) 
     effect attributed to no stage) or hit a raw ``TypeError`` from
     ``validate_path`` for a non-string destination. Both are refused before
     the descriptor is built, so nothing is published and no schema-invalid
-    record is appended to the trace (review round 13).
+    record is appended to the trace.
     """
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -1556,8 +1556,7 @@ def test_non_canonical_destination_never_reaches_the_abi(tmp_path: Path) -> None
     descriptor carrying the raw traversal string and returned a failed
     ``EffectRecord`` whose ``destination`` was not normalized. The path is now
     validated before the descriptor is built, so the refusal is a typed
-    ``NIR-EC020`` with no outcome record and no ledger entry (review round
-    14).
+    ``NIR-EC020`` with no outcome record and no ledger entry.
     """
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -1591,7 +1590,7 @@ def test_publication_is_bound_to_the_admitting_commit_stage(tmp_path: Path) -> N
     The generated run loop admits and publishes the current stage, but the
     public ``ContractEnforcement`` boundary must enforce the same binding: a
     second commit stage that also declares the class must not dispatch the
-    first stage's admission to its own destination (review round 16).
+    first stage's admission to its own destination.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1653,7 +1652,7 @@ def test_malformed_publication_destination_is_refused_at_construction(tmp_path: 
     The compiler rejects a traversal or non-canonical destination statically
     as ``NIR-EC019``; the runtime boundary re-checks the same shape when the
     contract is constructed, so a hand-built artifact cannot admit and only
-    then fail the mediator with ``NIR-EC020`` (review round 16).
+    then fail the mediator with ``NIR-EC020``.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1707,8 +1706,7 @@ def test_failed_staging_cleanup_is_not_silently_ignored(tmp_path: Path, monkeypa
 
     ``shutil.rmtree(..., ignore_errors=True)`` would leave snapshot bytes in
     the temporary sibling and still report a successful cleanup; the failure
-    now becomes a note on the typed error and the residual material is named
-    (review round 14).
+    now becomes a note on the typed error and the residual material is named.
     """
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -1745,7 +1743,7 @@ def test_failed_rollback_cleanup_is_surfaced(tmp_path: Path, monkeypatch: Any) -
 
     The destination is absent after the unpublish, but the unpublished tree
     remains in the private holder; the cleanup failure is raised as a typed
-    ``NIR-EC020`` instead of being swallowed (review round 14).
+    ``NIR-EC020`` instead of being swallowed.
     """
     workspace = tmp_path / "work"
     workspace.mkdir()
@@ -2050,7 +2048,7 @@ def test_commit_body_cannot_forge_a_terminal_commit_result(tmp_path: Path) -> No
     A handler exception may carry a ``commit_result`` attribute (an admitted
     record, for example), but the run-level handler rebuilds the terminal
     ``error`` record from runtime state; the forged value must never be
-    exposed to the caller (review round 7).
+    exposed to the caller.
     """
     forged = CommitResult(
         status="admitted",
@@ -2086,7 +2084,7 @@ def test_commit_body_cannot_forge_a_contract_diagnostic(tmp_path: Path) -> None:
 
     A handler exception carrying ``diagnostic = "NIR-EC012"`` must not make a
     failed commit look like a version mismatch; the terminal ``error`` record
-    uses the frozen commit-body code (review round 7).
+    uses the frozen commit-body code.
     """
 
     async def shell_fn(*, command: str, ctx: ToolContext) -> dict[str, Any]:
@@ -2113,7 +2111,7 @@ def test_failing_recorder_does_not_mask_the_post_admission_error(tmp_path: Path)
 
     ``record_run_error`` runs while handling a post-admission failure; if it
     raises, the original exception (and its terminal record) must still reach
-    the caller, with the lost write surfaced as a note (review round 7).
+    the caller, with the lost write surfaced as a note.
     """
 
     class _FailingRecordRunErrorRecorder(NoOpTraceRecorder):
@@ -2147,7 +2145,7 @@ def test_commit_body_cannot_forge_a_runtime_denial_type(tmp_path: Path) -> None:
     A commit-body handler raising ``ContractDeniedError`` with a fabricated
     ``NIR-EC012`` diagnostic must not make the failed commit look like a
     runtime version-mismatch denial; the terminal ``error`` record uses the
-    frozen commit-body code (review round 8).
+    frozen commit-body code.
     """
 
     async def shell_fn(*, command: str, ctx: ToolContext) -> dict[str, Any]:
@@ -2175,7 +2173,7 @@ def test_commit_body_cannot_forge_a_mediator_outcome_type(tmp_path: Path) -> Non
     A commit-body handler raising ``CommitPublicationError`` with a forged
     dispatched ``EffectRecord`` must not inject that record into the terminal
     result; only an outcome the runtime captured from its own publication
-    call site is trusted (review round 8).
+    call site is trusted.
     """
     forged = EffectRecord(
         schema=EFFECT_RECORD_SCHEMA,
@@ -2213,7 +2211,7 @@ def test_pre_admission_failure_cannot_forge_a_terminal_commit_result(tmp_path: P
     The runtime attaches its own record only after admission or on a
     runtime-owned denial; on any other pre-admission failure the
     ``commit_result`` attribute is cleared rather than left as the handler
-    set it (review round 15).
+    set it.
     """
     forged = CommitResult(
         status="admitted",
@@ -2245,8 +2243,8 @@ def test_handler_raised_denial_is_not_certified(tmp_path: Path) -> None:
 
     A verifier handler raising the public ``ContractDeniedError`` is an
     ordinary failure with no terminal denied record, because the runtime did
-    not raise it (review round 8); a ``commit_result`` attribute on that
-    handler exception is cleared as well (review round 15).
+    not raise it; a ``commit_result`` attribute on that
+    handler exception is cleared as well.
     """
 
     async def shell_fn(*, command: str, ctx: ToolContext) -> dict[str, Any]:
@@ -2273,7 +2271,7 @@ def test_trace_sink_cannot_forge_a_publication_outcome(tmp_path: Path) -> None:
     A sink raising ``CommitPublicationError`` with a forged dispatched effect
     during ``publication_descriptor`` escaped a runtime call but did not
     originate there, so the terminal result must not report the forged effect
-    or its ``NIR-EC020`` diagnostic (review round 9).
+    or its ``NIR-EC020`` diagnostic.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -2326,7 +2324,7 @@ def test_trace_sink_cannot_forge_a_contract_denial(tmp_path: Path) -> None:
 
     The sink's ``ContractDeniedError`` did not originate in the runtime, so
     the terminal record is the post-admission ``error`` (``NIR-EC021``), not
-    the sink's fabricated ``NIR-EC012`` (review round 9).
+    the sink's fabricated ``NIR-EC012``.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -2371,7 +2369,7 @@ def test_failing_run_failed_sink_does_not_mask_the_post_admission_error(
 
     The sink runs while handling a post-admission failure; if it raises, the
     original exception (and its terminal record) must still reach the caller,
-    with the lost event surfaced as a note (review round 8).
+    with the lost event surfaced as a note.
     """
 
     class _RunFailedSink:
@@ -2405,8 +2403,7 @@ def test_failing_finish_run_does_not_mask_the_post_admission_error(tmp_path: Pat
 
     The finalization runs while handling a post-admission failure; if it
     raises, the original exception (and its terminal record) must still reach
-    the caller, with the lost finalization surfaced as a note (review round
-    8).
+    the caller, with the lost finalization surfaced as a note.
     """
 
     class _FailingFinishRun(NoOpTraceRecorder):
@@ -2484,7 +2481,7 @@ def test_runtime_rejects_mistyped_publication_artifacts(tmp_path: Path, mutation
     else:
         # The generated artifact declares no writes on its publication stage;
         # a hand-built one that does would publish and then fail output
-        # validation after the external effect (review round 11).
+        # validation after the external effect.
         manifest = replace(
             manifest,
             stages=tuple(
@@ -2514,7 +2511,7 @@ def test_compiler_rejects_a_publish_stage_with_declared_outputs(tmp_path: Path) 
     The runtime publishes the admitted snapshot and supplies no stage output,
     so a declared output could only fail output validation after the external
     effect had already happened. The compiler refuses the shape statically
-    with ``NIR-EC019`` (review round 11).
+    with ``NIR-EC019``.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()

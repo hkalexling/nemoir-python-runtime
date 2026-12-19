@@ -813,7 +813,7 @@ def test_external_success_survives_a_tool_result_recorder_failure(
     is recorded before the generic tool-result event. A recorder failure on
     that later event therefore leaves a failed archive that still carries
     ``effect_result: succeeded`` next to ``effect_dispatch: consumed`` instead
-    of an unexplained consumption (review round 1).
+    of an unexplained consumption.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -888,7 +888,7 @@ def test_handler_failure_survives_a_tool_error_recorder_failure(
     ``record_tool_error`` used to run before the failed ``effect_result``, so a
     recorder failure replaced the handler error and left the consumed permit
     with no outcome record. The effect result is recorded first and the
-    recorder failure is secondary (review round 3).
+    recorder failure is secondary.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -954,8 +954,7 @@ def test_event_sink_failure_records_a_not_dispatched_outcome(tmp_path: Path) -> 
     ``NIR-EC015`` denial cannot look like a started call). If the live event
     sink raised there, the handler never ran and the archive showed
     ``effect_dispatch: consumed`` with no ``effect_result``; the failure path
-    now records a distinct ``failed``/``not_dispatched`` outcome (review
-    round 5).
+    now records a distinct ``failed``/``not_dispatched`` outcome.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1025,15 +1024,15 @@ def test_event_sink_failure_records_a_not_dispatched_outcome(tmp_path: Path) -> 
 def test_dispatch_record_failure_leaves_the_permit_unconsumed(tmp_path: Path) -> None:
     """A failed ``effect_dispatch`` write must not leave a consumed permit.
 
-    The consumed decision is recorded before the permit state moves, inside a
-    rollback scope. A host sink that raises on ``effect_dispatch`` after the
-    archive half wrote used to leave the archive certifying a consumed permit
-    and the runtime then recorded ``failed``/``not_dispatched`` for it; if the
-    archive half itself failed, the ledger held an ``effect_result`` with no
-    ``effect_dispatch`` and still verified. The failed write now rolls the
-    provisional archive record back and leaves the permit unconsumed, so no
-    outcome is recorded for a dispatch decision that never took effect
-    (review round 16).
+        The consumed decision is recorded before the permit state moves, inside a
+        rollback scope. A host sink that raises on ``effect_dispatch`` after the
+        archive half wrote used to leave the archive certifying a consumed permit
+        and the runtime then recorded ``failed``/``not_dispatched`` for it; if the
+        archive half itself failed, the ledger held an ``effect_result`` with no
+        ``effect_dispatch`` and still verified. The failed write now rolls the
+        provisional archive record back and leaves the permit unconsumed, so no
+        outcome is recorded for a dispatch decision that never took effect
+    .
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1102,7 +1101,7 @@ def test_archive_side_dispatch_failure_leaves_no_outcome(tmp_path: Path, monkeyp
     the ledger itself refuses the ``effect_dispatch`` write, the permit used
     to be marked consumed before the write, so the pre-handler failure path
     recorded ``failed``/``not_dispatched`` and the ledger verified with an
-    ``effect_result`` and no ``effect_dispatch`` (review round 16). The
+    ``effect_result`` and no ``effect_dispatch``. The
     decision is now recorded before the permit state moves, so the failed
     write leaves the permit unconsumed, the handler is never dispatched, and
     no archive can pair an outcome with a missing dispatch decision.
@@ -1166,14 +1165,14 @@ def test_archive_side_dispatch_failure_leaves_no_outcome(tmp_path: Path, monkeyp
 def test_confirmation_write_failure_leaves_no_certified_approval(tmp_path: Path) -> None:
     """A failed confirmation write must not certify an undelivered permit.
 
-    ``issue_permit`` registered the permit and wrote
-    ``effect_confirmation: approved`` before returning it. A host sink that
-    raised on that write (after the archive half stored it) left the archive
-    certifying an approval and a permit ID the caller never received. The
-    approval is now recorded before the permit is registered, inside a
-    rollback scope, so the failed write rolls the archive record back, leaves
-    no orphan permit, and the run aborts before the handler is dispatched
-    (review round 16).
+        ``issue_permit`` registered the permit and wrote
+        ``effect_confirmation: approved`` before returning it. A host sink that
+        raised on that write (after the archive half stored it) left the archive
+        certifying an approval and a permit ID the caller never received. The
+        approval is now recorded before the permit is registered, inside a
+        rollback scope, so the failed write rolls the archive record back, leaves
+        no orphan permit, and the run aborts before the handler is dispatched
+    .
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1248,8 +1247,7 @@ def test_prepared_descriptor_write_failure_leaves_no_orphan_decision(tmp_path: P
     half stored it) left a schema-valid prepared record in the archive for a
     descriptor the caller never received. The write is now wrapped in the
     same rollback scope, so the failed write rolls the provisional archive
-    record back and the failed archive carries no orphan decision (review
-    round 20).
+    record back and the failed archive carries no orphan decision.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1327,8 +1325,8 @@ def test_archive_side_publication_result_failure_refuses_finalization(
     and the outcome after it. When the archive ledger refuses the
     ``publication_result`` write after the rename completed, the run preserved
     the ``PublicationTraceError`` but still finalized a verified failed
-    archive that showed the publication descriptor with no outcome (review
-    round 17). The lost outcome now marks the archive incomplete, so
+    archive that showed the publication descriptor with no outcome. The lost outcome now marks
+    the archive incomplete, so
     finalization refuses: the destination (already published) and the terminal
     record stay intact, but no archive is written that omits the dispatched
     outcome.
@@ -1367,9 +1365,9 @@ def test_lost_denial_decision_refuses_finalization(tmp_path: Path, monkeypatch: 
     """A denial the archive cannot record must refuse finalization.
 
     The runtime constructs the denial before writing its ``commit_decision``,
-    so a failed write stays a note on the denial (review round 11). When the
+    so a failed write stays a note on the denial. When the
     archive ledger did not receive the record, the run still finalized a
-    verified failed archive with no commit decision at all (review round 17).
+    verified failed archive with no commit decision at all.
     The lost write now marks the archive incomplete: the denial remains the
     authoritative failure and no archive is written, instead of an archive
     that omits an enforced denial.
@@ -1412,10 +1410,10 @@ def test_lost_denial_decision_refuses_finalization(tmp_path: Path, monkeypatch: 
 def test_lost_effect_denial_marks_the_archive_incomplete(tmp_path: Path) -> None:
     """The effect mediator's suppressed denial write marks the archive too.
 
-    The denied-dispatch record is the decision the mediator enforced; when the
-    archive ledger refuses it, the denial stays authoritative but the archive
-    can no longer prove its decision set, so the run-owned callback must fire
-    (review round 17).
+        The denied-dispatch record is the decision the mediator enforced; when the
+        archive ledger refuses it, the denial stays authoritative but the archive
+        can no longer prove its decision set, so the run-owned callback must fire
+    .
     """
     root = tmp_path / "workspace"
     root.mkdir()
@@ -1454,10 +1452,10 @@ def test_lost_effect_denial_marks_the_archive_incomplete(tmp_path: Path) -> None
 def test_lost_store_denial_marks_the_archive_incomplete(tmp_path: Path) -> None:
     """The store's suppressed denial write marks the archive too.
 
-    ``resolve_commit`` constructs the denial before tracing it; when the
-    archive ledger refuses the ``commit_decision`` write, the denial stays
-    authoritative but the run-owned callback must mark the archive incomplete
-    (review round 17).
+        ``resolve_commit`` constructs the denial before tracing it; when the
+        archive ledger refuses the ``commit_decision`` write, the denial stays
+        authoritative but the run-owned callback must mark the archive incomplete
+    .
     """
     ir = "sha256:" + "ab" * 32
     lost: list[int] = []
@@ -1496,8 +1494,8 @@ def test_lost_declined_confirmation_refuses_finalization(
     ``confirmation_denied`` wrote ``effect_confirmation: denied`` directly and
     let a trace failure propagate, so a generated run where the user declined
     raised the trace error and still finalized a verified failed archive that
-    held only ``effect_descriptor`` — no confirmation decision at all (review
-    round 18). The policy denial is now constructed first, the lost write
+    held only ``effect_descriptor`` — no confirmation decision at all. The policy denial is
+    now constructed first, the lost write
     stays a note on it, and the archive is marked incomplete: the run fails
     with the authoritative ``PolicyDeniedError`` and no archive is written.
     ``confirm_result=None`` covers the ``invalid_result`` denial that shares
@@ -1558,11 +1556,11 @@ def test_cancellation_before_the_handler_records_a_not_dispatched_outcome(
 ) -> None:
     """Cancellation before the handler still closes the consumed permit.
 
-    ``asyncio.CancelledError`` is a ``BaseException``, so the pre-handler
-    failure path used to miss it; the interrupted archive showed ``consumed``
-    with no outcome. The pre-handler region now records
-    ``failed``/``not_dispatched`` for every consumed permit before re-raising
-    (review round 6).
+        ``asyncio.CancelledError`` is a ``BaseException``, so the pre-handler
+        failure path used to miss it; the interrupted archive showed ``consumed``
+        with no outcome. The pre-handler region now records
+        ``failed``/``not_dispatched`` for every consumed permit before re-raising
+    .
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1629,7 +1627,7 @@ def test_handler_cancellation_records_a_failed_outcome(tmp_path: Path) -> None:
 
     The handler was dispatched, so the outcome is ``failed`` with the stable
     ``cancelled`` category, never ``not_dispatched``; the interrupted archive
-    used to carry no outcome at all (review round 6).
+    used to carry no outcome at all.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1684,11 +1682,11 @@ def test_handler_cancellation_records_a_failed_outcome(tmp_path: Path) -> None:
 def test_custom_contract_sink_still_projects_the_archive_ledger(tmp_path: Path) -> None:
     """A host sink must not be able to leave the archive without decisions.
 
-    The runtime used to project only a canonical ``ContractTrace`` sink, so a
-    host that supplied any other valid ``ContractEventSink`` got a traced
-    contract run with zero contract annotations. The runtime now always owns
-    an archive ledger and mirrors decisions to the optional host sink
-    (review round 3).
+        The runtime used to project only a canonical ``ContractTrace`` sink, so a
+        host that supplied any other valid ``ContractEventSink`` got a traced
+        contract run with zero contract annotations. The runtime now always owns
+        an archive ledger and mirrors decisions to the optional host sink
+    .
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1811,7 +1809,7 @@ def test_aborted_trace_write_cannot_certify_an_invalidation(tmp_path: Path) -> N
     aborted the run while the archive still certified the invalidation, and
     ``verify_archive`` accepted it. The trace write now rolls the archive
     record back when the write fails, so the failed archive carries no
-    invalidation (W2 P7 review round 7).
+    invalidation.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -1852,7 +1850,7 @@ def test_reentrant_admission_decision_is_refused_and_leaves_no_record(tmp_path: 
     contract boundary from inside a trace write would interleave a second
     decision with the first. The provisional-rollback provenance could then
     attribute the wrong record to the aborted write and erase an enforced
-    decision (W2 P7 review rounds 8-9). The run-scoped guard refuses the
+    decision. The run-scoped guard refuses the
     reentrant write before it appends a record or moves state, so the batch
     fails closed with a controlled error and no admitted class.
     """
@@ -1940,7 +1938,7 @@ def test_reentrant_invalidation_is_refused_before_it_takes_effect(tmp_path: Path
     rollback then discarded that enforced record while beta stayed dirty and
     the ledger verified. The run-scoped guard refuses the reentrant write
     before it appends a record or moves state, so nothing enforced is ever
-    erased (W2 P7 review round 9).
+    erased.
     """
     root_a = tmp_path / "root_a"
     root_b = tmp_path / "root_b"
@@ -2023,7 +2021,7 @@ def test_every_consumed_permit_gets_an_outcome_when_the_host_half_fails(
     ``effect_result`` and the run finalized as ``failed`` with the second
     permit's outcome absent. Every permit is now attempted; the archive half
     of the composite sink stored each outcome before the host half raised, so
-    the failed archive is complete (W2 P7 review round 13).
+    the failed archive is complete.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -2113,7 +2111,7 @@ def test_unrecordable_outcome_refuses_archive_finalization(
     ledger that raises before appending), the decision set is not provably
     complete. ``_record_permit_outcomes`` marks the run's archive incomplete,
     and ``finish_run`` refuses to write it instead of finalizing an archive
-    with a consumed permit and no outcome (W2 P7 review round 13).
+    with a consumed permit and no outcome.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -2175,8 +2173,7 @@ def test_cancellation_during_an_outcome_write_still_records_every_outcome(
     never poisoned finalization, and the interrupted archive verified with
     two consumed dispatches and one outcome. The loop now catches
     ``BaseException`` as well, attempts every remaining permit, and poisons
-    finalization when the archive ledger did not append the record (W2 P7
-    review round 14).
+    finalization when the archive ledger did not append the record.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -2260,7 +2257,7 @@ def test_cancelled_unrecordable_outcome_refuses_archive_finalization(
     ``effect_result``, the decision set is not provably complete.
     ``_record_permit_outcomes`` marks the archive incomplete on cancellation
     too, and the interrupted finalization is refused instead of writing an
-    archive with a consumed permit and no outcome (W2 P7 review round 14).
+    archive with a consumed permit and no outcome.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -2315,13 +2312,13 @@ def test_every_admitted_class_gets_an_error_decision_when_the_host_half_fails(
 ) -> None:
     """A host-half failure must not drop a later class's error decision.
 
-    ``record_commit_error`` stopped at the first trace-sink exception, so with
-    two admitted classes a composite sink that raised on the first host-half
-    error-decision write left the ledger with both admissions and only the
-    first class's error decision, and ``ledger.verify()`` passed. Every
-    admitted class is now attempted; the archive half stored each error
-    decision before the host half raised, so the failed archive is complete
-    (W2 P7 review round 15).
+        ``record_commit_error`` stopped at the first trace-sink exception, so with
+        two admitted classes a composite sink that raised on the first host-half
+        error-decision write left the ledger with both admissions and only the
+        first class's error decision, and ``ledger.verify()`` passed. Every
+        admitted class is now attempted; the archive half stored each error
+        decision before the host half raised, so the failed archive is complete
+    .
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -2400,7 +2397,7 @@ def test_unrecordable_error_decision_refuses_archive_finalization(
     decision set is not provably complete. ``record_commit_error`` reports the
     incomplete set and the run loop marks the archive incomplete, so
     ``finish_run`` refuses instead of writing an archive that preserves both
-    admissions with an error decision missing (W2 P7 review round 15).
+    admissions with an error decision missing.
     """
     out_dir = tmp_path / "gen"
     out_dir.mkdir()
@@ -2454,7 +2451,7 @@ def test_direct_caller_ledger_is_retained_behind_the_reentrancy_guard() -> None:
     reentrancy guard, so the ``ledger`` fallback that checked
     ``isinstance(self._trace, ContractTrace)`` returned ``None`` for a direct
     caller even though the supplied ledger held the records. The raw ledger is
-    retained and returned (W2 P7 review round 10).
+    retained and returned.
     """
     contract = ContractSpec(
         ir_sha256="sha256:" + "8" * 64,
@@ -2533,7 +2530,7 @@ def test_publication_redacts_contract_paths_by_default(tmp_path: Path) -> None:
     policy's explicit-review requirement. The contract payload now follows
     the same path policy as every other record: opaque ``path-N`` references
     with redaction markers by default, retained only under an explicit
-    ``keep_relative_paths=True`` review (W2 P7 review round 11).
+    ``keep_relative_paths=True`` review.
     """
     source = _project_vector_ledger(tmp_path / "source.nemotrace")
     projection = scan_publication(source, archive_name=source.name)
@@ -2701,7 +2698,7 @@ def test_contract_records_reject_non_relative_paths(tmp_path: Path) -> None:
     absolute path sat in cleartext in the archive. The validator now applies
     the frozen ``nm1`` path rule and the dedicated schema encodes the same
     rule, so neither a hand-built ledger nor a tampered archive can carry an
-    unnormalized path (W2 P7 review round 11).
+    unnormalized path.
     """
     records = {record["kind"]: dict(record) for record in _vector_ledger().records}
     cases = [
@@ -2761,8 +2758,7 @@ def test_contract_records_reject_undeclared_normalized_args(tmp_path: Path) -> N
     ``public/events.ndjson``; a non-finite number under any key passed
     verification and then made ``finish_run`` raise a raw ``ValueError`` from
     archive canonicalization. Only the released ``ew1`` fields and types are
-    accepted now, and the dedicated schema mirrors the rule (W2 P7 review
-    round 13).
+    accepted now, and the dedicated schema mirrors the rule.
     """
     descriptor = dict(
         next(r for r in _vector_ledger().records if r["kind"] == KIND_EFFECT_DESCRIPTOR)
@@ -2822,7 +2818,7 @@ def test_digest_map_keys_are_identifiers_not_prohibited_fields(tmp_path: Path) -
     the digest value, and then ``_prepare_contract_record`` refused the
     masked record, so a valid evidence ledger could never be projected or
     finalized. Digest-map keys are now identifiers while their digest values
-    are still scanned (W2 P7 review round 12).
+    are still scanned.
     """
     names = (
         "stdout",
@@ -2875,7 +2871,7 @@ def test_digest_map_keys_are_identifiers_not_prohibited_fields(tmp_path: Path) -
     ]
     # The identifier exemption is anchored to the exact annotation payload
     # path: a same-named map elsewhere is an ordinary mapping whose keys are
-    # field names and must be scanned as such (review round 20).
+    # field names and must be scanned as such.
     findings = _scan_strings(
         {"metadata": {"result_field_digests": {"stdout": "raw"}}}, "", registry
     )
@@ -2894,8 +2890,8 @@ def test_registered_secret_as_a_digest_map_key_is_refused(tmp_path: Path) -> Non
     ``result_field_digests`` keys are declared identifiers, so the prohibited
     field check is skipped for them — but the scanner only scanned map values,
     not keys, so a seeded secret used as an output name reached the public
-    archive in cleartext and ``verify_archive`` still passed (W2 P7 review
-    round 19). Keys are now scanned with the same registry and pattern rules
+    archive in cleartext and ``verify_archive`` still passed. Keys are now scanned with the
+    same registry and pattern rules
     as values; a key finding cannot be masked in place, so the record is
     omitted and finalization refuses.
     """
@@ -2997,7 +2993,7 @@ def test_forged_contract_payload_is_refused_by_writer_and_reader(tmp_path: Path)
     with pytest.raises(Exception, match="ir_sha256"):
         recorder.record_contract_record(dict(record, ir_sha256="sha256:" + "ff" * 32))
     # A refused write leaves the archive's decision set unknown; finalization
-    # must not write a truncated archive (review round 4).
+    # must not write a truncated archive.
     with pytest.raises(TraceError, match="refusing to finalize"):
         recorder.finish_run("complete")
 
@@ -3031,7 +3027,7 @@ def test_persisted_contract_record_does_not_alias_caller_payloads(tmp_path: Path
     ``record_contract_record`` used to store a shallow copy, so changing a
     nested digest after the call changed the archive payload while
     ``verify_archive`` still passed. The stored record and the returned
-    projected record are now independent deep copies (review round 3).
+    projected record are now independent deep copies.
     """
     path = tmp_path / "aliasing.nemotrace"
     recorder = _recorder_for(path, _vector_contract())
@@ -3058,7 +3054,7 @@ def test_failed_projection_refuses_finalization(tmp_path: Path) -> None:
     partway through left the prefix in the recorder and finalization could
     still write it; a one-record archive of an eleven-record ledger verified
     because the verifier has no expected final sequence. Projection is now
-    atomic and a failed projection poisons finalization (review round 3).
+    atomic and a failed projection poisons finalization.
     """
     path = tmp_path / "partial.nemotrace"
     recorder = _recorder_for(path, _vector_contract(), secrets=(SECRET,))
@@ -3095,7 +3091,7 @@ def test_archive_verifier_rejects_replayed_or_reordered_contract_records(tmp_pat
 
     Validating each record individually cannot see a replay of an existing
     sequence or a reordering of the ledger; both leave the enforcement story
-    falsified even though every record is well formed (review round 1).
+    falsified even though every record is well formed.
     """
     base = _project_vector_ledger(tmp_path / "ordered.nemotrace")
 
@@ -3125,7 +3121,7 @@ def test_archive_verifier_rejects_a_removed_contract_record(tmp_path: Path) -> N
 
     The ledger assigns contiguous sequences from 1 and the projection writes
     every record, so a gap means a decision was removed after the fact;
-    strictly increasing order alone accepted 1, 2, 4, ... (review round 2).
+    strictly increasing order alone accepted 1, 2, 4, ....
     """
     base = _project_vector_ledger(tmp_path / "ordered.nemotrace")
 
@@ -3143,7 +3139,7 @@ def test_archive_verifier_rejects_a_contract_annotation_kind_mismatch(tmp_path: 
     """The annotation label must agree with the payload it wraps.
 
     An event whose ``annotation.kind`` disagrees with ``payload.kind`` used to
-    pass verification because only the payload was validated (review round 1).
+    pass verification because only the payload was validated.
     """
     base = _project_vector_ledger(tmp_path / "ordered.nemotrace")
 
@@ -3159,7 +3155,7 @@ def test_archive_verifier_rejects_a_contract_annotation_kind_mismatch(tmp_path: 
 
     # Schema-only consumers must see the same refusal: the payload schema
     # alone cannot compare the two fields, so public-event.schema.json pins
-    # the annotation kind to the payload kind itself (review round 2).
+    # the annotation kind to the payload kind itself.
     event_validator = _validators()["public-event.schema.json"]
     entries = read_archive_entries(tampered)
     event = next(
@@ -3179,7 +3175,7 @@ def test_archive_verifier_warns_on_contract_summary_count_mismatch(tmp_path: Pat
 
     The summary is a cache, so a mismatch is a warning rather than an error —
     but it must be recomputed from the projected annotations and surfaced, as
-    the generic summary counts already are (review round 1).
+    the generic summary counts already are.
     """
     base = _project_vector_ledger(tmp_path / "ordered.nemotrace")
     entries = read_archive_entries(base)
@@ -3205,7 +3201,7 @@ def test_contract_validator_rejects_null_required_fields_like_the_schema(
     schema rejected it. For every recognized kind and every required field
     the schema itself rejects when null, the shared validator must reject it
     too; a required field the schema allows to be null (only
-    ``commit_decision.binding``) is skipped (review round 1).
+    ``commit_decision.binding``) is skipped.
     """
     _, payloads = _open_contract_archive(_project_vector_ledger(tmp_path / "vector.nemotrace"))
     validator = _validators()["contract-annotation.schema.json"]
@@ -3217,7 +3213,7 @@ def test_contract_validator_rejects_null_required_fields_like_the_schema(
         definition = schema["$defs"][payload["kind"]]
         # The object schema is the ``allOf`` member that declares the required
         # fields; the other members are the envelope ref and the conditional
-        # ``if``/``then`` constraints (review round 7).
+        # ``if``/``then`` constraints.
         required = next(item["required"] for item in definition["allOf"] if "required" in item)
         for field in required:
             broken = dict(payload, **{field: None})
@@ -3245,7 +3241,7 @@ def test_annotation_schema_enforces_conditional_fields_like_the_validator(
     confirmation must name its permit and no reason, and so on), so a
     schema-only consumer accepted records ``validate_contract_record``
     refuses. Every conditional rule is now an ``if``/``then`` constraint and
-    this test pins the two validators together (W2 P7 review round 7).
+    this test pins the two validators together.
     """
     _, payloads = _open_contract_archive(_project_vector_ledger(tmp_path / "vector.nemotrace"))
     validator = _validators()["contract-annotation.schema.json"]
@@ -3529,7 +3525,7 @@ def test_failed_individual_contract_write_poisons_finalization(tmp_path: Path) -
     The projection poison covered whole-ledger projection only: writing one
     valid record, having the next refused by the scanner, and then finalizing
     wrote a one-record archive that ``verify_archive`` accepted. Any refused
-    contract write now poisons finalization (review round 4).
+    contract write now poisons finalization.
     """
     path = tmp_path / "individual.nemotrace"
     recorder = _recorder_for(path, _vector_contract(), secrets=(SECRET,))
@@ -3550,7 +3546,7 @@ def test_writer_enforces_contract_sequence_continuity(tmp_path: Path) -> None:
     and ``finish_run`` then wrote an archive whose contract sequence starts
     at 2; ``verify_archive`` rejected the gap. The writer now enforces the
     same consecutive-from-1 rule the verifier enforces, for individual
-    writes and for a projected ledger (W2 P7 review round 7).
+    writes and for a projected ledger.
     """
     path = tmp_path / "gap.nemotrace"
     recorder = _recorder_for(path, _vector_contract())

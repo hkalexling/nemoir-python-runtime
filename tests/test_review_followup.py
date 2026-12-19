@@ -1,4 +1,4 @@
-"""Regression tests for NEMOTRACE_PHASE_1_REVIEW follow-up 2026-09-08.
+"""Trace regression tests.
 
 Covers:
 - High-1 shallow verifier (numeric stage_id, incomplete integrity)
@@ -128,9 +128,12 @@ def _build_valid_archive(tmp_path: Path) -> Path:
 
     asyncio.run(runtime.run({"p": "x"}, trace_recorder=rec))
     # finalize already done by run? No, need finish_run
-    # runtime.run with recorder will have begun/finished via runtime? Actually runtime.run calls rec.begin_run/finish via trace_recorder arg
-    # For this helper we used trace_recorder in run, but manipulator expects file exists. Let's do explicit.
-    # The above run should have written file via trace_recorder.finish_run inside runtime? Let's check.
+    # runtime.run with recorder will have begun/finished via runtime? Actually runtime.run calls
+    # rec.begin_run/finish via trace_recorder arg
+    # For this helper we used trace_recorder in run, but manipulator expects file exists. Let's do
+    # explicit.
+    # The above run should have written file via trace_recorder.finish_run inside runtime? Let's
+    # check.
     # WorkflowRuntime.run with trace_recorder will call rec.begin_run and finish_run automatically?
     # If not, ensure file exists.
     # Instead directly use recorder API for determinism: observe events etc.
@@ -233,7 +236,8 @@ def test_verifier_handles_incomplete_integrity_without_crash(tmp_path: Path):
     impaired = {k: v for k, v in entries.items()}
     # decode, mutate, re-encode raw zip entries directly via _write_entries bypass
     # Instead manually craft zip with bad integrity
-    # Create payloads without recomputing via helper: we want to test reader resilience, so build via _write_entries but then manually replace integrity
+    # Create payloads without recomputing via helper: we want to test reader resilience, so build
+    # via _write_entries but then manually replace integrity
     # Use helper to produce valid then overwrite integrity bytes
     out = tmp_path / "bad_integrity.nemotrace"
     # First write valid to out
@@ -401,12 +405,16 @@ def test_unsafe_int_in_summary_rejected(tmp_path: Path):
 def test_unsafe_int_in_events_rejected_via_writer_scan(tmp_path: Path):
     # Ensure writer final_scan blocks unsafe int
     manifest = _validators_manifest()
-    # We need to inject unsafe int via model metadata? Simpler: directly test _has_unsafe_int in final_scan
-    # Create recorder and try to write an event with unsafe int via direct observation of synthetic event
+    # We need to inject unsafe int via model metadata? Simpler: directly test _has_unsafe_int in
+    # final_scan
+    # Create recorder and try to write an event with unsafe int via direct observation of synthetic
+    # event
     rec = _make_recorder(tmp_path, trace_id=FIXED_TRACE_ID)
     rec.begin_run(manifest)
-    # Manually push an event with unsafe int in metadata by emitting via runtime? Instead test final_scan directly
-    # Use internal: create a valid archive then mutate events to unsafe and try to verify that writer would have blocked
+    # Manually push an event with unsafe int in metadata by emitting via runtime? Instead test
+    # final_scan directly
+    # Use internal: create a valid archive then mutate events to unsafe and try to verify that
+    # writer would have blocked
     # We'll test verify side: mutate events to unsafe int and verify fails
     path = _build_valid_archive(tmp_path)
     entries = _read_entries(path)

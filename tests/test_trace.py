@@ -779,7 +779,7 @@ def test_hook_anchor_forced_and_malformed_counted(tmp_path: Path) -> None:
     recorder.observe_workflow_event(evt)
     assert recorder.annotations_dropped == 1
     assert recorder.annotation_warnings
-    # Warnings are surfaced via summary.json (review item 1 completeness).
+    # Warnings are surfaced via summary.json.
     hook_path = recorder.finish_run("complete")
     hook_entries = read_archive_entries(hook_path)
     hook_summary = json.loads(hook_entries["public/summary.json"])
