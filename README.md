@@ -319,7 +319,7 @@ posture of not exposing hidden/private chain-of-thought.  Enable it via
 
 ```python
 agent = Agent(
-    model={"name": "openai/deepseek-v4-flash", "reasoning": "raw", ...},
+    model={"name": "openai/deepseek-v4-flash", "reasoning": "raw"},
     tools=tools,
 )
 
