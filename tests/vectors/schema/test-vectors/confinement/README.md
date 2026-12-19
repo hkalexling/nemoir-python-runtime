@@ -16,5 +16,5 @@ publication still rejects a run whose overall status is interrupted.
 
 `metadata.confinement` is optional and closed-enum. Its absence is not evidence
 of any mode. The field describes the run policy or observed launcher use, not
-attestation or exclusivity. Older consumers with a fixed metadata allowlist,
-including the current Web runtime, reject archives carrying the new key.
+attestation or exclusivity. Web runtime 0.6.1 verifies these archives. Its publication scanner
+rejects the additional metadata, so use Python to prepare a publication.

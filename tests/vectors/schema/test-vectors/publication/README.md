@@ -29,7 +29,7 @@ never need to match. Everything derived from it is frozen below.
 | File | Meaning |
 |---|---|
 | `expected-manifest.json` | projected manifest (`profile=publication`, `attested=true`, fresh trace id) |
-| `expected-ledger.ndjson` | projected `public/public/events.ndjson` |
+| `expected-ledger.ndjson` | projected `public/events.ndjson` |
 | `expected-graph.json` | rebuilt public workflow graph |
 | `expected-summary.json` | recomputed derived summary |
 | `expected-integrity.json` | entry index and content identity |

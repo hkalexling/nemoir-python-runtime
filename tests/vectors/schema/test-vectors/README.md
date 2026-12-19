@@ -67,7 +67,7 @@ frozen contract ledger record; validate it against
 archive's `manifest.trace_id` and the archive provenance `ir_sha256`, and a
 redaction marker is not an acceptable payload for this known namespace. The
 frozen `contract-archive` vector lives in
-`../../../submission/fixtures/w2-contract-archive-vectors.json` and pins the
+the Python runtime at `tests/vectors/contract/w2-contract-archive-vectors.json` and pins the
 exact projected `public/events.ndjson` bytes and derived summary.
 
 `cvxpygen-public.nemotrace` (built by

@@ -1,13 +1,10 @@
-# NemoTrace 0.1 internal format contract
+# NemoTrace 0.1 format contract
 
-> **Status:** Phase 0 format candidate  
-> **Scope:** internal implementation contract for Python/web interoperability  
-> **Public documentation:** promote stable semantics to `compiler/docs/trace.md` only after the Phase 1 format freeze
-
-This directory is the source of truth for the first NemoTrace implementation.
-It refines Sections 7 and 8 of [`../plan.md`](../plan.md) into testable wire
-rules. Runtime and viewer implementations must consume the schemas and vectors
-rather than infer a format from one language's objects.
+This directory describes the schemas and test vectors shared by the Python
+and Web runtimes. Consult the [user guide](https://github.com/hkalexling/nemoir/blob/master/docs/trace.md)
+for capture, verification and publication. Examples of project-wide
+commands in the fixture notes assume a full development checkout.
+Standalone packages can use the included test vectors without rebuilding them.
 
 ## 1. Versioning and compatibility
 
@@ -322,8 +319,7 @@ needlessly duplicate the public ledger.
 AES-GCM ciphertext followed by the 16-byte authentication tag. The metadata
 contains no key or passphrase. Its authenticated data binds the vault to the
 trace/IR identity and exact manifest, public ledger, and graph hashes. See
-[`../spikes/crypto-interop.md`](../spikes/crypto-interop.md) for the proven
-parameters and threat limits.
+[the metadata schema](vault-meta.schema.json) for the required parameters.
 
 ## 8. Schema inventory
 

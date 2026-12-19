@@ -3,7 +3,7 @@
 > **Status:** Phase 4 shared fixture contract
 > **Drivers:** `python/nemoir-runtime/tests/test_vault.py`,
 >   `web/nemoir-runtime/src/__tests__/vault.test.ts`
-> **Normative crypto:** `../spikes/crypto-interop.md`
+> **Vault metadata:** [Schema](../../vault-meta.schema.json)
 
 Both runtimes drive their recorder through `vault-fake-run.json` ops in
 order (fixed clock + trace id + passphrase) and must emit:
