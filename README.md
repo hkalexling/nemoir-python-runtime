@@ -22,7 +22,7 @@ pip install nemoir-runtime
 
 ## Compiler references
 
-NemoIR is a research-pilot compiler stack. Canonical workflow language, IR semantics, and compiler-target behavior live in the public compiler repo:
+NemoIR is a compiler stack for agent workflows. Canonical workflow language, IR semantics, and compiler-target behavior live in the public compiler repo:
 
 - [Compiler repo](https://github.com/hkalexling/nemoir)
 - [DSL and IR spec](https://github.com/hkalexling/nemoir/blob/master/docs/dsl-and-ir.md)
@@ -54,6 +54,23 @@ print(result.output)
 ```
 
 See the compiler references above for the full DSL → IR → generated-package workflow.
+
+## Execution contracts
+
+The Python runtime supports compiler-generated workflows with execution
+contracts. A generated agent accepts trusted host configuration for subject
+roots and the effect workspace, plus an optional per-run contract trace factory.
+The runtime mediates declared effects, snapshot verification and publication;
+workflow values do not supply the trusted host mappings. A successful run's
+`commit_result` reports whether it exited or admitted a commit. Denials and
+errors raise with the corresponding terminal record attached. See the
+[Python target guide](https://github.com/hkalexling/nemoir/blob/master/docs/targets/python.md)
+for the generated interface.
+
+A contract decision ledger is distinct from a NemoTrace archive. Its records
+are bound to a run and contract-bearing IR hash; redaction and hashes do not
+make identifiers or digests automatically safe to share. Review both artifacts
+before disclosure.
 
 ## Policy engine
 
@@ -393,7 +410,7 @@ anything):
 
 ```bash
 nemotrace publish-plan published/run.nemotrace \
-  --title "CVXPYgen autoresearch run" --license CC-BY-4.0   # gate + runbook
+  --title "Example workflow run" --license CC-BY-4.0   # gate + runbook
 
 # ...run the printed gh/git commands with your credential...
 
